@@ -35,12 +35,21 @@ from carriers.fedex import (
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
 
+# 1. Fail-Fast JWT_SECRET: blocca l'avvio se la chiave manca o è insicura
+JWT_SECRET = os.environ.get("JWT_SECRET", "").strip()
+if not JWT_SECRET or JWT_SECRET == "change-me-spedportal-2026" or len(JWT_SECRET) < 32:
+    raise RuntimeError(
+        "ERRORE CRITICO AVVIO: variabile d'ambiente JWT_SECRET mancante, di default o inferiore a 32 caratteri."
+    )
+
+JWT_ALG = "HS256"
+JWT_EXPIRE_HOURS = int(os.environ.get("JWT_EXPIRE_HOURS", "24"))
+DEMO_MODE = os.environ.get("DEMO_MODE", "false").strip().lower() in ("1", "true", "yes")
+
 mongo_url = os.environ.get('MONGO_URL', 'mongodb://localhost:27017')
 client = AsyncIOMotorClient(mongo_url)
 db = client[os.environ.get('DB_NAME', 'spedportal')]
 
-JWT_SECRET = os.environ.get('JWT_SECRET', 'change-me-spedportal-2026')
-JWT_ALG = "HS256"
 stripe.api_key = os.environ.get("STRIPE_SECRET_KEY", "")
 STRIPE_WEBHOOK_SECRET = os.environ.get("STRIPE_WEBHOOK_SECRET", "")
 
@@ -59,7 +68,9 @@ EU_COUNTRIES = {
 EUROPE_EXTRA_COUNTRIES = {"GB", "UK", "CH", "NO", "IS", "LI", "AL", "RS", "BA", "ME", "MK", "MD", "UA", "TR"}
 NORTH_AMERICA_COUNTRIES = {"US", "CA", "MX"}
 ALL_CARRIER_IDS = ["brt", "gls", "dhl", "ups", "tnt", "poste"]
+LIVE_INTEGRATED_CARRIERS = {"tnt"}
 VALID_BILLING_TYPES = ("instant", "prepaid", "postpaid")
+VALID_USER_STATUSES = ("pending", "approved", "suspended")
 
 
 def now_iso():
@@ -81,7 +92,7 @@ def create_token(user_id: str, role: str) -> str:
     payload = {
         "sub": user_id,
         "role": role,
-        "exp": datetime.now(timezone.utc) + timedelta(days=30),
+        "exp": datetime.now(timezone.utc) + timedelta(hours=JWT_EXPIRE_HOURS),
         "iat": datetime.now(timezone.utc),
     }
     return pyjwt.encode(payload, JWT_SECRET, algorithm=JWT_ALG)
@@ -92,10 +103,10 @@ async def get_current_user(creds: HTTPAuthorizationCredentials = Depends(securit
     try:
         payload = pyjwt.decode(creds.credentials, JWT_SECRET, algorithms=[JWT_ALG])
     except Exception:
-        raise HTTPException(401, "Invalid token")
+        raise HTTPException(401, "Token non valido o scaduto")
     user = await db.users.find_one({"id": payload["sub"]}, {"_id": 0, "password": 0})
     if not user:
-        raise HTTPException(401, "User not found")
+        raise HTTPException(401, "Utente non trovato")
     return user
 
 async def require_approved(user=Depends(get_current_user)):
@@ -105,7 +116,7 @@ async def require_approved(user=Depends(get_current_user)):
 
 async def require_admin(user=Depends(get_current_user)):
     if user.get("role") not in ("reseller_admin", "super_admin", "admin"):
-        raise HTTPException(403, "Admin only")
+        raise HTTPException(403, "Accesso riservato agli amministratori")
     return user
 
 def tenant_filter(user, extra=None):
@@ -201,16 +212,27 @@ async def _validate_client_billing_allowed(reseller_id: Optional[str], requested
         )
 
 
+async def _validate_rate_table_ownership(reseller_id: Optional[str], rate_table_id: Optional[str]):
+    if not rate_table_id:
+        return
+    q: Dict[str, Any] = {"id": rate_table_id}
+    if reseller_id:
+        q["reseller_id"] = reseller_id
+    rt = await db.rate_tables.find_one(q, {"_id": 1})
+    if not rt:
+        raise HTTPException(400, "Listino margini non valido o non appartenente a questa agenzia")
+
+
 class RegisterInput(BaseModel):
     email: EmailStr
-    password: str
+    password: str = Field(min_length=8, max_length=128)
     company_name: str
     phone: Optional[str] = None
     reseller_slug: Optional[str] = None
 
 class CreateClientInput(BaseModel):
     email: EmailStr
-    password: str
+    password: str = Field(min_length=8, max_length=128)
     company_name: str
     phone: Optional[str] = ""
     address: Optional[str] = ""
@@ -280,6 +302,7 @@ class CreateShipmentInput(BaseModel):
     service_type: Optional[str] = ""
     expect_live: Optional[bool] = None
     origin_url: Optional[str] = ""
+    idempotency_key: Optional[str] = None
 
 class ValidateAddressInput(BaseModel):
     carrier_id: str
@@ -315,7 +338,7 @@ class RateTableInput(BaseModel):
 
 class TopUpRequest(BaseModel):
     package_id: str
-    origin_url: str
+    origin_url: Optional[str] = ""
 
 class TestEmailInput(BaseModel):
     to: EmailStr
@@ -477,7 +500,8 @@ async def super_test_email(inp: TestEmailInput, user=Depends(get_current_user)):
                 return {"ok": False, "status_code": r.status_code, "error": r.text}
             return {"ok": True, "id": r.json().get("id")}
     except Exception as e:
-        return {"ok": False, "error": str(e)}
+        logger.exception("Errore test email: %s", e)
+        return {"ok": False, "error": "Errore connessione al servizio email"}
 
 @api_router.get("/admin/users")
 async def list_users(user=Depends(require_admin)):
@@ -504,8 +528,10 @@ async def create_client_user(inp: CreateClientInput, admin=Depends(require_admin
         rid = demo["id"] if demo else None
     b_type = inp.billing_type if inp.billing_type in VALID_BILLING_TYPES else "instant"
     await _validate_client_billing_allowed(rid, b_type)
+    await _validate_rate_table_ownership(rid if admin.get("role") != "super_admin" else None, inp.rate_table_id)
     std_rt = await ensure_reseller_standard_rate_table(rid)
     rt_id = inp.rate_table_id if inp.rate_table_id else (std_rt["id"] if std_rt else None)
+    clean_carriers = [c for c in (inp.allowed_carriers if inp.allowed_carriers is not None else ALL_CARRIER_IDS) if c in ALL_CARRIER_IDS]
     doc = {
         "id": new_id(),
         "email": inp.email.lower(),
@@ -522,7 +548,7 @@ async def create_client_user(inp: CreateClientInput, admin=Depends(require_admin
         "status": "approved",
         "billing_type": b_type,
         "rate_table_id": rt_id,
-        "allowed_carriers": inp.allowed_carriers if inp.allowed_carriers is not None else list(ALL_CARRIER_IDS),
+        "allowed_carriers": clean_carriers,
         "credit_balance": 0.0,
         "created_at": now_iso(),
     }
@@ -543,6 +569,15 @@ async def update_user(user_id: str, inp: UpdateUserInput, admin=Depends(require_
     update = inp.model_dump(exclude_unset=True)
     if not update:
         raise HTTPException(400, "Nessun campo da aggiornare")
+    if "status" in update and update["status"] not in VALID_USER_STATUSES:
+        raise HTTPException(400, "Stato utente non valido")
+    if "allowed_carriers" in update and update["allowed_carriers"] is not None:
+        update["allowed_carriers"] = [c for c in update["allowed_carriers"] if c in ALL_CARRIER_IDS]
+    if "rate_table_id" in update:
+        await _validate_rate_table_ownership(
+            target.get("reseller_id") if admin.get("role") != "super_admin" else None,
+            update["rate_table_id"],
+        )
     if "billing_type" in update:
         if update["billing_type"] not in VALID_BILLING_TYPES:
             raise HTTPException(400, "Modalità di pagamento non valida")
@@ -682,7 +717,9 @@ MOCK_CARRIERS = [
 
 @api_router.get("/carriers")
 async def list_carriers(_=Depends(require_approved)):
-    return MOCK_CARRIERS
+    if DEMO_MODE:
+        return MOCK_CARRIERS
+    return [c for c in MOCK_CARRIERS if c["id"] in LIVE_INTEGRATED_CARRIERS]
 
 def _zone_of(sender: Address, recipient: Address) -> dict:
     s = (sender.country or "IT").upper()
@@ -779,11 +816,13 @@ async def _resolve_tenant_carrier_options(user: dict, zone_macro: str = "NAZ") -
         out = {}
         for c in MOCK_CARRIERS:
             cid = c["id"]
+            if not DEMO_MODE and cid not in LIVE_INTEGRATED_CARRIERS:
+                continue
             m = master_carriers.get(cid) or {}
-            if m.get("status") == "verified":
+            if m.get("status") == "verified" or DEMO_MODE:
                 out[cid] = {
                     "owner": "admin",
-                    "code": m.get("primary_code", ""),
+                    "code": m.get("primary_code", "DEMO-CODE"),
                     "admin_markup_percent": 0.0,
                     "admin_surcharge_markup_percent": 0.0,
                     "platform_fee": 0.0,
@@ -802,6 +841,9 @@ async def _resolve_tenant_carrier_options(user: dict, zone_macro: str = "NAZ") -
 
     for c in MOCK_CARRIERS:
         cid = c["id"]
+        # In produzione (DEMO_MODE=false) esponiamo solo i corrieri realmente integrati
+        if not DEMO_MODE and cid not in LIVE_INTEGRATED_CARRIERS:
+            continue
         if user_allowed is not None and cid not in user_allowed:
             continue
         pol = policies.get(cid, "admin_only")
@@ -812,7 +854,7 @@ async def _resolve_tenant_carrier_options(user: dict, zone_macro: str = "NAZ") -
 
         if pol == "admin_only":
             m = master_carriers.get(cid) or {}
-            if m.get("status") == "verified":
+            if m.get("status") == "verified" or DEMO_MODE:
                 override = custom_markups.get(cid)
                 if override is not None:
                     pair = _eval_markup_pair(override, zone_macro, 0.0)
@@ -821,17 +863,17 @@ async def _resolve_tenant_carrier_options(user: dict, zone_macro: str = "NAZ") -
                     pair = _eval_markup_pair(master_rule, zone_macro, 0.0)
                 out[cid] = {
                     "owner": "admin",
-                    "code": m.get("primary_code", ""),
+                    "code": m.get("primary_code", "DEMO-MASTER"),
                     "admin_markup_percent": pair["freight_pct"],
                     "admin_surcharge_markup_percent": pair["surcharge_pct"],
                     "platform_fee": fee_admin,
                 }
         elif pol == "reseller_only":
             o = own_creds.get(cid) or {}
-            if o.get("status") == "verified":
+            if o.get("status") == "verified" or DEMO_MODE:
                 out[cid] = {
                     "owner": "reseller",
-                    "code": o.get("primary_code", ""),
+                    "code": o.get("primary_code", "DEMO-RESELLER"),
                     "admin_markup_percent": 0.0,
                     "admin_surcharge_markup_percent": 0.0,
                     "platform_fee": fee_own,
@@ -866,7 +908,6 @@ def _build_quote_option(
     opt: dict,
     reseller_mk_pair: Dict[str, float],
 ) -> dict:
-    """Calcolo separato Nolo Base vs Supplementi + Commissione Piattaforma netta."""
     admin_freight_pct = opt["admin_markup_percent"] if opt["owner"] == "admin" else 0.0
     admin_surch_pct = opt.get("admin_surcharge_markup_percent", 0.0) if opt["owner"] == "admin" else 0.0
 
@@ -938,7 +979,7 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
 
         reseller_mk_pair = await _reseller_markup_for_carrier(user, cid, zone_info["macro"])
 
-        if cid == "tnt":
+        if cid == "tnt" and not DEMO_MODE:
             if not is_fedex_configured() or not opt["code"]:
                 continue
             try:
@@ -996,7 +1037,7 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
         else:
             bk = _mock_carrier_breakdown(cid, billed_weight, zone_info, len(q.parcels), q.services, q.customs, customs_needed)
             transit = 1 if zone_info["macro"] == "NAZ" else (3 if cid in ["dhl", "ups"] else 5)
-            hint = "Consegna standard entro fine giornata"
+            hint = "Consegna standard entro fine giornata (Simulazione Demo)" if DEMO_MODE else "Consegna standard entro fine giornata"
             quotes.append(
                 _build_quote_option(
                     cid=cid,
@@ -1058,6 +1099,8 @@ async def quote_shipment(q: QuoteRequest, user=Depends(require_approved)):
 
 @api_router.post("/shipments/transit-times")
 async def check_transit_times(q: QuoteRequest, _=Depends(require_approved)):
+    if DEMO_MODE:
+        return {"services": []}
     items = await get_fedex_transit_times(
         sender=q.sender.model_dump(),
         recipient=q.recipient.model_dump(),
@@ -1068,7 +1111,7 @@ async def check_transit_times(q: QuoteRequest, _=Depends(require_approved)):
 
 @api_router.post("/shipments/validate-address")
 async def validate_shipment_address(inp: ValidateAddressInput, _=Depends(require_approved)):
-    if inp.carrier_id != "tnt" or not is_fedex_configured():
+    if DEMO_MODE or inp.carrier_id != "tnt" or not is_fedex_configured():
         return {"supported": False}
     return await validate_fedex_address(inp.address.model_dump())
 
@@ -1104,19 +1147,116 @@ async def _issue_single_shipment_invoice(shipment: dict) -> dict:
     return inv
 
 
-async def _dispatch_shipment_to_carrier_and_bill(shipment: dict, user_doc: dict) -> dict:
-    if shipment.get("status") != "awaiting_payment" and shipment.get("tracking_number"):
+async def _reserve_prepaid_funds_atomically(
+    shipment: dict,
+    user_doc: dict,
+    reseller_doc: Optional[dict],
+) -> Dict[str, Any]:
+    """Scala in modo atomico ($gte) il saldo cliente e/o reseller PRIMA della chiamata al corriere."""
+    rid = shipment.get("reseller_id")
+    creator_role = shipment.get("created_by_role", user_doc.get("role", "user"))
+    creator_name = shipment.get("user_company_name", user_doc.get("company_name", ""))
+    price = round(float(shipment.get("price") or 0.0), 2)
+    source = shipment.get("contract_owner", "admin")
+    applied_fee = round(float(shipment.get("applied_fee") or 0.0), 2)
+    reseller_transport = round(float(shipment.get("reseller_transport_cost") or shipment.get("reseller_cost") or 0.0), 2)
+    admin_charge_to_reseller = round(reseller_transport + applied_fee, 2) if source == "admin" else applied_fee
+
+    reserved_user = False
+    reserved_reseller = False
+
+    if creator_role == "user" and user_doc.get("billing_type") == "prepaid" and price > 0:
+        res_u = await db.users.update_one(
+            {"id": user_doc["id"], "credit_balance": {"$gte": price}},
+            {"$inc": {"credit_balance": -price}},
+        )
+        if res_u.modified_count == 0:
+            raise HTTPException(402, "Credito insufficiente. Ricarica il tuo saldo prepagato.")
+        reserved_user = True
+        await db.ledger.insert_one({
+            "id": new_id(), "user_id": user_doc["id"], "reseller_id": rid,
+            "type": "shipment_charge", "amount": -price,
+            "note": f"Prenotazione spedizione {shipment['id'][:8]} ({shipment['carrier_name']})",
+            "shipment_id": shipment["id"], "created_at": now_iso(),
+        })
+
+    if reseller_doc and reseller_doc.get("billing_type") == "prepaid" and admin_charge_to_reseller > 0:
+        res_r = await db.resellers.update_one(
+            {"id": rid, "credit_balance": {"$gte": admin_charge_to_reseller}},
+            {"$inc": {"credit_balance": -admin_charge_to_reseller}},
+        )
+        if res_r.modified_count == 0:
+            # Rollback immediato della prenotazione cliente se il wallet reseller non basta
+            if reserved_user:
+                await db.users.update_one({"id": user_doc["id"]}, {"$inc": {"credit_balance": price}})
+                await db.ledger.insert_one({
+                    "id": new_id(), "user_id": user_doc["id"], "reseller_id": rid,
+                    "type": "shipment_refund", "amount": price,
+                    "note": f"Storno prenotazione {shipment['id'][:8]}",
+                    "shipment_id": shipment["id"], "created_at": now_iso(),
+                })
+            if creator_role == "reseller_admin":
+                raise HTTPException(402, "Credito piattaforma insufficiente. Ricarica il tuo Wallet.")
+            raise HTTPException(402, "Servizio temporaneamente sospeso per credito agenzia esaurito.")
+
+        reserved_reseller = True
+        await db.users.update_many(
+            {"reseller_id": rid, "role": "reseller_admin"},
+            {"$inc": {"credit_balance": -admin_charge_to_reseller}},
+        )
+        origin_tag = f"Sub-cliente {creator_name}" if creator_role == "user" else "Spedizione Reseller"
+        fee_note = f" · incl. Comm. Piattaforma €{applied_fee:.2f}" if applied_fee > 0 else ""
+        await db.reseller_ledger.insert_one({
+            "id": new_id(), "reseller_id": rid, "shipment_id": shipment["id"],
+            "created_by_role": creator_role,
+            "client_company_name": creator_name if creator_role == "user" else "",
+            "type": "shipment_charge" if source == "admin" else "label_fee",
+            "amount": -admin_charge_to_reseller,
+            "note": f"{origin_tag} · {shipment['id'][:8]} ({shipment['carrier_name']}){fee_note}",
+            "created_at": now_iso(),
+        })
+
+    return {
+        "reserved_user": reserved_user,
+        "reserved_reseller": reserved_reseller,
+        "user_amount": price,
+        "reseller_amount": admin_charge_to_reseller,
+    }
+
+
+async def _rollback_reserved_prepaid_funds(shipment: dict, reservation: Dict[str, Any], reason: str):
+    """Riaccredita immediatamente i fondi prenotati se la creazione presso il corriere fallisce."""
+    rid = shipment.get("reseller_id")
+    if reservation.get("reserved_user") and reservation.get("user_amount", 0) > 0:
+        amt = reservation["user_amount"]
+        await db.users.update_one({"id": shipment["user_id"]}, {"$inc": {"credit_balance": amt}})
+        await db.ledger.insert_one({
+            "id": new_id(), "user_id": shipment["user_id"], "reseller_id": rid,
+            "type": "shipment_refund", "amount": amt,
+            "note": f"Rimborso automatico errore corriere ({reason[:60]})",
+            "shipment_id": shipment["id"], "created_at": now_iso(),
+        })
+    if reservation.get("reserved_reseller") and reservation.get("reseller_amount", 0) > 0 and rid:
+        ramt = reservation["reseller_amount"]
+        await db.resellers.update_one({"id": rid}, {"$inc": {"credit_balance": ramt}})
+        await db.users.update_many({"reseller_id": rid, "role": "reseller_admin"}, {"$inc": {"credit_balance": ramt}})
+        await db.reseller_ledger.insert_one({
+            "id": new_id(), "reseller_id": rid, "shipment_id": shipment["id"],
+            "created_by_role": shipment.get("created_by_role", "user"),
+            "client_company_name": shipment.get("user_company_name", "") if shipment.get("created_by_role") == "user" else "",
+            "type": "shipment_refund", "amount": ramt,
+            "note": f"Rimborso automatico errore corriere ({reason[:60]})",
+            "created_at": now_iso(),
+        })
+
+
+async def _dispatch_shipment_to_carrier(shipment: dict, already_paid_instant: bool = False) -> dict:
+    """Esegue la chiamata API al corriere e genera l'etichetta. In caso di errore dopo pagamento Stripe salva dispatch_failed."""
+    if shipment.get("tracking_number") and shipment.get("status") == "created":
         return shipment
 
     cid = shipment["carrier_id"]
     code_used = shipment.get("carrier_code_used", "")
-    source = shipment.get("contract_owner", "admin")
-    applied_fee = round(float(shipment.get("applied_fee") or 0.0), 2)
-    reseller_transport = round(float(shipment.get("reseller_transport_cost") or shipment.get("reseller_cost") or 0.0), 2)
-    price = round(float(shipment.get("price") or 0.0), 2)
-    rid = shipment.get("reseller_id")
-    creator_role = shipment.get("created_by_role", user_doc.get("role", "user"))
-    creator_name = shipment.get("user_company_name", user_doc.get("company_name", ""))
     customs_needed = bool((shipment.get("customs") or {}).get("required", False))
 
     tracking_num = _tracking_number(cid)
@@ -1127,9 +1267,15 @@ async def _dispatch_shipment_to_carrier_and_bill(shipment: dict, user_doc: dict)
 
     etd_docs = shipment.pop("_pending_etd_docs", None) or []
 
-    if cid == "tnt":
+    if cid == "tnt" and not DEMO_MODE:
         if not is_fedex_configured() or not code_used:
-            raise HTTPException(400, "Credenziali FedEx non configurate")
+            err_txt = "Credenziali FedEx non configurate"
+            if already_paid_instant:
+                await db.shipments.update_one(
+                    {"id": shipment["id"]},
+                    {"$set": {"status": "dispatch_failed", "dispatch_error": err_txt}},
+                )
+            raise HTTPException(400, err_txt)
         try:
             c_info = shipment.get("customs") or {}
             s_info = shipment.get("services") or {}
@@ -1159,7 +1305,14 @@ async def _dispatch_shipment_to_carrier_and_bill(shipment: dict, user_doc: dict)
             paperless_ok = bool(fx_ship.get("paperless_ok", False))
             fallback_paper = bool(fx_ship.get("fallback_paper", False))
         except Exception as e:
-            raise HTTPException(502, str(e))
+            logger.exception("Errore creazione spedizione corriere: %s", e)
+            err_msg = str(e)
+            if already_paid_instant:
+                await db.shipments.update_one(
+                    {"id": shipment["id"]},
+                    {"$set": {"status": "dispatch_failed", "dispatch_error": err_msg}},
+                )
+            raise HTTPException(502, err_msg)
 
     customs_saved = dict(shipment.get("customs") or {})
     customs_saved["paperless_ok"] = paperless_ok
@@ -1171,6 +1324,7 @@ async def _dispatch_shipment_to_carrier_and_bill(shipment: dict, user_doc: dict)
         "is_live": is_live_shipment,
         "customs": customs_saved,
         "status": "created",
+        "dispatch_error": "",
         "tracking_events": [
             {
                 "ts": now_iso(),
@@ -1185,33 +1339,6 @@ async def _dispatch_shipment_to_carrier_and_bill(shipment: dict, user_doc: dict)
         {"$set": updates, "$unset": {"_pending_etd_docs": ""}},
     )
     shipment.update(updates)
-
-    if creator_role == "user" and user_doc.get("billing_type") == "prepaid":
-        await db.users.update_one({"id": user_doc["id"]}, {"$inc": {"credit_balance": -price}})
-        await db.ledger.insert_one({
-            "id": new_id(), "user_id": user_doc["id"], "reseller_id": rid,
-            "type": "shipment_charge", "amount": -price,
-            "note": f"Spedizione {tracking_num} ({shipment['carrier_name']})",
-            "shipment_id": shipment["id"], "created_at": now_iso(),
-        })
-
-    reseller_doc = await db.resellers.find_one({"id": rid}) if rid else None
-    admin_charge_to_reseller = round(reseller_transport + applied_fee, 2) if source == "admin" else applied_fee
-    if reseller_doc and reseller_doc.get("billing_type") == "prepaid" and admin_charge_to_reseller > 0:
-        origin_tag = f"Sub-cliente {creator_name}" if creator_role == "user" else "Spedizione Reseller"
-        fee_note = f" · incl. Comm. Piattaforma €{applied_fee:.2f}" if applied_fee > 0 else ""
-        await db.resellers.update_one({"id": rid}, {"$inc": {"credit_balance": -admin_charge_to_reseller}})
-        await db.users.update_many({"reseller_id": rid, "role": "reseller_admin"}, {"$inc": {"credit_balance": -admin_charge_to_reseller}})
-        await db.reseller_ledger.insert_one({
-            "id": new_id(), "reseller_id": rid, "shipment_id": shipment["id"],
-            "created_by_role": creator_role,
-            "client_company_name": creator_name if creator_role == "user" else "",
-            "type": "shipment_charge" if source == "admin" else "label_fee",
-            "amount": -admin_charge_to_reseller,
-            "note": f"{origin_tag} · {tracking_num} ({shipment['carrier_name']}){fee_note}",
-            "created_at": now_iso(),
-        })
-
     return shipment
 
 
@@ -1225,6 +1352,23 @@ def _effective_user_billing_mode(user: dict, reseller_doc: Optional[dict]) -> st
 
 @api_router.post("/shipments")
 async def create_shipment(inp: CreateShipmentInput, user=Depends(require_approved)):
+    # 2. Idempotenza: se esiste già una spedizione con questa chiave per lo stesso utente, la restituiamo subito
+    idem_key = (inp.idempotency_key or "").strip()
+    if idem_key:
+        existing_ship = await db.shipments.find_one(
+            {"user_id": user["id"], "idempotency_key": idem_key},
+            {"_id": 0, "label_pdf_base64": 0, "_pending_etd_docs": 0},
+        )
+        if existing_ship:
+            if existing_ship.get("status") == "awaiting_payment" and existing_ship.get("checkout_url"):
+                return {
+                    "requires_payment": True,
+                    "checkout_url": existing_ship["checkout_url"],
+                    "session_id": existing_ship.get("stripe_session_id", ""),
+                    "shipment": _sanitize_shipment_for_role(existing_ship, user.get("role", "user")),
+                }
+            return _sanitize_shipment_for_role(existing_ship, user.get("role", "user"))
+
     full_quotes = await _compute_quotes_internal(inp.quote, user)
     matching = [q for q in full_quotes["quotes"] if q["carrier_id"] == inp.carrier_id]
     chosen = None
@@ -1249,23 +1393,10 @@ async def create_shipment(inp: CreateShipmentInput, user=Depends(require_approve
     reseller_transport_cost = chosen["reseller_transport_cost"]
     reseller_cost = chosen["reseller_cost"]
     price = chosen["price"]
-    admin_charge_to_reseller = round(reseller_transport_cost + applied_fee, 2) if source == "admin" else applied_fee
 
     rid = user.get("reseller_id")
     reseller_doc = await db.resellers.find_one({"id": rid}) if rid else None
     billing_mode = _effective_user_billing_mode(user, reseller_doc)
-
-    if user.get("role") == "user" and billing_mode == "prepaid":
-        bal = float(user.get("credit_balance") or 0.0)
-        if bal < price:
-            raise HTTPException(402, "Credito insufficiente. Ricarica il tuo saldo prepagato.")
-
-    if reseller_doc and reseller_doc.get("billing_type") == "prepaid" and admin_charge_to_reseller > 0:
-        res_bal = float(reseller_doc.get("credit_balance") or 0.0)
-        if res_bal < admin_charge_to_reseller:
-            if user.get("role") == "reseller_admin":
-                raise HTTPException(402, f"Credito piattaforma insufficiente (€ {res_bal:.2f}). Ricarica il tuo Wallet.")
-            raise HTTPException(402, "Servizio temporaneamente sospeso per credito agenzia esaurito.")
 
     etd_docs = []
     if full_quotes["is_extra_eu"]:
@@ -1290,6 +1421,7 @@ async def create_shipment(inp: CreateShipmentInput, user=Depends(require_approve
 
     shipment = {
         "id": new_id(),
+        "idempotency_key": idem_key or None,
         "user_id": user["id"],
         "user_company_name": creator_name,
         "created_by_role": creator_role,
@@ -1338,7 +1470,8 @@ async def create_shipment(inp: CreateShipmentInput, user=Depends(require_approve
     if billing_mode == "instant":
         if not stripe.api_key:
             raise HTTPException(400, "Gateway di pagamento istantaneo (Stripe) non configurato su Render")
-        origin = (inp.origin_url or FRONTEND_URL).rstrip("/")
+        # Usa esclusivamente FRONTEND_URL lato server (no open-redirect su origin_url client)
+        origin = FRONTEND_URL.rstrip("/")
         success_url = f"{origin}/payment/success?session_id={{CHECKOUT_SESSION_ID}}"
         cancel_url = f"{origin}/payment/cancel"
         try:
@@ -1364,8 +1497,13 @@ async def create_shipment(inp: CreateShipmentInput, user=Depends(require_approve
                 },
             )
         except Exception as e:
-            raise HTTPException(500, f"Errore creazione sessione pagamento: {e}")
+            logger.exception("Errore creazione sessione Stripe: %s", e)
+            raise HTTPException(500, "Errore durante l'inizializzazione del pagamento")
 
+        await db.shipments.update_one(
+            {"id": shipment["id"]},
+            {"$set": {"stripe_session_id": session.id, "checkout_url": session.url}},
+        )
         await db.payment_transactions.insert_one({
             "session_id": session.id,
             "kind": "shipment_instant",
@@ -1389,10 +1527,44 @@ async def create_shipment(inp: CreateShipmentInput, user=Depends(require_approve
             "shipment": _sanitize_shipment_for_role(shipment, creator_role),
         }
 
-    shipment = await _dispatch_shipment_to_carrier_and_bill(shipment, user)
+    # 3. Addebito atomico PRIMA di chiamare il corriere + rollback automatico se fallisce
+    reservation = await _reserve_prepaid_funds_atomically(shipment, user, reseller_doc)
+    try:
+        shipment = await _dispatch_shipment_to_carrier(shipment, already_paid_instant=False)
+    except HTTPException as exc:
+        await _rollback_reserved_prepaid_funds(shipment, reservation, exc.detail)
+        await db.shipments.update_one({"id": shipment["id"]}, {"$set": {"status": "failed"}})
+        raise
+
     shipment.pop("_id", None)
     shipment.pop("label_pdf_base64", None)
     return _sanitize_shipment_for_role(shipment, creator_role)
+
+
+@api_router.post("/shipments/{sid}/retry-dispatch")
+async def retry_failed_dispatch(sid: str, user=Depends(require_approved)):
+    """Riprova l'emissione lettera di vettura per una spedizione già pagata ma rimasta in dispatch_failed."""
+    q = tenant_filter(user, {"id": sid})
+    ship = await db.shipments.find_one(q)
+    if not ship:
+        raise HTTPException(404, "Spedizione non trovata")
+    if ship.get("status") not in ("dispatch_failed", "paid_dispatch_pending"):
+        raise HTTPException(400, "La spedizione non è in stato di attesa emissione")
+
+    rid = ship.get("reseller_id")
+    reseller_doc = await db.resellers.find_one({"id": rid}) if rid else None
+    owner = await db.users.find_one({"id": ship["user_id"]})
+    reservation = await _reserve_prepaid_funds_atomically(ship, owner or user, reseller_doc)
+    try:
+        ship = await _dispatch_shipment_to_carrier(ship, already_paid_instant=True)
+        await _issue_single_shipment_invoice(ship)
+    except HTTPException as exc:
+        await _rollback_reserved_prepaid_funds(ship, reservation, exc.detail)
+        raise
+
+    ship.pop("_id", None)
+    ship.pop("label_pdf_base64", None)
+    return _sanitize_shipment_for_role(ship, user.get("role", "user"))
 
 
 def _sanitize_shipment_for_role(s: dict, role: str) -> dict:
@@ -1409,10 +1581,10 @@ def _sanitize_shipment_for_role(s: dict, role: str) -> dict:
 
 
 async def _sync_live_tracking(s: dict) -> dict:
-    if s.get("status") in ("delivered", "cancelled", "awaiting_payment"):
+    if s.get("status") in ("delivered", "cancelled", "awaiting_payment", "dispatch_failed", "paid_dispatch_pending", "failed"):
         return s
 
-    if s.get("carrier_id") != "tnt" or not is_fedex_configured():
+    if DEMO_MODE or s.get("carrier_id") != "tnt" or not is_fedex_configured():
         if not s.get("is_live"):
             s["status"] = _simulate_status(s)
         return s
@@ -1438,7 +1610,7 @@ async def _sync_live_tracking(s: dict) -> dict:
 
 @api_router.get("/shipments")
 async def list_shipments(user=Depends(require_approved)):
-    q = tenant_filter(user, {"status": {"$ne": "awaiting_payment"}})
+    q = tenant_filter(user, {"status": {"$nin": ["awaiting_payment", "failed"]}})
     proj = {"_id": 0, "label_pdf_base64": 0, "_pending_etd_docs": 0}
     if user.get("role") == "user":
         proj.update({
@@ -1462,7 +1634,7 @@ async def list_shipments(user=Depends(require_approved)):
             s["created_by_role"] = u_rec.get("role", s.get("created_by_role", "user"))
             if not s.get("user_company_name"):
                 s["user_company_name"] = u_rec.get("company_name", "")
-        if s.get("status") != "cancelled" and not s.get("is_live"):
+        if s.get("status") not in ("cancelled", "dispatch_failed", "paid_dispatch_pending") and not s.get("is_live"):
             s["status"] = _simulate_status(s)
     return ships
 
@@ -1510,7 +1682,7 @@ async def book_shipment_pickup(sid: str, inp: PickupRequestInput, user=Depends(r
     total_weight = sum(float(p.get("weight", 1)) for p in (s.get("parcels") or []))
     pkg_count = len(s.get("parcels") or []) or 1
 
-    if s.get("carrier_id") == "tnt" and s.get("is_live") and is_fedex_configured():
+    if not DEMO_MODE and s.get("carrier_id") == "tnt" and s.get("is_live") and is_fedex_configured():
         try:
             pk = await schedule_fedex_pickup(
                 account_number=s.get("carrier_code_used", ""),
@@ -1573,7 +1745,7 @@ async def cancel_shipment_pickup(sid: str, user=Depends(require_approved)):
     if pk.get("status") != "scheduled":
         raise HTTPException(400, "Nessun ritiro attivo da annullare")
 
-    if s.get("carrier_id") == "tnt" and s.get("is_live") and is_fedex_configured():
+    if not DEMO_MODE and s.get("carrier_id") == "tnt" and s.get("is_live") and is_fedex_configured():
         try:
             await cancel_fedex_pickup(
                 account_number=s.get("carrier_code_used", ""),
@@ -1614,7 +1786,7 @@ async def cancel_shipment(sid: str, user=Depends(require_approved)):
     if current_status != "created":
         raise HTTPException(400, "Impossibile annullare: la spedizione è già stata affidata al corriere")
 
-    if s.get("carrier_id") == "tnt" and s.get("is_live") and is_fedex_configured():
+    if not DEMO_MODE and s.get("carrier_id") == "tnt" and s.get("is_live") and is_fedex_configured():
         account_num = s.get("carrier_code_used", "")
         sender_country = (s.get("sender") or {}).get("country", "IT")
         try:
@@ -1639,8 +1811,10 @@ async def cancel_shipment(sid: str, user=Depends(require_approved)):
         "label": f"Spedizione annullata prima del ritiro · {actor_label}",
         "location": (s.get("sender") or {}).get("city", ""),
     }
-    await db.shipments.update_one(
-        {"id": sid},
+
+    # 4. Transizione atomica status != cancelled: evita doppi rimborsi su doppio click
+    lock_res = await db.shipments.update_one(
+        {"id": sid, "status": {"$ne": "cancelled"}},
         {
             "$set": {
                 "status": "cancelled",
@@ -1651,11 +1825,14 @@ async def cancel_shipment(sid: str, user=Depends(require_approved)):
             "$push": {"tracking_events": cancel_event},
         },
     )
+    if lock_res.modified_count == 0:
+        raise HTTPException(400, "Spedizione già annullata")
 
     owner_user = await db.users.find_one({"id": s["user_id"]})
-    if owner_user and owner_user.get("role") == "user" and owner_user.get("billing_type") == "prepaid":
-        refund_amount = float(s.get("price") or 0.0)
-        if refund_amount > 0:
+    refund_amount = round(float(s.get("price") or 0.0), 2)
+
+    if owner_user and owner_user.get("role") == "user" and refund_amount > 0:
+        if owner_user.get("billing_type") == "prepaid":
             await db.users.update_one({"id": s["user_id"]}, {"$inc": {"credit_balance": refund_amount}})
             await db.ledger.insert_one({
                 "id": new_id(), "user_id": s["user_id"], "reseller_id": s.get("reseller_id"),
@@ -1663,6 +1840,15 @@ async def cancel_shipment(sid: str, user=Depends(require_approved)):
                 "note": f"Rimborso annullamento {s.get('tracking_number', '')} ({actor_label})",
                 "shipment_id": sid, "created_at": now_iso(),
             })
+        elif s.get("payment_mode") == "instant" and s.get("stripe_session_id") and stripe.api_key:
+            # Rimborso automatico su Stripe per spedizioni instant annullate prima del ritiro
+            try:
+                sess = stripe.checkout.Session.retrieve(s["stripe_session_id"])
+                if getattr(sess, "payment_intent", None):
+                    stripe.Refund.create(payment_intent=sess.payment_intent)
+                    await db.shipments.update_one({"id": sid}, {"$set": {"stripe_refunded": True}})
+            except Exception as e:
+                logger.exception("Errore rimborso Stripe su annullamento %s: %s", sid, e)
 
     rid = s.get("reseller_id")
     reseller_doc = await db.resellers.find_one({"id": rid}) if rid else None
@@ -1688,7 +1874,7 @@ async def cancel_shipment(sid: str, user=Depends(require_approved)):
 
 
 def _simulate_status(s: dict) -> str:
-    if s.get("status") in ("cancelled", "awaiting_payment"):
+    if s.get("status") in ("cancelled", "awaiting_payment", "dispatch_failed", "paid_dispatch_pending", "failed"):
         return s["status"]
     try:
         created = datetime.fromisoformat(s["created_at"])
@@ -1759,7 +1945,7 @@ async def download_label(sid: str, user=Depends(require_approved)):
 
 @api_router.get("/shipments/export/xlsx")
 async def export_shipments(user=Depends(require_approved)):
-    q = tenant_filter(user, {"status": {"$ne": "awaiting_payment"}})
+    q = tenant_filter(user, {"status": {"$nin": ["awaiting_payment", "failed"]}})
     ships = await db.shipments.find(q, {"_id": 0, "label_pdf_base64": 0}).sort("created_at", -1).to_list(5000)
     wb = openpyxl.Workbook()
     ws = wb.active
@@ -1846,8 +2032,9 @@ async def wallet_topup(inp: TopUpRequest, user=Depends(require_approved)):
     pkg = CREDIT_PACKAGES.get(inp.package_id)
     if not pkg:
         raise HTTPException(400, "Pacchetto non valido")
-    success_url = f"{inp.origin_url}/payment/success?session_id={{CHECKOUT_SESSION_ID}}"
-    cancel_url = f"{inp.origin_url}/payment/cancel"
+    origin = FRONTEND_URL.rstrip("/")
+    success_url = f"{origin}/payment/success?session_id={{CHECKOUT_SESSION_ID}}"
+    cancel_url = f"{origin}/payment/cancel"
     try:
         session = stripe.checkout.Session.create(
             mode="payment",
@@ -1856,7 +2043,8 @@ async def wallet_topup(inp: TopUpRequest, user=Depends(require_approved)):
             metadata={"user_id": user["id"], "package_id": inp.package_id, "amount": str(pkg["amount"])},
         )
     except Exception as e:
-        raise HTTPException(500, f"Errore Stripe: {e}")
+        logger.exception("Errore Stripe topup: %s", e)
+        raise HTTPException(500, "Errore inizializzazione pagamento Stripe")
     await db.payment_transactions.insert_one({
         "session_id": session.id, "user_id": user["id"], "reseller_id": user.get("reseller_id"),
         "package_id": inp.package_id, "amount": pkg["amount"], "currency": "eur",
@@ -1864,6 +2052,55 @@ async def wallet_topup(inp: TopUpRequest, user=Depends(require_approved)):
         "created_at": now_iso(), "updated_at": now_iso(),
     })
     return {"checkout_url": session.url, "session_id": session.id}
+
+
+# 5. Funzione unica condivisa tra /payments/status e /stripe/webhook per accreditare correttamente Reseller o Cliente
+async def _process_confirmed_stripe_transaction(rec: dict):
+    kind = rec.get("kind", "wallet_topup")
+    session_id = rec["session_id"]
+
+    if kind == "shipment_instant" and rec.get("shipment_id"):
+        ship = await db.shipments.find_one({"id": rec["shipment_id"]})
+        owner = await db.users.find_one({"id": rec["user_id"]})
+        if ship and owner:
+            # Stato intermedio: incasso registrato prima di chiamare il corriere
+            await db.shipments.update_one(
+                {"id": ship["id"], "status": "awaiting_payment"},
+                {"$set": {"status": "paid_dispatch_pending", "paid_at": now_iso()}},
+            )
+            rid = ship.get("reseller_id")
+            reseller_doc = await db.resellers.find_one({"id": rid}) if rid else None
+            reservation = await _reserve_prepaid_funds_atomically(ship, owner, reseller_doc)
+            try:
+                ship = await _dispatch_shipment_to_carrier(ship, already_paid_instant=True)
+                await _issue_single_shipment_invoice(ship)
+            except HTTPException as exc:
+                await _rollback_reserved_prepaid_funds(ship, reservation, exc.detail)
+                # Non rilanciamo qui se chiamato dal webhook così Stripe riceve comunque 200 OK
+                logger.error("Dispatch fallito dopo pagamento per spedizione %s: %s", ship["id"], exc.detail)
+        return
+
+    amount = round(float(rec.get("amount") or 0.0), 2)
+    u_doc = await db.users.find_one({"id": rec["user_id"]})
+    if u_doc and u_doc.get("role") == "reseller_admin" and u_doc.get("reseller_id"):
+        await db.resellers.update_one({"id": u_doc["reseller_id"]}, {"$inc": {"credit_balance": amount}})
+        await db.users.update_many(
+            {"reseller_id": u_doc["reseller_id"], "role": "reseller_admin"},
+            {"$inc": {"credit_balance": amount}},
+        )
+        await db.reseller_ledger.insert_one({
+            "id": new_id(), "reseller_id": u_doc["reseller_id"],
+            "type": "stripe_topup", "amount": amount,
+            "note": "Ricarica online", "session_id": session_id, "created_at": now_iso(),
+        })
+    else:
+        await db.users.update_one({"id": rec["user_id"]}, {"$inc": {"credit_balance": amount}})
+        await db.ledger.insert_one({
+            "id": new_id(), "user_id": rec["user_id"], "reseller_id": rec.get("reseller_id"),
+            "type": "topup", "amount": amount,
+            "note": "Ricarica online", "session_id": session_id, "created_at": now_iso(),
+        })
+
 
 @api_router.get("/payments/status/{session_id}")
 async def payment_status(session_id: str, user=Depends(get_current_user)):
@@ -1882,28 +2119,7 @@ async def payment_status(session_id: str, user=Depends(get_current_user)):
                     {"$set": {"status": "completed", "payment_status": "paid", "updated_at": now_iso()}},
                 )
                 if result.modified_count > 0:
-                    if kind == "shipment_instant" and rec.get("shipment_id"):
-                        ship = await db.shipments.find_one({"id": rec["shipment_id"]})
-                        owner = await db.users.find_one({"id": rec["user_id"]})
-                        if ship and owner:
-                            ship = await _dispatch_shipment_to_carrier_and_bill(ship, owner)
-                            await _issue_single_shipment_invoice(ship)
-                    else:
-                        amount = rec.get("amount", 0.0)
-                        u_doc = await db.users.find_one({"id": rec["user_id"]})
-                        if u_doc and u_doc.get("role") == "reseller_admin" and u_doc.get("reseller_id"):
-                            await db.resellers.update_one({"id": u_doc["reseller_id"]}, {"$inc": {"credit_balance": amount}})
-                            await db.users.update_many({"reseller_id": u_doc["reseller_id"], "role": "reseller_admin"}, {"$inc": {"credit_balance": amount}})
-                            await db.reseller_ledger.insert_one({
-                                "id": new_id(), "reseller_id": u_doc["reseller_id"],
-                                "type": "stripe_topup", "amount": amount, "note": "Ricarica online", "created_at": now_iso()
-                            })
-                        else:
-                            await db.users.update_one({"id": rec["user_id"]}, {"$inc": {"credit_balance": amount}})
-                            await db.ledger.insert_one({
-                                "id": new_id(), "user_id": rec["user_id"], "reseller_id": rec.get("reseller_id"),
-                                "type": "topup", "amount": amount, "note": "Ricarica online", "session_id": session_id, "created_at": now_iso()
-                            })
+                    await _process_confirmed_stripe_transaction(rec)
                 rec = await db.payment_transactions.find_one({"session_id": session_id}, {"_id": 0})
         except HTTPException:
             raise
@@ -1935,23 +2151,12 @@ async def stripe_webhook(request: Request):
     if event["type"] == "checkout.session.completed":
         result = await db.payment_transactions.update_one(
             {"session_id": obj["id"], "payment_status": {"$ne": "paid"}},
-            {"$set": {"status": "completed", "payment_status": "paid", "updated_at": now_iso()}}
+            {"$set": {"status": "completed", "payment_status": "paid", "updated_at": now_iso()}},
         )
         if result.modified_count > 0:
             rec = await db.payment_transactions.find_one({"session_id": obj["id"]})
             if rec:
-                if rec.get("kind") == "shipment_instant" and rec.get("shipment_id"):
-                    ship = await db.shipments.find_one({"id": rec["shipment_id"]})
-                    owner = await db.users.find_one({"id": rec["user_id"]})
-                    if ship and owner:
-                        ship = await _dispatch_shipment_to_carrier_and_bill(ship, owner)
-                        await _issue_single_shipment_invoice(ship)
-                else:
-                    await db.users.update_one({"id": rec["user_id"]}, {"$inc": {"credit_balance": rec["amount"]}})
-                    await db.ledger.insert_one({
-                        "id": new_id(), "user_id": rec["user_id"], "reseller_id": rec.get("reseller_id"),
-                        "type": "topup", "amount": rec["amount"], "note": "Ricarica online", "session_id": obj["id"], "created_at": now_iso()
-                    })
+                await _process_confirmed_stripe_transaction(rec)
     return {"status": "ok"}
 
 @api_router.get("/invoices")
@@ -1966,7 +2171,7 @@ async def generate_invoice(user_id: str, admin=Depends(require_admin)):
     if admin.get("role") == "reseller_admin" and target.get("reseller_id") != admin.get("reseller_id"):
         raise HTTPException(403, "Utente di altro reseller")
     ships = await db.shipments.find(
-        {"user_id": user_id, "invoice_id": {"$exists": False}, "status": {"$nin": ["cancelled", "awaiting_payment"]}},
+        {"user_id": user_id, "invoice_id": {"$exists": False}, "status": {"$nin": ["cancelled", "awaiting_payment", "failed", "dispatch_failed"]}},
         {"_id": 0, "label_pdf_base64": 0}
     ).to_list(1000)
     if not ships:
@@ -2028,6 +2233,16 @@ async def invoice_pdf(iid: str, user=Depends(require_approved)):
 
 @app.on_event("startup")
 async def bootstrap():
+    # Indice unico parziale per idempotenza spedizioni
+    try:
+        await db.shipments.create_index(
+            [("user_id", 1), ("idempotency_key", 1)],
+            unique=True,
+            partialFilterExpression={"idempotency_key": {"$type": "string"}},
+        )
+    except Exception as e:
+        logger.warning("Index idempotency_key notice: %s", e)
+
     admin = await db.users.find_one({"email": "admin@spedportal.it"})
     if not admin:
         await db.users.insert_one({
@@ -2044,7 +2259,12 @@ async def bootstrap():
 
 @api_router.get("/")
 async def root():
-    return {"service": "SpedPortal API", "status": "ok", "fedex_live": is_fedex_configured()}
+    return {
+        "service": "SpedPortal API",
+        "status": "ok",
+        "demo_mode": DEMO_MODE,
+        "fedex_live": is_fedex_configured() and not DEMO_MODE,
+    }
 
 app.include_router(api_router)
 from extras import extra_router
