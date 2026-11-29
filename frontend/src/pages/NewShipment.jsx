@@ -254,6 +254,13 @@ const emptyAddr = { company_name: "", address: "", postal_code: "", city: "", pr
 const emptyParcel = { length: 30, width: 20, height: 15, weight: 1 };
 const STEPS = ["Mittente", "Destinatario", "Cosa Spedisci & Colli", "Servizi & Dogana", "Preventivo", "Conferma"];
 
+function createIdempotencyKey() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `idem-${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
+}
+
 function fileToBase64(file) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -318,6 +325,7 @@ export default function NewShipment() {
   );
   const [quotes, setQuotes] = useState(null);
   const [chosen, setChosen] = useState(quickState?.preselectedQuote || null);
+  const [idempotencyKey, setIdempotencyKey] = useState(() => createIdempotencyKey());
   const [addrCheck, setAddrCheck] = useState(null);
   const [checkingAddr, setCheckingAddr] = useState(false);
   const [streetWarning, setStreetWarning] = useState(null);
@@ -455,6 +463,7 @@ export default function NewShipment() {
 
   const handleSelectCarrier = async (q) => {
     setChosen(q);
+    setIdempotencyKey(createIdempotencyKey());
     setAddrCheck(null);
     if (q.carrier_id === "tnt") {
       setCheckingAddr(true);
@@ -519,6 +528,7 @@ export default function NewShipment() {
     }
     const prevKey = chosen ? getOptKey(chosen) : null;
     setLoading(true); setAddrCheck(null);
+    setIdempotencyKey(createIdempotencyKey());
     try {
       const r = await api.post("/shipments/quote", buildBody());
       setQuotes(r.data);
@@ -535,7 +545,7 @@ export default function NewShipment() {
   };
 
   const confirm = async () => {
-    if (!chosen) return;
+    if (!chosen || loading) return;
     setLoading(true);
     try {
       const r = await api.post("/shipments", {
@@ -544,6 +554,7 @@ export default function NewShipment() {
         service_type: chosen.service_type || "",
         expect_live: !!chosen.is_live,
         origin_url: window.location.origin,
+        idempotency_key: idempotencyKey,
       });
       if (r.data?.requires_payment && r.data?.checkout_url) {
         window.location.href = r.data.checkout_url;
