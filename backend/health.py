@@ -1,8 +1,12 @@
 import os
 import time
+import logging
 import httpx
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends, HTTPException
 from typing import Dict, Any
+from server import get_current_user
+
+logger = logging.getLogger("spedportal.health")
 
 health_router = APIRouter(prefix="/api/health", tags=["Health & Diagnostics"])
 
@@ -12,20 +16,26 @@ def get_database():
     return getattr(server, "db", None)
 
 
+async def require_super_admin_health(user=Depends(get_current_user)):
+    if user.get("role") != "super_admin":
+        raise HTTPException(403, "Accesso riservato al Super Admin")
+    return user
+
+
 @health_router.api_route("", methods=["GET", "HEAD"], summary="Liveness Probe Rapido")
 async def liveness_check():
     start_time = time.time()
     db_status = "down"
-
     db = get_database()
     if db is not None:
         try:
             await db.command("ping")
             db_status = "operational"
         except Exception as e:
-            db_status = f"unhealthy: {str(e)}"
+            logger.warning("Liveness DB ping failed: %s", e)
+            db_status = "unhealthy"
     else:
-        db_status = "database_reference_not_found"
+        db_status = "unhealthy"
 
     total_latency_ms = round((time.time() - start_time) * 1000, 2)
     overall_status = "operational" if db_status == "operational" else "degraded"
@@ -38,8 +48,8 @@ async def liveness_check():
     }
 
 
-@health_router.get("/deep", summary="Diagnostica Approfondita Fonti Esterne")
-async def deep_diagnostic_check():
+@health_router.get("/deep", summary="Diagnostica Approfondita Fonti Esterne (Solo Super Admin)")
+async def deep_diagnostic_check(_=Depends(require_super_admin_health)):
     results: Dict[str, Any] = {}
     is_degraded = False
 
@@ -54,21 +64,22 @@ async def deep_diagnostic_check():
                 "latency_ms": round((time.time() - t0) * 1000, 2),
             }
         except Exception as e:
+            logger.error("Deep health DB error: %s", e)
             is_degraded = True
             results["database"] = {
                 "status": "down",
-                "error": str(e),
+                "error": "Errore di connessione al database",
                 "latency_ms": round((time.time() - t0) * 1000, 2),
             }
     else:
         is_degraded = True
         results["database"] = {
             "status": "down",
-            "error": "Istanza database non inizializzata",
+            "error": "Database non inizializzato",
             "latency_ms": round((time.time() - t0) * 1000, 2),
         }
 
-    # 2. FedEx API
+    # 2. Connettore FedEx API
     t0 = time.time()
     fedex_base_url = os.getenv("FEDEX_BASE_URL", "https://apis-sandbox.fedex.com").rstrip("/")
     fedex_mode = "production" if ("apis.fedex.com" in fedex_base_url and "sandbox" not in fedex_base_url) else "sandbox"
@@ -94,63 +105,66 @@ async def deep_diagnostic_check():
                     "latency_ms": round((time.time() - t0) * 1000, 2),
                 }
     except Exception as e:
+        logger.warning("Deep health FedEx error: %s", e)
         is_degraded = True
         results["fedex_carrier"] = {
             "status": "unreachable",
             "mode": fedex_mode,
-            "error": str(e),
+            "error": "Endpoint corriere non raggiungibile",
             "latency_ms": round((time.time() - t0) * 1000, 2),
         }
 
-    # 3. Lookup CAP Zippopotam
+    # 3. Lookup CAP (Zippopotam)
     t0 = time.time()
     try:
-        async with httpx.AsyncClient(timeout=3.0) as client:
-            resp = await client.get("https://api.zippopotam.us/IT/20121")
+        async with httpx.AsyncClient(timeout=3.5) as client:
+            resp = await client.get("https://api.zippopotam.us/it/20121")
             results["geo_service"] = {
                 "status": "operational" if resp.status_code == 200 else "degraded",
                 "latency_ms": round((time.time() - t0) * 1000, 2),
             }
     except Exception as e:
+        logger.warning("Deep health Zippopotam error: %s", e)
         results["geo_service"] = {
             "status": "down",
-            "error": str(e),
+            "error": "Servizio lookup CAP non raggiungibile",
             "latency_ms": round((time.time() - t0) * 1000, 2),
         }
 
     # 4. Validazione Vie & Civici (OpenStreetMap Nominatim)
     t0 = time.time()
     try:
-        async with httpx.AsyncClient(timeout=4.0) as client:
+        async with httpx.AsyncClient(timeout=4.0, headers={"User-Agent": "SpedPortal-Diagnostics/1.0"}) as client:
             resp = await client.get(
                 "https://nominatim.openstreetmap.org/search",
-                params={"q": "Via Roma 1, 20121 Milano, IT", "format": "json", "limit": 1},
-                headers={"User-Agent": "SpedPortal-Diagnostics/1.0"},
+                params={"q": "Via Roma 1, 20121 Milano, Italia", "format": "json", "limit": 1},
             )
             results["address_validator"] = {
                 "status": "operational" if resp.status_code == 200 else "degraded",
                 "latency_ms": round((time.time() - t0) * 1000, 2),
             }
     except Exception as e:
+        logger.warning("Deep health Nominatim error: %s", e)
         results["address_validator"] = {
             "status": "down",
-            "error": str(e),
+            "error": "Stradario Nominatim non raggiungibile",
             "latency_ms": round((time.time() - t0) * 1000, 2),
         }
 
-    # 5. CDN Bandierine Nazioni (FlagCDN)
+    # 5. Asset Bandierine Nazioni (FlagCDN)
     t0 = time.time()
     try:
         async with httpx.AsyncClient(timeout=3.0) as client:
             resp = await client.head("https://flagcdn.com/w20/it.png")
-            results["flags_cdn"] = {
-                "status": "operational" if resp.status_code in [200, 304] else "degraded",
+            results["flag_cdn"] = {
+                "status": "operational" if resp.status_code in (200, 304) else "degraded",
                 "latency_ms": round((time.time() - t0) * 1000, 2),
             }
     except Exception as e:
-        results["flags_cdn"] = {
+        logger.warning("Deep health FlagCDN error: %s", e)
+        results["flag_cdn"] = {
             "status": "down",
-            "error": str(e),
+            "error": "CDN bandierine non raggiungibile",
             "latency_ms": round((time.time() - t0) * 1000, 2),
         }
 
@@ -164,7 +178,7 @@ async def deep_diagnostic_check():
         }
     else:
         try:
-            async with httpx.AsyncClient(timeout=3.0) as client:
+            async with httpx.AsyncClient(timeout=3.5) as client:
                 resp = await client.get(
                     "https://api.resend.com/domains",
                     headers={"Authorization": f"Bearer {resend_api_key}"},
@@ -175,9 +189,10 @@ async def deep_diagnostic_check():
                     "http_status": resp.status_code,
                 }
         except Exception as e:
+            logger.warning("Deep health Resend error: %s", e)
             results["email_service"] = {
                 "status": "unreachable",
-                "error": str(e),
+                "error": "API Resend non raggiungibile",
                 "latency_ms": round((time.time() - t0) * 1000, 2),
             }
 
