@@ -20,17 +20,10 @@ from reportlab.lib import colors as rl_colors
 import openpyxl
 from openpyxl.styles import Font, PatternFill
 
-from carriers.fedex import (
-    is_fedex_configured,
-    get_fedex_rates,
-    create_fedex_shipment,
-    cancel_fedex_shipment,
-    schedule_fedex_pickup,
-    cancel_fedex_pickup,
-    track_fedex_shipment,
-    validate_fedex_address,
-    get_fedex_transit_times,
-)
+from carriers.base import get_provider, get_live_carrier_ids
+import carriers.fedex  # noqa: F401 - registra FedExProvider nel registry
+import carriers.ups    # noqa: F401 - registra UPSProvider nel registry
+from carriers.fedex import is_fedex_configured, get_fedex_transit_times
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -68,7 +61,6 @@ EU_COUNTRIES = {
 EUROPE_EXTRA_COUNTRIES = {"GB", "UK", "CH", "NO", "IS", "LI", "AL", "RS", "BA", "ME", "MK", "MD", "UA", "TR"}
 NORTH_AMERICA_COUNTRIES = {"US", "CA", "MX"}
 ALL_CARRIER_IDS = ["brt", "gls", "dhl", "ups", "tnt", "poste"]
-LIVE_INTEGRATED_CARRIERS = {"tnt"}
 VALID_BILLING_TYPES = ("instant", "prepaid", "postpaid")
 VALID_USER_STATUSES = ("pending", "approved", "suspended")
 
@@ -711,7 +703,7 @@ MOCK_CARRIERS = [
     {"id": "gls", "name": "GLS", "logo": "GLS", "color": "#003366"},
     {"id": "dhl", "name": "DHL Express", "logo": "DHL", "color": "#ffcc00"},
     {"id": "ups", "name": "UPS", "logo": "UPS", "color": "#5c3317"},
-    {"id": "tnt", "name": "FedEx / TNT", "logo": "FDX", "color": "#4d148c"},
+    {"id": "tnt", "name": "FedEx", "logo": "FDX", "color": "#4d148c"},
     {"id": "poste", "name": "Poste Italiane", "logo": "PI", "color": "#003399"},
 ]
 
@@ -719,7 +711,8 @@ MOCK_CARRIERS = [
 async def list_carriers(_=Depends(require_approved)):
     if DEMO_MODE:
         return MOCK_CARRIERS
-    return [c for c in MOCK_CARRIERS if c["id"] in LIVE_INTEGRATED_CARRIERS]
+    live_ids = get_live_carrier_ids()
+    return [c for c in MOCK_CARRIERS if c["id"] in live_ids]
 
 def _zone_of(sender: Address, recipient: Address) -> dict:
     s = (sender.country or "IT").upper()
@@ -807,6 +800,7 @@ async def _resolve_tenant_carrier_options(user: dict, zone_macro: str = "NAZ") -
     rid = user.get("reseller_id")
     master_doc = await db.system_settings.find_one({"id": "master_carriers"}, {"_id": 0})
     master_carriers = (master_doc or {}).get("carriers") or {}
+    live_ids = get_live_carrier_ids()
 
     user_allowed = None
     if user.get("role") == "user" and user.get("allowed_carriers") is not None:
@@ -816,7 +810,7 @@ async def _resolve_tenant_carrier_options(user: dict, zone_macro: str = "NAZ") -
         out = {}
         for c in MOCK_CARRIERS:
             cid = c["id"]
-            if not DEMO_MODE and cid not in LIVE_INTEGRATED_CARRIERS:
+            if not DEMO_MODE and cid not in live_ids:
                 continue
             m = master_carriers.get(cid) or {}
             if m.get("status") == "verified" or DEMO_MODE:
@@ -841,8 +835,7 @@ async def _resolve_tenant_carrier_options(user: dict, zone_macro: str = "NAZ") -
 
     for c in MOCK_CARRIERS:
         cid = c["id"]
-        # In produzione (DEMO_MODE=false) esponiamo solo i corrieri realmente integrati
-        if not DEMO_MODE and cid not in LIVE_INTEGRATED_CARRIERS:
+        if not DEMO_MODE and cid not in live_ids:
             continue
         if user_allowed is not None and cid not in user_allowed:
             continue
@@ -978,12 +971,13 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
             continue
 
         reseller_mk_pair = await _reseller_markup_for_carrier(user, cid, zone_info["macro"])
+        provider = get_provider(cid)
 
-        if cid == "tnt" and not DEMO_MODE:
-            if not is_fedex_configured() or not opt["code"]:
+        if provider and provider.is_configured() and not DEMO_MODE:
+            if not opt["code"]:
                 continue
             try:
-                live_fedex_list = await get_fedex_rates(
+                live_rates = await provider.get_rates(
                     account_number=opt["code"],
                     sender=q.sender.model_dump(),
                     recipient=q.recipient.model_dump(),
@@ -1001,14 +995,14 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
                     cod_amount=q.services.cod_amount if q.services.cod else 0.0,
                 )
             except Exception as e:
-                logger.warning("FedEx Rate API non ha restituito tariffe: %s", e)
-                warnings.append(f"FedEx: {e}")
+                logger.warning("%s Rate API non ha restituito tariffe: %s", provider.carrier_name, e)
+                warnings.append(f"{provider.carrier_name}: {e}")
                 continue
 
-            for fx in live_fedex_list:
-                carrier_cost = fx["carrier_cost"]
-                raw_freight = fx["base_charge"]
-                raw_surcharge_items = list(fx["surcharge_list"])
+            for lr in live_rates:
+                carrier_cost = lr["carrier_cost"]
+                raw_freight = lr["base_charge"]
+                raw_surcharge_items = list(lr["surcharge_list"])
                 if q.services.neutral_delivery:
                     raw_surcharge_items.append({"type": "NEUTRAL", "label": "Consegna Neutra", "amount": 2.00})
                     carrier_cost = round(carrier_cost + 2.00, 2)
@@ -1019,15 +1013,15 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
                 quotes.append(
                     _build_quote_option(
                         cid=cid,
-                        carrier_label=fx["service_name"],
+                        carrier_label=lr["service_name"],
                         color=c["color"],
-                        service_type=fx["service_type"],
+                        service_type=lr["service_type"],
                         is_live=True,
                         carrier_cost=carrier_cost,
                         raw_freight=raw_freight,
                         raw_surcharge_items=raw_surcharge_items,
-                        transit=fx["transit_days"],
-                        commit_hint=fx.get("commit_hint", ""),
+                        transit=lr["transit_days"],
+                        commit_hint=lr.get("commit_hint", ""),
                         billed_weight=billed_weight,
                         zone_macro=zone_info["macro"],
                         opt=opt,
@@ -1111,9 +1105,12 @@ async def check_transit_times(q: QuoteRequest, _=Depends(require_approved)):
 
 @api_router.post("/shipments/validate-address")
 async def validate_shipment_address(inp: ValidateAddressInput, _=Depends(require_approved)):
-    if DEMO_MODE or inp.carrier_id != "tnt" or not is_fedex_configured():
+    if DEMO_MODE:
         return {"supported": False}
-    return await validate_fedex_address(inp.address.model_dump())
+    provider = get_provider(inp.carrier_id)
+    if not provider or not provider.is_configured():
+        return {"supported": False}
+    return await provider.validate_address(inp.address.model_dump())
 
 
 def _tracking_number(carrier_id: str) -> str:
@@ -1152,7 +1149,6 @@ async def _reserve_prepaid_funds_atomically(
     user_doc: dict,
     reseller_doc: Optional[dict],
 ) -> Dict[str, Any]:
-    """Scala in modo atomico ($gte) il saldo cliente e/o reseller PRIMA della chiamata al corriere."""
     rid = shipment.get("reseller_id")
     creator_role = shipment.get("created_by_role", user_doc.get("role", "user"))
     creator_name = shipment.get("user_company_name", user_doc.get("company_name", ""))
@@ -1186,7 +1182,6 @@ async def _reserve_prepaid_funds_atomically(
             {"$inc": {"credit_balance": -admin_charge_to_reseller}},
         )
         if res_r.modified_count == 0:
-            # Rollback immediato della prenotazione cliente se il wallet reseller non basta
             if reserved_user:
                 await db.users.update_one({"id": user_doc["id"]}, {"$inc": {"credit_balance": price}})
                 await db.ledger.insert_one({
@@ -1225,7 +1220,6 @@ async def _reserve_prepaid_funds_atomically(
 
 
 async def _rollback_reserved_prepaid_funds(shipment: dict, reservation: Dict[str, Any], reason: str):
-    """Riaccredita immediatamente i fondi prenotati se la creazione presso il corriere fallisce."""
     rid = shipment.get("reseller_id")
     if reservation.get("reserved_user") and reservation.get("user_amount", 0) > 0:
         amt = reservation["user_amount"]
@@ -1251,7 +1245,6 @@ async def _rollback_reserved_prepaid_funds(shipment: dict, reservation: Dict[str
 
 
 async def _dispatch_shipment_to_carrier(shipment: dict, already_paid_instant: bool = False) -> dict:
-    """Esegue la chiamata API al corriere e genera l'etichetta. In caso di errore dopo pagamento Stripe salva dispatch_failed."""
     if shipment.get("tracking_number") and shipment.get("status") == "created":
         return shipment
 
@@ -1266,10 +1259,11 @@ async def _dispatch_shipment_to_carrier(shipment: dict, already_paid_instant: bo
     fallback_paper = customs_needed
 
     etd_docs = shipment.pop("_pending_etd_docs", None) or []
+    provider = get_provider(cid)
 
-    if cid == "tnt" and not DEMO_MODE:
-        if not is_fedex_configured() or not code_used:
-            err_txt = "Credenziali FedEx non configurate"
+    if provider and not DEMO_MODE:
+        if not provider.is_configured() or not code_used:
+            err_txt = f"Credenziali {provider.carrier_name} non configurate"
             if already_paid_instant:
                 await db.shipments.update_one(
                     {"id": shipment["id"]},
@@ -1279,12 +1273,12 @@ async def _dispatch_shipment_to_carrier(shipment: dict, already_paid_instant: bo
         try:
             c_info = shipment.get("customs") or {}
             s_info = shipment.get("services") or {}
-            fx_ship = await create_fedex_shipment(
+            ship_res = await provider.create_shipment(
                 account_number=code_used,
                 sender=shipment["sender"],
                 recipient=shipment["recipient"],
                 parcels=shipment["parcels"],
-                service_type=shipment.get("service_type") or "INTERNATIONAL_PRIORITY",
+                service_type=shipment.get("service_type") or "",
                 parcel_type=shipment.get("parcel_type", "pacco"),
                 goods_description=shipment.get("goods_description", ""),
                 customs_required=customs_needed,
@@ -1298,14 +1292,14 @@ async def _dispatch_shipment_to_carrier(shipment: dict, already_paid_instant: bo
                 residential_delivery=bool(s_info.get("residential_delivery", False)),
                 cod_amount=float(s_info.get("cod_amount") or 0.0) if s_info.get("cod") else 0.0,
             )
-            if fx_ship.get("tracking_number"):
-                tracking_num = fx_ship["tracking_number"]
-            label_b64 = fx_ship.get("label_pdf_base64", "")
+            if ship_res.get("tracking_number"):
+                tracking_num = ship_res["tracking_number"]
+            label_b64 = ship_res.get("label_pdf_base64", "")
             is_live_shipment = True
-            paperless_ok = bool(fx_ship.get("paperless_ok", False))
-            fallback_paper = bool(fx_ship.get("fallback_paper", False))
+            paperless_ok = bool(ship_res.get("paperless_ok", False))
+            fallback_paper = bool(ship_res.get("fallback_paper", False))
         except Exception as e:
-            logger.exception("Errore creazione spedizione corriere: %s", e)
+            logger.exception("Errore creazione spedizione %s: %s", provider.carrier_name, e)
             err_msg = str(e)
             if already_paid_instant:
                 await db.shipments.update_one(
@@ -1352,7 +1346,6 @@ def _effective_user_billing_mode(user: dict, reseller_doc: Optional[dict]) -> st
 
 @api_router.post("/shipments")
 async def create_shipment(inp: CreateShipmentInput, user=Depends(require_approved)):
-    # 2. Idempotenza: se esiste già una spedizione con questa chiave per lo stesso utente, la restituiamo subito
     idem_key = (inp.idempotency_key or "").strip()
     if idem_key:
         existing_ship = await db.shipments.find_one(
@@ -1470,7 +1463,6 @@ async def create_shipment(inp: CreateShipmentInput, user=Depends(require_approve
     if billing_mode == "instant":
         if not stripe.api_key:
             raise HTTPException(400, "Gateway di pagamento istantaneo (Stripe) non configurato su Render")
-        # Usa esclusivamente FRONTEND_URL lato server (no open-redirect su origin_url client)
         origin = FRONTEND_URL.rstrip("/")
         success_url = f"{origin}/payment/success?session_id={{CHECKOUT_SESSION_ID}}"
         cancel_url = f"{origin}/payment/cancel"
@@ -1527,7 +1519,6 @@ async def create_shipment(inp: CreateShipmentInput, user=Depends(require_approve
             "shipment": _sanitize_shipment_for_role(shipment, creator_role),
         }
 
-    # 3. Addebito atomico PRIMA di chiamare il corriere + rollback automatico se fallisce
     reservation = await _reserve_prepaid_funds_atomically(shipment, user, reseller_doc)
     try:
         shipment = await _dispatch_shipment_to_carrier(shipment, already_paid_instant=False)
@@ -1543,7 +1534,6 @@ async def create_shipment(inp: CreateShipmentInput, user=Depends(require_approve
 
 @api_router.post("/shipments/{sid}/retry-dispatch")
 async def retry_failed_dispatch(sid: str, user=Depends(require_approved)):
-    """Riprova l'emissione lettera di vettura per una spedizione già pagata ma rimasta in dispatch_failed."""
     q = tenant_filter(user, {"id": sid})
     ship = await db.shipments.find_one(q)
     if not ship:
@@ -1584,12 +1574,13 @@ async def _sync_live_tracking(s: dict) -> dict:
     if s.get("status") in ("delivered", "cancelled", "awaiting_payment", "dispatch_failed", "paid_dispatch_pending", "failed"):
         return s
 
-    if DEMO_MODE or s.get("carrier_id") != "tnt" or not is_fedex_configured():
+    provider = get_provider(s.get("carrier_id", ""))
+    if DEMO_MODE or not provider or not provider.is_configured():
         if not s.get("is_live"):
             s["status"] = _simulate_status(s)
         return s
 
-    live = await track_fedex_shipment(s.get("tracking_number", ""))
+    live = await provider.track_shipment(s.get("tracking_number", ""))
     if live:
         updates: Dict[str, Any] = {
             "status": live["status"],
@@ -1681,10 +1672,11 @@ async def book_shipment_pickup(sid: str, inp: PickupRequestInput, user=Depends(r
 
     total_weight = sum(float(p.get("weight", 1)) for p in (s.get("parcels") or []))
     pkg_count = len(s.get("parcels") or []) or 1
+    provider = get_provider(s.get("carrier_id", ""))
 
-    if not DEMO_MODE and s.get("carrier_id") == "tnt" and s.get("is_live") and is_fedex_configured():
+    if not DEMO_MODE and provider and s.get("is_live") and provider.is_configured():
         try:
-            pk = await schedule_fedex_pickup(
+            pk = await provider.schedule_pickup(
                 account_number=s.get("carrier_code_used", ""),
                 sender=s.get("sender") or {},
                 recipient_country=(s.get("recipient") or {}).get("country", "IT"),
@@ -1745,9 +1737,10 @@ async def cancel_shipment_pickup(sid: str, user=Depends(require_approved)):
     if pk.get("status") != "scheduled":
         raise HTTPException(400, "Nessun ritiro attivo da annullare")
 
-    if not DEMO_MODE and s.get("carrier_id") == "tnt" and s.get("is_live") and is_fedex_configured():
+    provider = get_provider(s.get("carrier_id", ""))
+    if not DEMO_MODE and provider and s.get("is_live") and provider.is_configured():
         try:
-            await cancel_fedex_pickup(
+            await provider.cancel_pickup(
                 account_number=s.get("carrier_code_used", ""),
                 confirmation_code=pk.get("confirmation_code", ""),
                 scheduled_date=pk.get("scheduled_date", ""),
@@ -1786,11 +1779,12 @@ async def cancel_shipment(sid: str, user=Depends(require_approved)):
     if current_status != "created":
         raise HTTPException(400, "Impossibile annullare: la spedizione è già stata affidata al corriere")
 
-    if not DEMO_MODE and s.get("carrier_id") == "tnt" and s.get("is_live") and is_fedex_configured():
+    provider = get_provider(s.get("carrier_id", ""))
+    if not DEMO_MODE and provider and s.get("is_live") and provider.is_configured():
         account_num = s.get("carrier_code_used", "")
         sender_country = (s.get("sender") or {}).get("country", "IT")
         try:
-            await cancel_fedex_shipment(
+            await provider.cancel_shipment(
                 account_number=account_num,
                 tracking_number=s.get("tracking_number", ""),
                 sender_country_code=sender_country,
@@ -1812,7 +1806,6 @@ async def cancel_shipment(sid: str, user=Depends(require_approved)):
         "location": (s.get("sender") or {}).get("city", ""),
     }
 
-    # 4. Transizione atomica status != cancelled: evita doppi rimborsi su doppio click
     lock_res = await db.shipments.update_one(
         {"id": sid, "status": {"$ne": "cancelled"}},
         {
@@ -1841,7 +1834,6 @@ async def cancel_shipment(sid: str, user=Depends(require_approved)):
                 "shipment_id": sid, "created_at": now_iso(),
             })
         elif s.get("payment_mode") == "instant" and s.get("stripe_session_id") and stripe.api_key:
-            # Rimborso automatico su Stripe per spedizioni instant annullate prima del ritiro
             try:
                 sess = stripe.checkout.Session.retrieve(s["stripe_session_id"])
                 if getattr(sess, "payment_intent", None):
@@ -2054,7 +2046,6 @@ async def wallet_topup(inp: TopUpRequest, user=Depends(require_approved)):
     return {"checkout_url": session.url, "session_id": session.id}
 
 
-# 5. Funzione unica condivisa tra /payments/status e /stripe/webhook per accreditare correttamente Reseller o Cliente
 async def _process_confirmed_stripe_transaction(rec: dict):
     kind = rec.get("kind", "wallet_topup")
     session_id = rec["session_id"]
@@ -2063,7 +2054,6 @@ async def _process_confirmed_stripe_transaction(rec: dict):
         ship = await db.shipments.find_one({"id": rec["shipment_id"]})
         owner = await db.users.find_one({"id": rec["user_id"]})
         if ship and owner:
-            # Stato intermedio: incasso registrato prima di chiamare il corriere
             await db.shipments.update_one(
                 {"id": ship["id"], "status": "awaiting_payment"},
                 {"$set": {"status": "paid_dispatch_pending", "paid_at": now_iso()}},
@@ -2076,7 +2066,6 @@ async def _process_confirmed_stripe_transaction(rec: dict):
                 await _issue_single_shipment_invoice(ship)
             except HTTPException as exc:
                 await _rollback_reserved_prepaid_funds(ship, reservation, exc.detail)
-                # Non rilanciamo qui se chiamato dal webhook così Stripe riceve comunque 200 OK
                 logger.error("Dispatch fallito dopo pagamento per spedizione %s: %s", ship["id"], exc.detail)
         return
 
@@ -2233,7 +2222,6 @@ async def invoice_pdf(iid: str, user=Depends(require_approved)):
 
 @app.on_event("startup")
 async def bootstrap():
-    # Indice unico parziale per idempotenza spedizioni
     try:
         await db.shipments.create_index(
             [("user_id", 1), ("idempotency_key", 1)],
@@ -2263,7 +2251,7 @@ async def root():
         "service": "SpedPortal API",
         "status": "ok",
         "demo_mode": DEMO_MODE,
-        "fedex_live": is_fedex_configured() and not DEMO_MODE,
+        "live_carriers": sorted(list(get_live_carrier_ids())) if not DEMO_MODE else ALL_CARRIER_IDS,
     }
 
 app.include_router(api_router)
