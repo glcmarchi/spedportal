@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional
 import httpx
 
+from carriers.base import CarrierProvider, register_provider
+
 logger = logging.getLogger("spedportal.fedex")
 
 FEDEX_BASE_URL = os.environ.get("FEDEX_BASE_URL", "https://apis-sandbox.fedex.com").rstrip("/")
@@ -419,7 +421,6 @@ def _extract_net_charge(rated_details: List[Dict[str, Any]]) -> Dict[str, Any]:
             else:
                 agg_surcharges[key] = {"type": sc_type, "label": sc_label, "amount": amt}
 
-    # Evita doppio conteggio quando FedEx restituisce sia shipmentRateDetail.surCharges sia packageRateDetail.surCharges
     ship_sc = srd.get("surCharges") or []
     if ship_sc:
         _collect(ship_sc)
@@ -746,8 +747,6 @@ async def create_fedex_shipment(
         special_block["specialServiceTypes"] = special_types
         requested_shipment["shipmentSpecialServices"] = special_block
 
-    # FedEx REST richiede customsClearanceDetail per qualsiasi spedizione internazionale (anche intra-UE).
-    # Per destinazioni intra-UE passa automaticamente behind-the-scenes 1.00 EUR e DAP.
     if is_intl or customs_required:
         effective_incoterms = (incoterms or "DAP").upper() if customs_required else "DAP"
         duties_payor = "SENDER" if effective_incoterms == "DDP" else "RECIPIENT"
@@ -1055,3 +1054,37 @@ async def track_fedex_shipment(tracking_number: str) -> Optional[Dict[str, Any]]
             "actual_delivery": actual_delivery,
             "signed_by": signed_by,
         }
+
+
+class FedExProvider(CarrierProvider):
+    """Wrapper standardizzato per il registry multi-corriere (ID tecnico 'tnt' per retrocompatibilità DB)."""
+
+    carrier_id = "tnt"
+    carrier_name = "FedEx"
+
+    def is_configured(self) -> bool:
+        return is_fedex_configured()
+
+    async def get_rates(self, **kwargs) -> List[Dict[str, Any]]:
+        return await get_fedex_rates(**kwargs)
+
+    async def create_shipment(self, **kwargs) -> Dict[str, Any]:
+        return await create_fedex_shipment(**kwargs)
+
+    async def cancel_shipment(self, **kwargs) -> Dict[str, Any]:
+        return await cancel_fedex_shipment(**kwargs)
+
+    async def track_shipment(self, tracking_number: str) -> Optional[Dict[str, Any]]:
+        return await track_fedex_shipment(tracking_number)
+
+    async def validate_address(self, address: Dict[str, Any]) -> Dict[str, Any]:
+        return await validate_fedex_address(address)
+
+    async def schedule_pickup(self, **kwargs) -> Dict[str, Any]:
+        return await schedule_fedex_pickup(**kwargs)
+
+    async def cancel_pickup(self, **kwargs) -> Dict[str, Any]:
+        return await cancel_fedex_pickup(**kwargs)
+
+
+fedex_provider = register_provider(FedExProvider())
