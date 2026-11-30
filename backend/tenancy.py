@@ -89,11 +89,11 @@ CARRIER_SCHEMAS = {
         ],
     },
     "tnt": {
-        "name": "FedEx / TNT",
+        "name": "FedEx",
         "auth_type": "account_link",
-        "auth_note": "Inserisci il tuo Account Number FedEx/TNT (9 cifre) e avvia la verifica/autenticazione account.",
+        "auth_note": "Inserisci il tuo Account Number FedEx (9 cifre) e avvia la verifica/autenticazione account.",
         "fields": [
-            {"key": "account_number", "label": "Account Number FedEx / TNT", "type": "text", "required": True},
+            {"key": "account_number", "label": "Account Number FedEx", "type": "text", "required": True},
             {"key": "country_code", "label": "Nazione Contratto (es. IT)", "type": "text", "required": False},
         ],
     },
@@ -109,6 +109,31 @@ CARRIER_SCHEMAS = {
 }
 
 DEFAULT_POLICIES = {c: "admin_only" for c in DEFAULT_CARRIERS}
+
+MASKED_SECRET_PLACEHOLDER = "********"
+
+
+def _mask_carrier_values(carrier_id: str, values: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    if not values:
+        return {}
+    schema = CARRIER_SCHEMAS.get(carrier_id) or {}
+    secret_keys = {f["key"] for f in schema.get("fields", []) if f.get("type") == "password"}
+    out = dict(values)
+    for k in secret_keys:
+        if out.get(k):
+            out[k] = MASKED_SECRET_PLACEHOLDER
+    return out
+
+
+def _merge_masked_carrier_values(carrier_id: str, incoming: Dict[str, Any], existing: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    schema = CARRIER_SCHEMAS.get(carrier_id) or {}
+    secret_keys = {f["key"] for f in schema.get("fields", []) if f.get("type") == "password"}
+    merged = dict(incoming or {})
+    prev = existing or {}
+    for k in secret_keys:
+        if merged.get(k) == MASKED_SECRET_PLACEHOLDER and prev.get(k):
+            merged[k] = prev[k]
+    return merged
 
 
 def normalize_markup_rule(raw: Any, fallback_flat: float = 0.0, fallback_surcharge: float = 0.0) -> Dict[str, Any]:
@@ -296,6 +321,7 @@ async def list_master_carriers(_=Depends(require_super_admin)):
     doc = await db.system_settings.find_one({"id": "master_carriers"}, {"_id": 0})
     carriers = (doc or {}).get("carriers", {})
     for cid, cdata in carriers.items():
+        cdata["values"] = _mask_carrier_values(cid, cdata.get("values"))
         cdata["default_markup_rule"] = normalize_markup_rule(
             cdata.get("default_markup_rule"),
             cdata.get("default_markup_percent", 5.0),
@@ -306,11 +332,12 @@ async def list_master_carriers(_=Depends(require_super_admin)):
 
 @super_router.put("/master-carriers/{carrier_id}")
 async def save_master_carrier(carrier_id: str, inp: CarrierCredsSave, _=Depends(require_super_admin)):
-    _validate_carrier_payload(carrier_id, inp.values)
-    schema = CARRIER_SCHEMAS[carrier_id]
     existing_doc = await db.system_settings.find_one({"id": "master_carriers"}, {"_id": 0})
     existing_entry = ((existing_doc or {}).get("carriers") or {}).get(carrier_id) or {}
+    merged_values = _merge_masked_carrier_values(carrier_id, inp.values, existing_entry.get("values"))
+    _validate_carrier_payload(carrier_id, merged_values)
 
+    schema = CARRIER_SCHEMAS[carrier_id]
     status = existing_entry.get("status") if existing_entry.get("status") == "verified" else (
         "verified" if schema["auth_type"] == "credentials" else "pending_auth"
     )
@@ -322,8 +349,8 @@ async def save_master_carrier(carrier_id: str, inp: CarrierCredsSave, _=Depends(
         rule = normalize_markup_rule(existing_entry.get("default_markup_rule"), existing_entry.get("default_markup_percent", 5.0), 0.0)
 
     entry = {
-        "values": inp.values,
-        "primary_code": _extract_primary_code(carrier_id, inp.values),
+        "values": merged_values,
+        "primary_code": _extract_primary_code(carrier_id, merged_values),
         "auth_type": schema["auth_type"],
         "status": status,
         "default_markup_percent": rule["flat"],
@@ -335,7 +362,8 @@ async def save_master_carrier(carrier_id: str, inp: CarrierCredsSave, _=Depends(
         {"$set": {f"carriers.{carrier_id}": entry}},
         upsert=True,
     )
-    return {"ok": True, "carrier": entry}
+    masked_entry = {**entry, "values": _mask_carrier_values(carrier_id, entry["values"])}
+    return {"ok": True, "carrier": masked_entry}
 
 
 @super_router.post("/master-carriers/{carrier_id}/authenticate")
@@ -825,7 +853,9 @@ async def reseller_list_carriers(user=Depends(require_reseller_admin)):
         if pol == "disabled":
             continue
         schema = CARRIER_SCHEMAS[cid]
-        own = own_creds.get(cid) or {}
+        own = dict(own_creds.get(cid) or {})
+        if own.get("values"):
+            own["values"] = _mask_carrier_values(cid, own["values"])
         items.append({
             "carrier_id": cid,
             "name": schema["name"],
@@ -852,12 +882,15 @@ async def reseller_save_carrier(carrier_id: str, inp: CarrierCredsSave, user=Dep
     if policies.get(carrier_id) != "reseller_only":
         raise HTTPException(403, "L'amministratore non ha abilitato l'uso di codici propri per questo corriere")
 
-    _validate_carrier_payload(carrier_id, inp.values)
+    existing_own = ((res.get("carrier_credentials") or {}).get(carrier_id) or {}).get("values")
+    merged_values = _merge_masked_carrier_values(carrier_id, inp.values, existing_own)
+    _validate_carrier_payload(carrier_id, merged_values)
+
     schema = CARRIER_SCHEMAS[carrier_id]
     status = "verified" if schema["auth_type"] == "credentials" else "pending_auth"
     entry = {
-        "values": inp.values,
-        "primary_code": _extract_primary_code(carrier_id, inp.values),
+        "values": merged_values,
+        "primary_code": _extract_primary_code(carrier_id, merged_values),
         "auth_type": schema["auth_type"],
         "status": status,
         "updated_at": now_iso(),
@@ -866,7 +899,8 @@ async def reseller_save_carrier(carrier_id: str, inp: CarrierCredsSave, user=Dep
         {"id": user["reseller_id"]},
         {"$set": {f"carrier_credentials.{carrier_id}": entry}},
     )
-    return {"ok": True, "config": entry}
+    masked_entry = {**entry, "values": _mask_carrier_values(carrier_id, entry["values"])}
+    return {"ok": True, "config": masked_entry}
 
 
 @reseller_router.post("/carriers/{carrier_id}/authenticate")
