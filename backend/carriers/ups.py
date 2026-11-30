@@ -32,6 +32,37 @@ UPS_SERVICE_NAMES = {
     "96": "UPS Worldwide Express Freight",
 }
 
+UPS_SURCHARGE_LABELS = {
+    "100": "Supplemento Gestione Speciale",
+    "110": "Supplemento Contrassegno (COD)",
+    "120": "Consegna al Sabato",
+    "190": "Area Remota / Estesa",
+    "199": "Area Remota / Estesa",
+    "270": "Consegna Indirizzo Privato / Residenziale",
+    "300": "Assicurazione / Valore Dichiarato",
+    "374": "Supplemento Carburante (Fuel)",
+    "375": "Supplemento Carburante (Fuel)",
+    "376": "Supplemento Carburante (Fuel)",
+    "400": "Supplemento Carburante (Fuel)",
+    "401": "Supplemento Sicurezza / Trasporto",
+    "402": "Supplemento Alta Stagione / Demand",
+    "403": "Supplemento Alta Stagione / Demand",
+    "404": "Supplemento Alta Stagione / Demand",
+    "405": "Supplemento Alta Stagione / Demand",
+    "406": "Supplemento Alta Stagione / Demand",
+    "407": "Supplemento Alta Stagione / Demand",
+    "410": "Supplemento Area Estesa",
+    "430": "Supplemento Zona Metropolitana",
+    "431": "Supplemento Zona Estesa",
+    "432": "Supplemento Località Remota",
+    "433": "Supplemento Gestione Doganale",
+    "434": "Supplemento Operativo / Residenziale",
+    "440": "Supplemento Spedizione Non Impilabile",
+    "500": "Supplemento Fuori Misura / Large Package",
+    "510": "Supplemento Limite Massimo",
+    "540": "Supplemento Resa DDP",
+}
+
 
 def _ups_base_url() -> str:
     return os.environ.get("UPS_BASE_URL", "https://wwwcie.ups.com").rstrip("/")
@@ -168,6 +199,16 @@ def _extract_ups_error(resp: httpx.Response) -> str:
     return f"Errore HTTP {resp.status_code} da UPS"
 
 
+def _humanize_ups_surcharge(code: str, description: str) -> str:
+    clean_code = str(code or "").strip()
+    clean_desc = str(description or "").strip()
+    if clean_desc and not clean_desc.isdigit():
+        return clean_desc
+    if clean_code in UPS_SURCHARGE_LABELS:
+        return UPS_SURCHARGE_LABELS[clean_code]
+    return "Supplemento operativo UPS"
+
+
 class UPSProvider(CarrierProvider):
     carrier_id = "ups"
     carrier_name = "UPS"
@@ -203,8 +244,13 @@ class UPSProvider(CarrierProvider):
         if residential_delivery:
             ship_to_addr["ResidentialAddressIndicator"] = "Y"
 
+        s_cc = (sender.get("country") or "IT").strip().upper()[:2]
+        r_cc = (recipient.get("country") or "IT").strip().upper()[:2]
+        is_intl = s_cc != r_cc
+
         total_weight = sum(max(0.1, float(p.get("weight", 1.0))) for p in parcels)
         is_docs = parcel_type in ("documenti", "busta_documenti")
+        curr = (customs_currency or "EUR").strip().upper()[:3]
 
         shipment_payload: Dict[str, Any] = {
             "Shipper": {
@@ -232,7 +278,7 @@ class UPSProvider(CarrierProvider):
                 "UnitOfMeasurement": {"Code": "KGS", "Description": "Kilograms"},
                 "Weight": _fmt_weight(total_weight),
             },
-            "Package": _build_ups_packages(parcels, parcel_type, insured_value, customs_currency or "EUR"),
+            "Package": _build_ups_packages(parcels, parcel_type, insured_value, curr),
             "ShipmentRatingOptions": {"NegotiatedRatesIndicator": "Y"},
             "DeliveryTimeInformation": {
                 "PackageBillType": "02" if is_docs else "03",
@@ -243,6 +289,14 @@ class UPSProvider(CarrierProvider):
                 },
             },
         }
+
+        # UPS richiede InvoiceLineTotal su qualsiasi tratta internazionale (incluso intra-UE)
+        if is_intl or customs_required:
+            declared_val = max(1.0, float(customs_value or insured_value or 10.0))
+            shipment_payload["InvoiceLineTotal"] = {
+                "CurrencyCode": curr,
+                "MonetaryValue": f"{declared_val:.2f}",
+            }
 
         service_opts: Dict[str, Any] = {}
         if saturday_delivery:
@@ -292,18 +346,25 @@ class UPSProvider(CarrierProvider):
             if base_charge > total_cost:
                 base_charge = total_cost
 
-            surcharge_list: List[Dict[str, Any]] = []
+            agg_surcharges: Dict[str, Dict[str, Any]] = {}
             itemized = item.get("ItemizedCharges") or []
             if isinstance(itemized, dict):
                 itemized = [itemized]
             for ic in itemized:
                 amt = round(float(ic.get("MonetaryValue") or 0.0), 2)
                 if amt > 0:
-                    surcharge_list.append({
-                        "type": str(ic.get("Code", "SURCHARGE")),
-                        "label": ic.get("Description") or f"Supplemento UPS ({ic.get('Code', '')})",
-                        "amount": amt,
-                    })
+                    sc_code = str(ic.get("Code", "SURCHARGE"))
+                    label = _humanize_ups_surcharge(sc_code, ic.get("Description", ""))
+                    if label in agg_surcharges:
+                        agg_surcharges[label]["amount"] = round(agg_surcharges[label]["amount"] + amt, 2)
+                    else:
+                        agg_surcharges[label] = {
+                            "type": sc_code,
+                            "label": label,
+                            "amount": amt,
+                        }
+
+            surcharge_list = list(agg_surcharges.values())
 
             if not surcharge_list and total_cost > base_charge:
                 diff = round(total_cost - base_charge, 2)
@@ -315,7 +376,7 @@ class UPSProvider(CarrierProvider):
 
             tit = item.get("TimeInTransit") or {}
             svc_summary = (tit.get("ServiceSummary") or {}).get("EstimatedArrival") or {}
-            transit_days = int(svc_summary.get("BusinessDaysInTransit") or (1 if (recipient.get("country") or "IT").upper() == "IT" else 3))
+            transit_days = int(svc_summary.get("BusinessDaysInTransit") or (1 if r_cc == "IT" else 3))
             arr_date = svc_summary.get("Arrival", {}).get("Date", "")
             arr_time = svc_summary.get("Arrival", {}).get("Time", "")
             commit_hint = ""
@@ -389,6 +450,11 @@ class UPSProvider(CarrierProvider):
         if residential_delivery:
             ship_to_addr["ResidentialAddressIndicator"] = "Y"
 
+        s_cc = (sender.get("country") or "IT").strip().upper()[:2]
+        r_cc = (recipient.get("country") or "IT").strip().upper()[:2]
+        is_intl = s_cc != r_cc
+        curr = (customs_currency or "EUR").strip().upper()[:3]
+
         bill_charge: Dict[str, Any] = {
             "Type": "01",
             "BillShipper": {"AccountNumber": acc},
@@ -420,9 +486,16 @@ class UPSProvider(CarrierProvider):
             },
             "PaymentInformation": {"ShipmentCharge": charges},
             "Service": {"Code": svc_code, "Description": UPS_SERVICE_NAMES.get(svc_code, "UPS")},
-            "Package": _build_ups_packages(parcels, parcel_type, insured_value, customs_currency or "EUR"),
+            "Package": _build_ups_packages(parcels, parcel_type, insured_value, curr),
             "ShipmentRatingOptions": {"NegotiatedRatesIndicator": "Y"},
         }
+
+        if is_intl or customs_required:
+            declared_val = max(1.0, float(customs_value or insured_value or 10.0))
+            shipment_body["InvoiceLineTotal"] = {
+                "CurrencyCode": curr,
+                "MonetaryValue": f"{declared_val:.2f}",
+            }
 
         service_opts: Dict[str, Any] = {}
         if saturday_delivery:
@@ -442,7 +515,7 @@ class UPSProvider(CarrierProvider):
                 "InvoiceDate": time.strftime("%Y%m%d"),
                 "ReasonForExport": "SALE",
                 "TermsOfShipment": (incoterms or "DAP").upper(),
-                "CurrencyCode": (customs_currency or "EUR").upper(),
+                "CurrencyCode": curr,
                 "Product": [
                     {
                         "Description": [(goods_description or "Merchandise")[:35]],
@@ -452,7 +525,7 @@ class UPSProvider(CarrierProvider):
                             "Value": f"{val_tot:.2f}",
                         },
                         "CommodityCode": (hs_code or "999999")[:15],
-                        "OriginCountryCode": (sender.get("country") or "IT").upper()[:2],
+                        "OriginCountryCode": s_cc,
                     }
                 ],
             }
