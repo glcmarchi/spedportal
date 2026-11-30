@@ -82,8 +82,12 @@ def _ups_headers(token: str) -> Dict[str, str]:
 
 
 def _clean_account(account_number: str) -> str:
-    acc = (account_number or os.environ.get("UPS_ACCOUNT_NUMBER", "")).strip().upper()
-    return acc
+    return (account_number or os.environ.get("UPS_ACCOUNT_NUMBER", "")).strip().upper()
+
+
+def _fmt_weight(w: Any) -> str:
+    val = round(max(0.1, float(w or 1.0)), 2)
+    return f"{val:g}"
 
 
 def _format_ups_address(addr: Dict[str, Any]) -> Dict[str, Any]:
@@ -106,25 +110,29 @@ def _build_ups_packages(
     insured_value: float = 0.0,
     currency: str = "EUR",
 ) -> List[Dict[str, Any]]:
-    pkg_code = "01" if parcel_type in ("documenti", "busta_documenti") else ("04" if parcel_type == "busta_imbottita" else "02")
+    is_letter = parcel_type in ("documenti", "busta_documenti")
+    pkg_code = "01" if is_letter else ("04" if parcel_type == "busta_imbottita" else "02")
     pkgs = []
     per_pkg_ins = round(insured_value / max(1, len(parcels)), 2) if insured_value > 0 else 0.0
 
     for p in parcels:
+        w_val = max(0.1, float(p.get("weight", 1.0)))
+        effective_code = "04" if (is_letter and w_val > 0.5) else pkg_code
         pkg: Dict[str, Any] = {
-            "Packaging": {"Code": pkg_code, "Description": "Package"},
-            "PackagingType": {"Code": pkg_code, "Description": "Package"},
-            "Dimensions": {
+            "Packaging": {"Code": effective_code, "Description": "Package"},
+            "PackagingType": {"Code": effective_code, "Description": "Package"},
+            "PackageWeight": {
+                "UnitOfMeasurement": {"Code": "KGS", "Description": "Kilograms"},
+                "Weight": _fmt_weight(w_val),
+            },
+        }
+        if effective_code != "01":
+            pkg["Dimensions"] = {
                 "UnitOfMeasurement": {"Code": "CM", "Description": "Centimeters"},
                 "Length": str(max(1, int(round(float(p.get("length", 30)))))),
                 "Width": str(max(1, int(round(float(p.get("width", 20)))))),
                 "Height": str(max(1, int(round(float(p.get("height", 15)))))),
-            },
-            "PackageWeight": {
-                "UnitOfMeasurement": {"Code": "KGS", "Description": "Kilograms"},
-                "Weight": f"{max(0.1, float(p.get('weight', 1.0))):.2f}",
-            },
-        }
+            }
         if per_pkg_ins > 0:
             pkg["PackageServiceOptions"] = {
                 "DeclaredValue": {
@@ -195,6 +203,9 @@ class UPSProvider(CarrierProvider):
         if residential_delivery:
             ship_to_addr["ResidentialAddressIndicator"] = "Y"
 
+        total_weight = sum(max(0.1, float(p.get("weight", 1.0))) for p in parcels)
+        is_docs = parcel_type in ("documenti", "busta_documenti")
+
         shipment_payload: Dict[str, Any] = {
             "Shipper": {
                 "Name": (sender.get("company_name") or "Mittente")[:35],
@@ -217,9 +228,20 @@ class UPSProvider(CarrierProvider):
                     }
                 ]
             },
+            "ShipmentTotalWeight": {
+                "UnitOfMeasurement": {"Code": "KGS", "Description": "Kilograms"},
+                "Weight": _fmt_weight(total_weight),
+            },
             "Package": _build_ups_packages(parcels, parcel_type, insured_value, customs_currency or "EUR"),
             "ShipmentRatingOptions": {"NegotiatedRatesIndicator": "Y"},
-            "DeliveryTimeInformation": {"PackageBillType": "02" if parcel_type in ("documenti", "busta_documenti") else "03"},
+            "DeliveryTimeInformation": {
+                "PackageBillType": "02" if is_docs else "03",
+                "Pickup": {"Date": time.strftime("%Y%m%d")},
+                "ShipmentTotalWeight": {
+                    "UnitOfMeasurement": {"Code": "KGS", "Description": "Kilograms"},
+                    "Weight": _fmt_weight(total_weight),
+                },
+            },
         }
 
         service_opts: Dict[str, Any] = {}
@@ -259,7 +281,6 @@ class UPSProvider(CarrierProvider):
             svc_code = str(svc.get("Code", "")).strip()
             svc_label = UPS_SERVICE_NAMES.get(svc_code) or svc.get("Description") or f"UPS Service {svc_code}"
 
-            # Preferisci tariffe negoziate se presenti
             neg = (item.get("NegotiatedRateCharges") or {}).get("TotalCharge")
             tot_obj = neg if neg and neg.get("MonetaryValue") else (item.get("TotalCharges") or {})
             total_cost = round(float(tot_obj.get("MonetaryValue") or 0.0), 2)
@@ -685,7 +706,7 @@ class UPSProvider(CarrierProvider):
                     }
                 ],
                 "TotalWeight": {
-                    "Weight": f"{max(0.1, total_weight):.1f}",
+                    "Weight": _fmt_weight(total_weight),
                     "UnitOfMeasurement": "KGS",
                 },
                 "OverweightIndicator": "Y" if total_weight > 32 else "N",
