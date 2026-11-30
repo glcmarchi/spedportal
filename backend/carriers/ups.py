@@ -56,7 +56,7 @@ UPS_SURCHARGE_LABELS = {
     "431": "Supplemento Zona Estesa",
     "432": "Supplemento Località Remota",
     "433": "Supplemento Gestione Doganale",
-    "434": "Supplemento Operativo / Residenziale",
+    "434": "Supplemento Operativo / Sicurezza UPS",
     "440": "Supplemento Spedizione Non Impilabile",
     "500": "Supplemento Fuori Misura / Large Package",
     "510": "Supplemento Limite Massimo",
@@ -281,7 +281,7 @@ class UPSProvider(CarrierProvider):
             "Package": _build_ups_packages(parcels, parcel_type, insured_value, curr),
             "ShipmentRatingOptions": {"NegotiatedRatesIndicator": "Y"},
             "DeliveryTimeInformation": {
-                "PackageBillType": "02" if is_docs else "03",
+                "PackageBillType": "02" if (is_docs and is_intl) else "03",
                 "Pickup": {"Date": time.strftime("%Y%m%d")},
                 "ShipmentTotalWeight": {
                     "UnitOfMeasurement": {"Code": "KGS", "Description": "Kilograms"},
