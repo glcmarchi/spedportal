@@ -982,11 +982,6 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
     warnings: List[str] = []
 
     optional_labels = _requested_optional_surcharge_labels(q.services)
-    has_carrier_optional_flags = bool(
-        q.services.saturday_delivery
-        or (q.services.cod and q.services.cod_amount > 0)
-        or (q.services.insurance and q.services.insurance_value > 0)
-    )
 
     for c in MOCK_CARRIERS:
         cid = c["id"]
@@ -1000,43 +995,98 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
         if provider and provider.is_configured() and not DEMO_MODE:
             if not opt["code"]:
                 continue
-            primary_rates = []
-            primary_err: Optional[str] = None
-            try:
-                primary_rates = await provider.get_rates(
-                    account_number=opt["code"],
-                    sender=q.sender.model_dump(),
-                    recipient=q.recipient.model_dump(),
-                    parcels=[p.model_dump() for p in q.parcels],
-                    parcel_type=q.parcel_type,
-                    customs_required=customs_needed,
-                    incoterms=q.customs.incoterms,
-                    customs_value=q.customs.customs_value,
-                    customs_currency=q.customs.customs_currency,
-                    hs_code=q.customs.hs_code or "",
-                    goods_description=q.goods_description,
-                    insured_value=q.services.insurance_value if q.services.insurance else 0.0,
-                    saturday_delivery=q.services.saturday_delivery,
-                    residential_delivery=q.services.residential_delivery,
-                    cod_amount=q.services.cod_amount if q.services.cod else 0.0,
-                )
-            except Exception as e:
-                primary_err = str(e)
-                logger.info("%s Rate API (con supplementi): %s", provider.carrier_name, primary_err)
 
-            if primary_rates:
-                for lr in primary_rates:
+            # Scala di tentativi progressivi per garantire che un supplemento/imballo non nasconda il corriere
+            attempts: List[Dict[str, Any]] = [
+                {
+                    "parcel_type": q.parcel_type,
+                    "insured_value": q.services.insurance_value if q.services.insurance else 0.0,
+                    "saturday_delivery": q.services.saturday_delivery,
+                    "residential_delivery": q.services.residential_delivery,
+                    "cod_amount": q.services.cod_amount if q.services.cod else 0.0,
+                    "neutral_delivery": q.services.neutral_delivery,
+                    "missing": [],
+                }
+            ]
+
+            # Step intermedio: rimuove solo Consegna al Sabato / Neutra mantenendo Assicurazione e COD
+            if q.services.saturday_delivery or q.services.neutral_delivery:
+                step2_missing = []
+                if q.services.saturday_delivery:
+                    step2_missing.append("Consegna al Sabato")
+                if q.services.neutral_delivery:
+                    step2_missing.append("Consegna Neutra")
+                attempts.append({
+                    "parcel_type": q.parcel_type,
+                    "insured_value": q.services.insurance_value if q.services.insurance else 0.0,
+                    "saturday_delivery": False,
+                    "residential_delivery": q.services.residential_delivery,
+                    "cod_amount": q.services.cod_amount if q.services.cod else 0.0,
+                    "neutral_delivery": False,
+                    "missing": step2_missing,
+                })
+
+            # Step finale: tariffa base pulita su imballo standard senza supplementi opzionali
+            all_missing = list(optional_labels)
+            if q.services.residential_delivery:
+                all_missing.append("Consegna Residenziale")
+            if all_missing or q.parcel_type != "pacco":
+                attempts.append({
+                    "parcel_type": "pacco",
+                    "insured_value": 0.0,
+                    "saturday_delivery": False,
+                    "residential_delivery": False,
+                    "cod_amount": 0.0,
+                    "neutral_delivery": False,
+                    "missing": all_missing if all_missing else ["Imballaggio Standard"],
+                })
+
+            matched_rates = []
+            matched_cfg = attempts[0]
+            last_err: Optional[str] = None
+
+            for cfg in attempts:
+                try:
+                    rates = await provider.get_rates(
+                        account_number=opt["code"],
+                        sender=q.sender.model_dump(),
+                        recipient=q.recipient.model_dump(),
+                        parcels=[p.model_dump() for p in q.parcels],
+                        parcel_type=cfg["parcel_type"],
+                        customs_required=customs_needed,
+                        incoterms=q.customs.incoterms,
+                        customs_value=q.customs.customs_value,
+                        customs_currency=q.customs.customs_currency,
+                        hs_code=q.customs.hs_code or "",
+                        goods_description=q.goods_description,
+                        insured_value=cfg["insured_value"],
+                        saturday_delivery=cfg["saturday_delivery"],
+                        residential_delivery=cfg["residential_delivery"],
+                        cod_amount=cfg["cod_amount"],
+                    )
+                    if rates:
+                        matched_rates = rates
+                        matched_cfg = cfg
+                        break
+                except Exception as e:
+                    last_err = str(e)
+                    logger.info("%s Rate API tentativo (%s): %s", provider.carrier_name, cfg["missing"], last_err)
+
+            if matched_rates:
+                is_alt = len(matched_cfg["missing"]) > 0
+                target_bucket = alternative_quotes if is_alt else quotes
+                for lr in matched_rates:
                     carrier_cost = lr["carrier_cost"]
                     raw_freight = lr["base_charge"]
                     raw_surcharge_items = list(lr["surcharge_list"])
-                    if q.services.neutral_delivery:
+                    if matched_cfg["neutral_delivery"]:
                         raw_surcharge_items.append({"type": "NEUTRAL", "label": "Consegna Neutra", "amount": 2.00})
                         carrier_cost = round(carrier_cost + 2.00, 2)
                     if customs_needed and (q.customs.incoterms or "DAP").upper() == "DDP":
                         raw_surcharge_items.append({"type": "DDP", "label": "Gestione Resa DDP (Dazi Mittente)", "amount": 15.00})
                         carrier_cost = round(carrier_cost + 15.00, 2)
 
-                    quotes.append(
+                    target_bucket.append(
                         _build_quote_option(
                             cid=cid,
                             carrier_label=lr["service_name"],
@@ -1052,60 +1102,11 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
                             zone_macro=zone_info["macro"],
                             opt=opt,
                             reseller_mk_pair=reseller_mk_pair,
-                            missing_surcharges=None,
+                            missing_surcharges=matched_cfg["missing"] if is_alt else None,
                         )
                     )
-            elif has_carrier_optional_flags:
-                # Fallback automatico senza i supplementi opzionali non supportati dal corriere
-                try:
-                    fallback_rates = await provider.get_rates(
-                        account_number=opt["code"],
-                        sender=q.sender.model_dump(),
-                        recipient=q.recipient.model_dump(),
-                        parcels=[p.model_dump() for p in q.parcels],
-                        parcel_type=q.parcel_type,
-                        customs_required=customs_needed,
-                        incoterms=q.customs.incoterms,
-                        customs_value=q.customs.customs_value,
-                        customs_currency=q.customs.customs_currency,
-                        hs_code=q.customs.hs_code or "",
-                        goods_description=q.goods_description,
-                        insured_value=0.0,
-                        saturday_delivery=False,
-                        residential_delivery=q.services.residential_delivery,
-                        cod_amount=0.0,
-                    )
-                    for lr in fallback_rates:
-                        carrier_cost = lr["carrier_cost"]
-                        raw_freight = lr["base_charge"]
-                        raw_surcharge_items = list(lr["surcharge_list"])
-                        if customs_needed and (q.customs.incoterms or "DAP").upper() == "DDP":
-                            raw_surcharge_items.append({"type": "DDP", "label": "Gestione Resa DDP (Dazi Mittente)", "amount": 15.00})
-                            carrier_cost = round(carrier_cost + 15.00, 2)
-
-                        alternative_quotes.append(
-                            _build_quote_option(
-                                cid=cid,
-                                carrier_label=lr["service_name"],
-                                color=c["color"],
-                                service_type=lr["service_type"],
-                                is_live=True,
-                                carrier_cost=carrier_cost,
-                                raw_freight=raw_freight,
-                                raw_surcharge_items=raw_surcharge_items,
-                                transit=lr["transit_days"],
-                                commit_hint=lr.get("commit_hint", ""),
-                                billed_weight=billed_weight,
-                                zone_macro=zone_info["macro"],
-                                opt=opt,
-                                reseller_mk_pair=reseller_mk_pair,
-                                missing_surcharges=optional_labels,
-                            )
-                        )
-                except Exception as fb_err:
-                    warnings.append(f"{provider.carrier_name}: {fb_err}")
-            elif primary_err:
-                warnings.append(f"{provider.carrier_name}: {primary_err}")
+            elif last_err:
+                warnings.append(f"{provider.carrier_name}: {last_err}")
         else:
             bk = _mock_carrier_breakdown(cid, billed_weight, zone_info, len(q.parcels), q.services, q.customs, customs_needed)
             transit = 1 if zone_info["macro"] == "NAZ" else (3 if cid in ["dhl", "ups"] else 5)
@@ -1171,7 +1172,7 @@ async def quote_shipment(q: QuoteRequest, user=Depends(require_approved)):
             "quotes": _sanitize_quote_list_for_user(full["quotes"]),
             "alternative_quotes": _sanitize_quote_list_for_user(full["alternative_quotes"]),
             "missing_surcharge_labels": full["missing_surcharge_labels"],
-            "warnings": full["warnings"],
+            "warnings": [],
             "billed_weight": full["billed_weight"],
             "zone": full["zone"],
             "is_extra_eu": full["is_extra_eu"],
@@ -1452,6 +1453,7 @@ async def create_shipment(inp: CreateShipmentInput, user=Depends(require_approve
 
     effective_quote = inp.quote.model_copy(deep=True)
     if inp.is_alternative:
+        effective_quote.parcel_type = "pacco"
         effective_quote.services.saturday_delivery = False
         effective_quote.services.cod = False
         effective_quote.services.cod_amount = 0
@@ -1460,7 +1462,8 @@ async def create_shipment(inp: CreateShipmentInput, user=Depends(require_approve
         effective_quote.services.neutral_delivery = False
 
     full_quotes = await _compute_quotes_internal(effective_quote, user)
-    matching = [q for q in full_quotes["quotes"] if q["carrier_id"] == inp.carrier_id]
+    all_candidates = full_quotes["quotes"] + full_quotes["alternative_quotes"]
+    matching = [q for q in all_candidates if q["carrier_id"] == inp.carrier_id]
     chosen = None
     if inp.service_type:
         chosen = next((q for q in matching if q.get("service_type") == inp.service_type), None)
