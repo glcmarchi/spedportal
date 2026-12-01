@@ -1,9 +1,10 @@
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useAuth } from "@/lib/auth";
+import { api } from "@/lib/api";
 import { toast } from "sonner";
 import { Truck, ArrowRight } from "@phosphor-icons/react";
 
@@ -13,6 +14,19 @@ export default function Login() {
   const [email, setEmail] = useState("");
   const [pw, setPw] = useState("");
   const [loading, setLoading] = useState(false);
+  const [isDemoMode, setIsDemoMode] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    api.get("/")
+      .then((res) => {
+        if (active) setIsDemoMode(!!res.data?.demo_mode);
+      })
+      .catch(() => {
+        if (active) setIsDemoMode(false);
+      });
+    return () => { active = false; };
+  }, []);
 
   const submit = async (e) => {
     e.preventDefault();
@@ -68,11 +82,31 @@ export default function Login() {
             <Link data-testid="goto-forgot" to="/forgot-password" className="text-slate-500 hover:text-slate-900">Password dimenticata?</Link>
           </div>
 
-          <div className="mt-8 p-4 bg-slate-50 border border-slate-200 rounded-sm text-xs text-slate-600 space-y-1">
-            <div className="label-caps mb-1">Credenziali Demo</div>
-            <div><b>Super Admin:</b> admin@spedportal.it / Admin@2026</div>
-            <div><b>Reseller Admin:</b> reseller@spedportal.it / Reseller@2026</div>
-          </div>
+          {isDemoMode && (
+            <div className="mt-8 p-4 bg-slate-50 border border-slate-200 rounded-sm text-xs text-slate-600 space-y-2">
+              <div className="label-caps text-orange-600">Accesso Rapido · Ambiente Demo</div>
+              <div className="flex items-center justify-between gap-2">
+                <span><b>Super Admin:</b> admin@spedportal.it</span>
+                <button
+                  type="button"
+                  onClick={() => { setEmail("admin@spedportal.it"); setPw("Admin@2026"); }}
+                  className="px-2 py-1 bg-white border border-slate-300 hover:border-orange-600 rounded-sm font-semibold text-slate-800"
+                >
+                  Compila
+                </button>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span><b>Reseller Admin:</b> reseller@spedportal.it</span>
+                <button
+                  type="button"
+                  onClick={() => { setEmail("reseller@spedportal.it"); setPw("Reseller@2026"); }}
+                  className="px-2 py-1 bg-white border border-slate-300 hover:border-orange-600 rounded-sm font-semibold text-slate-800"
+                >
+                  Compila
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       </div>
 
