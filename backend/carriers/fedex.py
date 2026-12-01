@@ -494,29 +494,27 @@ def _build_commodity_item(
     return item
 
 
-async def get_fedex_rates(
+def _build_rate_payload(
     account_number: str,
     sender: Dict[str, Any],
     recipient: Dict[str, Any],
     parcels: List[Dict[str, Any]],
-    parcel_type: str = "pacco",
-    customs_required: bool = False,
-    incoterms: str = "DAP",
-    customs_value: float = 0.0,
-    customs_currency: str = "EUR",
-    hs_code: str = "",
-    goods_description: str = "",
-    insured_value: float = 0.0,
-    saturday_delivery: bool = False,
-    residential_delivery: bool = False,
-    cod_amount: float = 0.0,
-) -> List[Dict[str, Any]]:
-    token = await get_fedex_token()
+    pkg_type: str,
+    parcel_type: str,
+    customs_required: bool,
+    customs_value: float,
+    customs_currency: str,
+    hs_code: str,
+    goods_description: str,
+    insured_value: float,
+    saturday_delivery: bool,
+    residential_delivery: bool,
+    cod_amount: float,
+) -> Dict[str, Any]:
     ship_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     s_country = (sender.get("country") or "IT").upper()
     r_country = (recipient.get("country") or "IT").upper()
     is_intl = s_country != r_country
-    pkg_type = resolve_fedex_packaging(parcel_type, parcels)
     is_env = pkg_type == "FEDEX_ENVELOPE"
 
     requested_shipment: Dict[str, Any] = {
@@ -564,26 +562,72 @@ async def get_fedex_rates(
             "commodities": [comm],
         }
 
-    payload = {
+    return {
         "accountNumber": {"value": str(account_number).strip()},
-        "rateRequestControlParameters": {
-            "returnTransitTimes": True,
-        },
+        "rateRequestControlParameters": {"returnTransitTimes": True},
         "requestedShipment": requested_shipment,
     }
 
+
+async def get_fedex_rates(
+    account_number: str,
+    sender: Dict[str, Any],
+    recipient: Dict[str, Any],
+    parcels: List[Dict[str, Any]],
+    parcel_type: str = "pacco",
+    customs_required: bool = False,
+    incoterms: str = "DAP",
+    customs_value: float = 0.0,
+    customs_currency: str = "EUR",
+    hs_code: str = "",
+    goods_description: str = "",
+    insured_value: float = 0.0,
+    saturday_delivery: bool = False,
+    residential_delivery: bool = False,
+    cod_amount: float = 0.0,
+) -> List[Dict[str, Any]]:
+    token = await get_fedex_token()
+    s_country = (sender.get("country") or "IT").upper()
+    r_country = (recipient.get("country") or "IT").upper()
+    is_intl = s_country != r_country
+    initial_pkg = resolve_fedex_packaging(parcel_type, parcels)
+    pkg_candidates = [initial_pkg] if initial_pkg == "YOUR_PACKAGING" else [initial_pkg, "YOUR_PACKAGING"]
+
+    resp = None
     async with httpx.AsyncClient(timeout=25.0) as client:
-        resp = None
-        for attempt in range(2):
-            resp = await client.post(
-                f"{FEDEX_BASE_URL}/rate/v1/rates/quotes",
-                json=payload,
-                headers=_headers(token),
+        for pkg_type in pkg_candidates:
+            payload = _build_rate_payload(
+                account_number=account_number,
+                sender=sender,
+                recipient=recipient,
+                parcels=parcels,
+                pkg_type=pkg_type,
+                parcel_type=parcel_type,
+                customs_required=customs_required,
+                customs_value=customs_value,
+                customs_currency=customs_currency,
+                hs_code=hs_code,
+                goods_description=goods_description,
+                insured_value=insured_value,
+                saturday_delivery=saturday_delivery,
+                residential_delivery=residential_delivery,
+                cod_amount=cod_amount,
             )
-            if resp.status_code == 200:
+            for attempt in range(2):
+                resp = await client.post(
+                    f"{FEDEX_BASE_URL}/rate/v1/rates/quotes",
+                    json=payload,
+                    headers=_headers(token),
+                )
+                if resp.status_code == 200:
+                    break
+                if resp.status_code >= 500 and attempt == 0:
+                    await asyncio.sleep(1.0)
+                    continue
                 break
-            if resp.status_code >= 500 and attempt == 0:
-                await asyncio.sleep(1.0)
+            if resp is not None and resp.status_code == 200:
+                break
+            if resp is not None and "SERVICE.PACKAGECOMBINATION.INVALID" in resp.text and pkg_type != "YOUR_PACKAGING":
                 continue
             break
 
@@ -667,8 +711,8 @@ async def create_fedex_shipment(
     r_country = (recipient.get("country") or "IT").upper()
     is_intl = s_country != r_country
     total_w = round(sum(float(p["weight"]) for p in parcels), 2)
-    pkg_type = resolve_fedex_packaging(parcel_type, parcels)
-    is_env = pkg_type == "FEDEX_ENVELOPE"
+    initial_pkg = resolve_fedex_packaging(parcel_type, parcels)
+    pkg_candidates = [initial_pkg] if initial_pkg == "YOUR_PACKAGING" else [initial_pkg, "YOUR_PACKAGING"]
 
     shipper_addr = {
         "streetLines": _split_street(sender.get("address", "")),
@@ -677,44 +721,6 @@ async def create_fedex_shipment(
     recipient_addr = {
         "streetLines": _split_street(recipient.get("address", "")),
         **_addr_obj(recipient, residential_delivery),
-    }
-
-    requested_shipment: Dict[str, Any] = {
-        "shipDatestamp": ship_date,
-        "pickupType": "DROPOFF_AT_FEDEX_LOCATION",
-        "serviceType": service_type,
-        "packagingType": pkg_type,
-        "totalWeight": max(0.1, total_w),
-        "shipper": {
-            "address": shipper_addr,
-            "contact": {
-                "personName": (sender.get("reference") or sender.get("company_name") or "Mittente")[:35],
-                "companyName": (sender.get("company_name") or "")[:35],
-                "phoneNumber": "".join(ch for ch in (sender.get("phone") or "0200000000") if ch.isdigit())[:15] or "0200000000",
-                "emailAddress": (sender.get("email") or "")[:80],
-            },
-        },
-        "recipients": [
-            {
-                "address": recipient_addr,
-                "contact": {
-                    "personName": (recipient.get("reference") or recipient.get("company_name") or "Destinatario")[:35],
-                    "companyName": (recipient.get("company_name") or "")[:35],
-                    "phoneNumber": "".join(ch for ch in (recipient.get("phone") or "0200000000") if ch.isdigit())[:15] or "0200000000",
-                    "emailAddress": (recipient.get("email") or "")[:80],
-                },
-            }
-        ],
-        "shippingChargesPayment": {
-            "paymentType": "SENDER",
-            "payor": {"responsibleParty": {"accountNumber": {"value": str(account_number).strip()}}},
-        },
-        "labelSpecification": {
-            "labelFormatType": "COMMON2D",
-            "imageType": "PDF",
-            "labelStockType": "PAPER_4X6",
-        },
-        "requestedPackageLineItems": _build_package_items(parcels, insured_value, is_env),
     }
 
     special_types = []
@@ -745,8 +751,8 @@ async def create_fedex_shipment(
 
     if special_types:
         special_block["specialServiceTypes"] = special_types
-        requested_shipment["shipmentSpecialServices"] = special_block
 
+    customs_block = None
     if is_intl or customs_required:
         effective_incoterms = (incoterms or "DAP").upper() if customs_required else "DAP"
         duties_payor = "SENDER" if effective_incoterms == "DDP" else "RECIPIENT"
@@ -757,7 +763,7 @@ async def create_fedex_shipment(
         declared_val = (customs_value or insured_value or 1.0) if customs_required else 1.0
         default_desc = "Documents" if parcel_type in ("documenti", "busta_documenti") else "Commercial Goods"
 
-        requested_shipment["customsClearanceDetail"] = {
+        customs_block = {
             "dutiesPayment": duties_block,
             "commercialInvoice": {"shipmentPurpose": "SOLD"},
             "commodities": [
@@ -773,21 +779,72 @@ async def create_fedex_shipment(
             ],
         }
 
-    payload = {
-        "labelResponseOptions": "LABEL",
-        "accountNumber": {"value": str(account_number).strip()},
-        "requestedShipment": requested_shipment,
-    }
-
+    resp = None
     async with httpx.AsyncClient(timeout=30.0) as client:
-        resp = await client.post(
-            f"{FEDEX_BASE_URL}/ship/v1/shipments",
-            json=payload,
-            headers=_headers(token),
-        )
-        if resp.status_code != 200:
-            logger.error("FedEx Ship API %s: %s", resp.status_code, resp.text[:800])
-            err_msg = _extract_fedex_error(resp, "Errore creazione spedizione FedEx")
+        for pkg_type in pkg_candidates:
+            is_env = pkg_type == "FEDEX_ENVELOPE"
+            requested_shipment: Dict[str, Any] = {
+                "shipDatestamp": ship_date,
+                "pickupType": "DROPOFF_AT_FEDEX_LOCATION",
+                "serviceType": service_type,
+                "packagingType": pkg_type,
+                "totalWeight": max(0.1, total_w),
+                "shipper": {
+                    "address": shipper_addr,
+                    "contact": {
+                        "personName": (sender.get("reference") or sender.get("company_name") or "Mittente")[:35],
+                        "companyName": (sender.get("company_name") or "")[:35],
+                        "phoneNumber": "".join(ch for ch in (sender.get("phone") or "0200000000") if ch.isdigit())[:15] or "0200000000",
+                        "emailAddress": (sender.get("email") or "")[:80],
+                    },
+                },
+                "recipients": [
+                    {
+                        "address": recipient_addr,
+                        "contact": {
+                            "personName": (recipient.get("reference") or recipient.get("company_name") or "Destinatario")[:35],
+                            "companyName": (recipient.get("company_name") or "")[:35],
+                            "phoneNumber": "".join(ch for ch in (recipient.get("phone") or "0200000000") if ch.isdigit())[:15] or "0200000000",
+                            "emailAddress": (recipient.get("email") or "")[:80],
+                        },
+                    }
+                ],
+                "shippingChargesPayment": {
+                    "paymentType": "SENDER",
+                    "payor": {"responsibleParty": {"accountNumber": {"value": str(account_number).strip()}}},
+                },
+                "labelSpecification": {
+                    "labelFormatType": "COMMON2D",
+                    "imageType": "PDF",
+                    "labelStockType": "PAPER_4X6",
+                },
+                "requestedPackageLineItems": _build_package_items(parcels, insured_value, is_env),
+            }
+            if special_types:
+                requested_shipment["shipmentSpecialServices"] = special_block
+            if customs_block:
+                requested_shipment["customsClearanceDetail"] = customs_block
+
+            payload = {
+                "labelResponseOptions": "LABEL",
+                "accountNumber": {"value": str(account_number).strip()},
+                "requestedShipment": requested_shipment,
+            }
+
+            resp = await client.post(
+                f"{FEDEX_BASE_URL}/ship/v1/shipments",
+                json=payload,
+                headers=_headers(token),
+            )
+            if resp.status_code == 200:
+                break
+            if "SERVICE.PACKAGECOMBINATION.INVALID" in resp.text and pkg_type != "YOUR_PACKAGING":
+                continue
+            break
+
+        if resp is None or resp.status_code != 200:
+            logger.error("FedEx Ship API %s: %s", resp.status_code if resp else "ERR", resp.text[:800] if resp else "")
+            err_msg = _extract_fedex_error(resp, "Errore creazione spedizione FedEx") if resp is not None else "Errore FedEx"
             raise RuntimeError(f"FedEx: {err_msg}")
 
         data = resp.json()
