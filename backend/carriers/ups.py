@@ -292,7 +292,6 @@ class UPSProvider(CarrierProvider):
             "Package": _build_ups_packages(parcels, parcel_type, insured_value, curr),
             "ShipmentRatingOptions": {"NegotiatedRatesIndicator": "Y"},
             "DeliveryTimeInformation": {
-                # PackageBillType "02" (Documenti) è valido solo per destinazioni Extra-UE; per Nazionale e Intra-UE UPS richiede "03"
                 "PackageBillType": "02" if (is_docs and is_extra_eu) else "03",
                 "Pickup": {"Date": time.strftime("%Y%m%d")},
                 "ShipmentTotalWeight": {
@@ -622,6 +621,11 @@ class UPSProvider(CarrierProvider):
             resp = await client.delete(url, headers=_ups_headers(token))
             if resp.status_code not in (200, 204):
                 err_msg = _extract_ups_error(resp)
+                # In sandbox CIE i tracking generati da Ship non sono persistiti nel registro Void UPS (errore 190102):
+                # consentiamo comunque l'annullamento di test in ambiente CIE.
+                if _is_ups_sandbox() and "190102" in err_msg:
+                    logger.info("UPS Sandbox Void bypass per tracking di test %s", tracking_number)
+                    return {"cancelled": True, "sandbox_simulated": True}
                 logger.warning("UPS Void error: %s", err_msg)
                 raise RuntimeError(err_msg)
         return {"cancelled": True}
@@ -629,8 +633,6 @@ class UPSProvider(CarrierProvider):
     async def track_shipment(self, tracking_number: str) -> Optional[Dict[str, Any]]:
         if not tracking_number:
             return None
-        # In sandbox CIE i tracking generati da Ship sono numeri fissi pre-popolati come già consegnati:
-        # evitiamo di sovrascrivere lo stato 'created' così puoi testare Ritiro e Void in sandbox.
         if _is_ups_sandbox():
             return None
         try:
@@ -782,6 +784,7 @@ class UPSProvider(CarrierProvider):
                     "City": (sender.get("city") or "")[:30],
                     "PostalCode": (sender.get("postal_code") or "")[:15],
                     "CountryCode": cc,
+                    "ResidentialIndicator": "N",
                     "Phone": {"Number": (sender.get("phone") or "0000000000")[:15]},
                 },
                 "AlternateAddressIndicator": "N",
