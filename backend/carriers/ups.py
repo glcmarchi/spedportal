@@ -252,7 +252,7 @@ class UPSProvider(CarrierProvider):
 
         ship_to_addr = _format_ups_address(recipient)
         if residential_delivery:
-            ship_to_addr["ResidentialAddressIndicator"] = "Y"
+            ship_to_addr["ResidentialAddressIndicator"] = {}
 
         s_cc = (sender.get("country") or "IT").strip().upper()[:2]
         r_cc = (recipient.get("country") or "IT").strip().upper()[:2]
@@ -290,7 +290,7 @@ class UPSProvider(CarrierProvider):
                 "Weight": _fmt_weight(total_weight),
             },
             "Package": _build_ups_packages(parcels, parcel_type, insured_value, curr),
-            "ShipmentRatingOptions": {"NegotiatedRatesIndicator": "Y"},
+            "ShipmentRatingOptions": {"NegotiatedRatesIndicator": {}},
             "DeliveryTimeInformation": {
                 "PackageBillType": "02" if (is_docs and is_extra_eu) else "03",
                 "Pickup": {"Date": time.strftime("%Y%m%d")},
@@ -310,7 +310,7 @@ class UPSProvider(CarrierProvider):
 
         service_opts: Dict[str, Any] = {}
         if saturday_delivery:
-            service_opts["SaturdayDeliveryIndicator"] = "Y"
+            service_opts["SaturdayDeliveryIndicator"] = {}
         if cod_amount > 0:
             service_opts["COD"] = {
                 "CODFundsCode": "0",
@@ -458,7 +458,7 @@ class UPSProvider(CarrierProvider):
         svc_code = (service_type or "11").strip()
         ship_to_addr = _format_ups_address(recipient)
         if residential_delivery:
-            ship_to_addr["ResidentialAddressIndicator"] = "Y"
+            ship_to_addr["ResidentialAddressIndicator"] = {}
 
         s_cc = (sender.get("country") or "IT").strip().upper()[:2]
         r_cc = (recipient.get("country") or "IT").strip().upper()[:2]
@@ -497,7 +497,7 @@ class UPSProvider(CarrierProvider):
             "PaymentInformation": {"ShipmentCharge": charges},
             "Service": {"Code": svc_code, "Description": UPS_SERVICE_NAMES.get(svc_code, "UPS")},
             "Package": _build_ups_packages(parcels, parcel_type, insured_value, curr),
-            "ShipmentRatingOptions": {"NegotiatedRatesIndicator": "Y"},
+            "ShipmentRatingOptions": {"NegotiatedRatesIndicator": {}},
         }
 
         if is_intl or customs_required:
@@ -509,7 +509,7 @@ class UPSProvider(CarrierProvider):
 
         service_opts: Dict[str, Any] = {}
         if saturday_delivery:
-            service_opts["SaturdayDeliveryIndicator"] = "Y"
+            service_opts["SaturdayDeliveryIndicator"] = {}
         if cod_amount > 0:
             service_opts["COD"] = {
                 "CODFundsCode": "0",
@@ -621,8 +621,6 @@ class UPSProvider(CarrierProvider):
             resp = await client.delete(url, headers=_ups_headers(token))
             if resp.status_code not in (200, 204):
                 err_msg = _extract_ups_error(resp)
-                # In sandbox CIE i tracking generati da Ship non sono persistiti nel registro Void UPS (errore 190102):
-                # consentiamo comunque l'annullamento di test in ambiente CIE.
                 if _is_ups_sandbox() and "190102" in err_msg:
                     logger.info("UPS Sandbox Void bypass per tracking di test %s", tracking_number)
                     return {"cancelled": True, "sandbox_simulated": True}
