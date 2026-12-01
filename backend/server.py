@@ -28,7 +28,6 @@ from carriers.fedex import is_fedex_configured, get_fedex_transit_times
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
 
-# 1. Fail-Fast JWT_SECRET: blocca l'avvio se la chiave manca o è insicura
 JWT_SECRET = os.environ.get("JWT_SECRET", "").strip()
 if not JWT_SECRET or JWT_SECRET == "change-me-spedportal-2026" or len(JWT_SECRET) < 32:
     raise RuntimeError(
@@ -292,6 +291,7 @@ class CreateShipmentInput(BaseModel):
     quote: QuoteRequest
     carrier_id: str
     service_type: Optional[str] = ""
+    is_alternative: bool = False
     expect_live: Optional[bool] = None
     origin_url: Optional[str] = ""
     idempotency_key: Optional[str] = None
@@ -900,6 +900,7 @@ def _build_quote_option(
     zone_macro: str,
     opt: dict,
     reseller_mk_pair: Dict[str, float],
+    missing_surcharges: Optional[List[str]] = None,
 ) -> dict:
     admin_freight_pct = opt["admin_markup_percent"] if opt["owner"] == "admin" else 0.0
     admin_surch_pct = opt.get("admin_surcharge_markup_percent", 0.0) if opt["owner"] == "admin" else 0.0
@@ -924,12 +925,14 @@ def _build_quote_option(
     client_price = round(client_freight + client_surcharges + platform_fee, 2)
 
     return {
-        "option_key": f"{cid}:{service_type}",
+        "option_key": f"{cid}:{service_type}{':alt' if missing_surcharges else ''}",
         "carrier_id": cid,
         "carrier_name": carrier_label,
         "color": color,
         "service_type": service_type,
         "is_live": is_live,
+        "is_alternative": bool(missing_surcharges),
+        "missing_surcharges": list(missing_surcharges or []),
         "carrier_cost": carrier_cost,
         "admin_markup_percent": admin_freight_pct,
         "admin_surcharge_markup_percent": admin_surch_pct,
@@ -951,6 +954,19 @@ def _build_quote_option(
     }
 
 
+def _requested_optional_surcharge_labels(svc: OptionalServices) -> List[str]:
+    labels: List[str] = []
+    if svc.saturday_delivery:
+        labels.append("Consegna al Sabato")
+    if svc.cod and svc.cod_amount > 0:
+        labels.append("Contrassegno (COD)")
+    if svc.insurance and svc.insurance_value > 0:
+        labels.append("Assicurazione")
+    if svc.neutral_delivery:
+        labels.append("Consegna Neutra")
+    return labels
+
+
 async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
     await _ensure_ddp_allowed(q, user)
     total_weight = sum(p.weight for p in q.parcels)
@@ -961,8 +977,16 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
     customs_needed = zone_info["is_extra_eu"] and not is_docs
     options = await _resolve_tenant_carrier_options(user, zone_info["macro"])
 
-    quotes = []
-    warnings = []
+    quotes: List[Dict[str, Any]] = []
+    alternative_quotes: List[Dict[str, Any]] = []
+    warnings: List[str] = []
+
+    optional_labels = _requested_optional_surcharge_labels(q.services)
+    has_carrier_optional_flags = bool(
+        q.services.saturday_delivery
+        or (q.services.cod and q.services.cod_amount > 0)
+        or (q.services.insurance and q.services.insurance_value > 0)
+    )
 
     for c in MOCK_CARRIERS:
         cid = c["id"]
@@ -976,8 +1000,10 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
         if provider and provider.is_configured() and not DEMO_MODE:
             if not opt["code"]:
                 continue
+            primary_rates = []
+            primary_err: Optional[str] = None
             try:
-                live_rates = await provider.get_rates(
+                primary_rates = await provider.get_rates(
                     account_number=opt["code"],
                     sender=q.sender.model_dump(),
                     recipient=q.recipient.model_dump(),
@@ -995,39 +1021,91 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
                     cod_amount=q.services.cod_amount if q.services.cod else 0.0,
                 )
             except Exception as e:
-                logger.warning("%s Rate API non ha restituito tariffe: %s", provider.carrier_name, e)
-                warnings.append(f"{provider.carrier_name}: {e}")
-                continue
+                primary_err = str(e)
+                logger.info("%s Rate API (con supplementi): %s", provider.carrier_name, primary_err)
 
-            for lr in live_rates:
-                carrier_cost = lr["carrier_cost"]
-                raw_freight = lr["base_charge"]
-                raw_surcharge_items = list(lr["surcharge_list"])
-                if q.services.neutral_delivery:
-                    raw_surcharge_items.append({"type": "NEUTRAL", "label": "Consegna Neutra", "amount": 2.00})
-                    carrier_cost = round(carrier_cost + 2.00, 2)
-                if customs_needed and (q.customs.incoterms or "DAP").upper() == "DDP":
-                    raw_surcharge_items.append({"type": "DDP", "label": "Gestione Resa DDP (Dazi Mittente)", "amount": 15.00})
-                    carrier_cost = round(carrier_cost + 15.00, 2)
+            if primary_rates:
+                for lr in primary_rates:
+                    carrier_cost = lr["carrier_cost"]
+                    raw_freight = lr["base_charge"]
+                    raw_surcharge_items = list(lr["surcharge_list"])
+                    if q.services.neutral_delivery:
+                        raw_surcharge_items.append({"type": "NEUTRAL", "label": "Consegna Neutra", "amount": 2.00})
+                        carrier_cost = round(carrier_cost + 2.00, 2)
+                    if customs_needed and (q.customs.incoterms or "DAP").upper() == "DDP":
+                        raw_surcharge_items.append({"type": "DDP", "label": "Gestione Resa DDP (Dazi Mittente)", "amount": 15.00})
+                        carrier_cost = round(carrier_cost + 15.00, 2)
 
-                quotes.append(
-                    _build_quote_option(
-                        cid=cid,
-                        carrier_label=lr["service_name"],
-                        color=c["color"],
-                        service_type=lr["service_type"],
-                        is_live=True,
-                        carrier_cost=carrier_cost,
-                        raw_freight=raw_freight,
-                        raw_surcharge_items=raw_surcharge_items,
-                        transit=lr["transit_days"],
-                        commit_hint=lr.get("commit_hint", ""),
-                        billed_weight=billed_weight,
-                        zone_macro=zone_info["macro"],
-                        opt=opt,
-                        reseller_mk_pair=reseller_mk_pair,
+                    quotes.append(
+                        _build_quote_option(
+                            cid=cid,
+                            carrier_label=lr["service_name"],
+                            color=c["color"],
+                            service_type=lr["service_type"],
+                            is_live=True,
+                            carrier_cost=carrier_cost,
+                            raw_freight=raw_freight,
+                            raw_surcharge_items=raw_surcharge_items,
+                            transit=lr["transit_days"],
+                            commit_hint=lr.get("commit_hint", ""),
+                            billed_weight=billed_weight,
+                            zone_macro=zone_info["macro"],
+                            opt=opt,
+                            reseller_mk_pair=reseller_mk_pair,
+                            missing_surcharges=None,
+                        )
                     )
-                )
+            elif has_carrier_optional_flags:
+                # Fallback automatico senza i supplementi opzionali non supportati dal corriere
+                try:
+                    fallback_rates = await provider.get_rates(
+                        account_number=opt["code"],
+                        sender=q.sender.model_dump(),
+                        recipient=q.recipient.model_dump(),
+                        parcels=[p.model_dump() for p in q.parcels],
+                        parcel_type=q.parcel_type,
+                        customs_required=customs_needed,
+                        incoterms=q.customs.incoterms,
+                        customs_value=q.customs.customs_value,
+                        customs_currency=q.customs.customs_currency,
+                        hs_code=q.customs.hs_code or "",
+                        goods_description=q.goods_description,
+                        insured_value=0.0,
+                        saturday_delivery=False,
+                        residential_delivery=q.services.residential_delivery,
+                        cod_amount=0.0,
+                    )
+                    for lr in fallback_rates:
+                        carrier_cost = lr["carrier_cost"]
+                        raw_freight = lr["base_charge"]
+                        raw_surcharge_items = list(lr["surcharge_list"])
+                        if customs_needed and (q.customs.incoterms or "DAP").upper() == "DDP":
+                            raw_surcharge_items.append({"type": "DDP", "label": "Gestione Resa DDP (Dazi Mittente)", "amount": 15.00})
+                            carrier_cost = round(carrier_cost + 15.00, 2)
+
+                        alternative_quotes.append(
+                            _build_quote_option(
+                                cid=cid,
+                                carrier_label=lr["service_name"],
+                                color=c["color"],
+                                service_type=lr["service_type"],
+                                is_live=True,
+                                carrier_cost=carrier_cost,
+                                raw_freight=raw_freight,
+                                raw_surcharge_items=raw_surcharge_items,
+                                transit=lr["transit_days"],
+                                commit_hint=lr.get("commit_hint", ""),
+                                billed_weight=billed_weight,
+                                zone_macro=zone_info["macro"],
+                                opt=opt,
+                                reseller_mk_pair=reseller_mk_pair,
+                                missing_surcharges=optional_labels,
+                            )
+                        )
+                except Exception as fb_err:
+                    warnings.append(f"{provider.carrier_name}: {fb_err}")
+            elif primary_err:
+                warnings.append(f"{provider.carrier_name}: {primary_err}")
         else:
             bk = _mock_carrier_breakdown(cid, billed_weight, zone_info, len(q.parcels), q.services, q.customs, customs_needed)
             transit = 1 if zone_info["macro"] == "NAZ" else (3 if cid in ["dhl", "ups"] else 5)
@@ -1048,12 +1126,16 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
                     zone_macro=zone_info["macro"],
                     opt=opt,
                     reseller_mk_pair=reseller_mk_pair,
+                    missing_surcharges=None,
                 )
             )
 
     quotes.sort(key=lambda x: x["price"])
+    alternative_quotes.sort(key=lambda x: x["price"])
     return {
         "quotes": quotes,
+        "alternative_quotes": alternative_quotes,
+        "missing_surcharge_labels": optional_labels,
         "warnings": warnings,
         "billed_weight": round(billed_weight, 2),
         "zone": zone_info["macro"],
@@ -1061,28 +1143,34 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
     }
 
 
+def _sanitize_quote_list_for_user(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    return [
+        {
+            "option_key": item["option_key"],
+            "carrier_id": item["carrier_id"],
+            "carrier_name": item["carrier_name"],
+            "service_type": item["service_type"],
+            "color": item["color"],
+            "is_alternative": item.get("is_alternative", False),
+            "missing_surcharges": item.get("missing_surcharges", []),
+            "price": item["price"],
+            "transit_days": item["transit_days"],
+            "commit_hint": item.get("commit_hint", ""),
+            "billed_weight": item["billed_weight"],
+            "zone": item["zone"],
+        }
+        for item in items
+    ]
+
+
 @api_router.post("/shipments/quote")
 async def quote_shipment(q: QuoteRequest, user=Depends(require_approved)):
     full = await _compute_quotes_internal(q, user)
-    role = user.get("role")
-    if role == "user":
-        sanitized = [
-            {
-                "option_key": item["option_key"],
-                "carrier_id": item["carrier_id"],
-                "carrier_name": item["carrier_name"],
-                "service_type": item["service_type"],
-                "color": item["color"],
-                "price": item["price"],
-                "transit_days": item["transit_days"],
-                "commit_hint": item.get("commit_hint", ""),
-                "billed_weight": item["billed_weight"],
-                "zone": item["zone"],
-            }
-            for item in full["quotes"]
-        ]
+    if user.get("role") == "user":
         return {
-            "quotes": sanitized,
+            "quotes": _sanitize_quote_list_for_user(full["quotes"]),
+            "alternative_quotes": _sanitize_quote_list_for_user(full["alternative_quotes"]),
+            "missing_surcharge_labels": full["missing_surcharge_labels"],
             "warnings": full["warnings"],
             "billed_weight": full["billed_weight"],
             "zone": full["zone"],
@@ -1362,7 +1450,16 @@ async def create_shipment(inp: CreateShipmentInput, user=Depends(require_approve
                 }
             return _sanitize_shipment_for_role(existing_ship, user.get("role", "user"))
 
-    full_quotes = await _compute_quotes_internal(inp.quote, user)
+    effective_quote = inp.quote.model_copy(deep=True)
+    if inp.is_alternative:
+        effective_quote.services.saturday_delivery = False
+        effective_quote.services.cod = False
+        effective_quote.services.cod_amount = 0
+        effective_quote.services.insurance = False
+        effective_quote.services.insurance_value = 0
+        effective_quote.services.neutral_delivery = False
+
+    full_quotes = await _compute_quotes_internal(effective_quote, user)
     matching = [q for q in full_quotes["quotes"] if q["carrier_id"] == inp.carrier_id]
     chosen = None
     if inp.service_type:
@@ -1372,7 +1469,7 @@ async def create_shipment(inp: CreateShipmentInput, user=Depends(require_approve
     if not chosen:
         raise HTTPException(400, "Servizio corriere non disponibile o non più quotabile per questa tratta")
 
-    zone_info = _zone_of(inp.quote.sender, inp.quote.recipient)
+    zone_info = _zone_of(effective_quote.sender, effective_quote.recipient)
     options = await _resolve_tenant_carrier_options(user, zone_info["macro"])
     opt = options.get(inp.carrier_id)
     if not opt:
@@ -1393,20 +1490,20 @@ async def create_shipment(inp: CreateShipmentInput, user=Depends(require_approve
 
     etd_docs = []
     if full_quotes["is_extra_eu"]:
-        if inp.quote.customs.proforma_base64:
+        if effective_quote.customs.proforma_base64:
             etd_docs.append({
                 "doc_type": "PRO_FORMA_INVOICE",
                 "content_type": "application/pdf",
-                "base64": inp.quote.customs.proforma_base64,
+                "base64": effective_quote.customs.proforma_base64,
             })
-        if inp.quote.customs.dae_base64:
+        if effective_quote.customs.dae_base64:
             etd_docs.append({
                 "doc_type": "OTHER",
                 "content_type": "application/pdf",
-                "base64": inp.quote.customs.dae_base64,
+                "base64": effective_quote.customs.dae_base64,
             })
 
-    customs_saved = inp.quote.customs.model_dump(exclude={"proforma_base64", "dae_base64"})
+    customs_saved = effective_quote.customs.model_dump(exclude={"proforma_base64", "dae_base64"})
     customs_saved["required"] = full_quotes["is_extra_eu"]
 
     creator_role = user.get("role", "user")
@@ -1429,14 +1526,14 @@ async def create_shipment(inp: CreateShipmentInput, user=Depends(require_approve
         "carrier_name": chosen["carrier_name"],
         "service_type": chosen.get("service_type", ""),
         "label_pdf_base64": "",
-        "sender": inp.quote.sender.model_dump(),
-        "recipient": inp.quote.recipient.model_dump(),
-        "shipment_category": inp.quote.shipment_category,
-        "parcel_type": inp.quote.parcel_type,
-        "parcels": [p.model_dump() for p in inp.quote.parcels],
-        "goods_description": inp.quote.goods_description,
+        "sender": effective_quote.sender.model_dump(),
+        "recipient": effective_quote.recipient.model_dump(),
+        "shipment_category": effective_quote.shipment_category,
+        "parcel_type": effective_quote.parcel_type,
+        "parcels": [p.model_dump() for p in effective_quote.parcels],
+        "goods_description": effective_quote.goods_description,
         "customs": customs_saved,
-        "services": inp.quote.services.model_dump(),
+        "services": effective_quote.services.model_dump(),
         "billed_weight": chosen["billed_weight"],
         "zone": chosen["zone"],
         "carrier_cost": carrier_cost,
@@ -1473,7 +1570,7 @@ async def create_shipment(inp: CreateShipmentInput, user=Depends(require_approve
                     "price_data": {
                         "currency": "eur",
                         "product_data": {
-                            "name": f"Spedizione {chosen['carrier_name']} ({inp.quote.sender.city} → {inp.quote.recipient.city})",
+                            "name": f"Spedizione {chosen['carrier_name']} ({effective_quote.sender.city} → {effective_quote.recipient.city})",
                         },
                         "unit_amount": int(round(price * 100)),
                     },
