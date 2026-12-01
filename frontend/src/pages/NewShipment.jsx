@@ -532,8 +532,9 @@ export default function NewShipment() {
     try {
       const r = await api.post("/shipments/quote", buildBody());
       setQuotes(r.data);
-      if (prevKey && r.data?.quotes?.length) {
-        const matched = r.data.quotes.find((item) => getOptKey(item) === prevKey);
+      const allOpts = [...(r.data?.quotes || []), ...(r.data?.alternative_quotes || [])];
+      if (prevKey && allOpts.length) {
+        const matched = allOpts.find((item) => getOptKey(item) === prevKey);
         setChosen(matched || null);
         if (matched) handleSelectCarrier(matched);
       } else {
@@ -552,6 +553,7 @@ export default function NewShipment() {
         quote: buildBody(),
         carrier_id: chosen.carrier_id,
         service_type: chosen.service_type || "",
+        is_alternative: !!chosen.is_alternative,
         expect_live: !!chosen.is_live,
         origin_url: window.location.origin,
         idempotency_key: idempotencyKey,
@@ -644,6 +646,77 @@ export default function NewShipment() {
     ...PROHIBITED_COMMON,
     ...(PROHIBITED_EXTRA_BY_COUNTRY[destCountry] || []),
   ];
+
+  const renderQuoteCard = (q, i, isAlt = false) => {
+    const key = getOptKey(q);
+    const isSelected = chosen && getOptKey(chosen) === key;
+    return (
+      <div
+        key={key}
+        onClick={() => handleSelectCarrier(q)}
+        className={`rounded-sm p-4 cursor-pointer transition-all ${
+          isSelected
+            ? "bg-orange-50/45 border-2 border-orange-600 shadow-md ring-1 ring-orange-600/20"
+            : isAlt
+              ? "bg-slate-50/60 border border-slate-200 hover:border-slate-400 hover:bg-white"
+              : "bg-white border border-slate-200 hover:border-slate-400 hover:shadow-sm"
+        }`}
+      >
+        <div className="flex items-center gap-4">
+          <div className="w-14 h-14 rounded-sm flex items-center justify-center font-black text-white shrink-0" style={{ backgroundColor: q.color, fontFamily: "Chivo" }}>
+            {q.carrier_name.slice(0, 3).toUpperCase()}
+          </div>
+          <div className="flex-1 min-w-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="font-bold text-slate-900">{q.carrier_name}</span>
+              {isSelected && (
+                <span className="inline-flex items-center gap-1 text-[10px] font-black uppercase bg-orange-600 text-white px-2 py-0.5 rounded-sm">
+                  <CheckCircle size={12} weight="fill" /> Selezionato
+                </span>
+              )}
+              {isAlt && q.missing_surcharges?.length > 0 && (
+                <span className="text-[10px] font-bold bg-amber-100 text-amber-900 border border-amber-200 px-1.5 py-0.5 rounded-sm">
+                  Senza: {q.missing_surcharges.join(", ")}
+                </span>
+              )}
+              {isResellerOrAdmin && q.is_live && (
+                <span className="text-[10px] font-bold bg-green-100 text-green-800 px-1.5 py-0.5 rounded-sm">TARIFFA API REALE</span>
+              )}
+              {isResellerOrAdmin && q.contract_owner && (
+                <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded-sm ${q.contract_owner === "admin" ? "bg-orange-100 text-orange-800" : "bg-blue-100 text-blue-800"}`}>
+                  {q.contract_owner === "admin" ? "Codice Piattaforma" : "Tuo Codice"}
+                </span>
+              )}
+            </div>
+            <div className="text-xs text-slate-600 mt-0.5">
+              Consegna stimata: <b>{q.transit_days} {q.transit_days === 1 ? "giorno" : "giorni"} lav.</b>
+              {q.commit_hint && <span className="text-slate-500"> · {q.commit_hint}</span>}
+            </div>
+            {!isAlt && i === 0 && <div className="mt-1 label-caps text-orange-600">Miglior prezzo</div>}
+          </div>
+          <div className="text-right">
+            <div className="text-2xl font-black text-slate-900" style={{ fontFamily: "Chivo" }}>€ {q.price.toFixed(2)}</div>
+            <div className="text-[10px] text-slate-400">IVA esclusa</div>
+          </div>
+        </div>
+
+        {isResellerOrAdmin && q.reseller_base_freight !== undefined && (
+          <div className={`mt-3 pt-3 border-t text-xs text-slate-600 px-3 py-2 rounded-sm ${isSelected ? "border-orange-200 bg-white/80" : "border-slate-100 bg-slate-50/70"}`}>
+            <div className="flex flex-wrap gap-x-4 gap-y-1">
+              <span>Nolo base: <b className="text-slate-900">€ {q.reseller_base_freight.toFixed(2)}</b></span>
+              <span>Supplementi: <b className="text-slate-900">€ {(q.reseller_surcharges_total ?? 0).toFixed(2)}</b></span>
+              <span>Commissione Piattaforma: <b className="text-orange-700">€ {Number(q.platform_fee || 0).toFixed(2)}</b></span>
+              {q.reseller_surcharge_items?.map((sc, idx) => (
+                <span key={idx} className="text-slate-500">
+                  - {sc.label}: € {sc.amount.toFixed(2)}
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  };
 
   return (
     <div className="space-y-6">
@@ -1139,7 +1212,7 @@ export default function NewShipment() {
         )}
 
         {step === 4 && quotes && (
-          <div className="space-y-4">
+          <div className="space-y-5">
             <div className="flex items-center justify-between flex-wrap gap-2">
               <div>
                 <h2 className="text-2xl font-bold tracking-tight" style={{ fontFamily: "Chivo" }}>Preventivo</h2>
@@ -1156,75 +1229,37 @@ export default function NewShipment() {
               </div>
             )}
 
-            {quotes.quotes.length === 0 && (
+            {quotes.quotes.length === 0 && (quotes.alternative_quotes || []).length === 0 && (
               <div className="text-sm text-slate-500 bg-slate-50 border border-slate-200 rounded-sm p-6 text-center">
                 Nessun servizio disponibile per questa tratta al momento.
               </div>
             )}
 
-            {quotes.quotes.map((q, i) => {
-              const key = getOptKey(q);
-              const isSelected = chosen && getOptKey(chosen) === key;
-              return (
-                <div
-                  key={key}
-                  onClick={() => handleSelectCarrier(q)}
-                  className={`rounded-sm p-4 cursor-pointer transition-all ${
-                    isSelected
-                      ? "bg-orange-50/45 border-2 border-orange-600 shadow-md ring-1 ring-orange-600/20"
-                      : "bg-white border border-slate-200 hover:border-slate-400 hover:shadow-sm"
-                  }`}
-                >
-                  <div className="flex items-center gap-4">
-                    <div className="w-14 h-14 rounded-sm flex items-center justify-center font-black text-white shrink-0" style={{ backgroundColor: q.color, fontFamily: "Chivo" }}>
-                      {q.carrier_name.slice(0, 3).toUpperCase()}
-                    </div>
-                    <div className="flex-1 min-w-0">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <span className="font-bold text-slate-900">{q.carrier_name}</span>
-                        {isSelected && (
-                          <span className="inline-flex items-center gap-1 text-[10px] font-black uppercase bg-orange-600 text-white px-2 py-0.5 rounded-sm">
-                            <CheckCircle size={12} weight="fill" /> Selezionato
-                          </span>
-                        )}
-                        {isResellerOrAdmin && q.is_live && (
-                          <span className="text-[10px] font-bold bg-green-100 text-green-800 px-1.5 py-0.5 rounded-sm">TARIFFA API REALE</span>
-                        )}
-                        {isResellerOrAdmin && q.contract_owner && (
-                          <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded-sm ${q.contract_owner === "admin" ? "bg-orange-100 text-orange-800" : "bg-blue-100 text-blue-800"}`}>
-                            {q.contract_owner === "admin" ? "Codice Piattaforma" : "Tuo Codice"}
-                          </span>
-                        )}
-                      </div>
-                      <div className="text-xs text-slate-600 mt-0.5">
-                        Consegna stimata: <b>{q.transit_days} {q.transit_days === 1 ? "giorno" : "giorni"} lav.</b>
-                        {q.commit_hint && <span className="text-slate-500"> · {q.commit_hint}</span>}
-                      </div>
-                      {i === 0 && <div className="mt-1 label-caps text-orange-600">Miglior prezzo</div>}
-                    </div>
-                    <div className="text-right">
-                      <div className="text-2xl font-black text-slate-900" style={{ fontFamily: "Chivo" }}>€ {q.price.toFixed(2)}</div>
-                      <div className="text-[10px] text-slate-400">IVA esclusa</div>
-                    </div>
-                  </div>
+            {quotes.quotes.length > 0 && (
+              <div className="space-y-3">
+                {quotes.quotes.map((q, i) => renderQuoteCard(q, i, false))}
+              </div>
+            )}
 
-                  {isResellerOrAdmin && q.reseller_base_freight !== undefined && (
-                    <div className={`mt-3 pt-3 border-t text-xs text-slate-600 px-3 py-2 rounded-sm ${isSelected ? "border-orange-200 bg-white/80" : "border-slate-100 bg-slate-50/70"}`}>
-                      <div className="flex flex-wrap gap-x-4 gap-y-1">
-                        <span>Nolo base: <b className="text-slate-900">€ {q.reseller_base_freight.toFixed(2)}</b></span>
-                        <span>Supplementi: <b className="text-slate-900">€ {(q.reseller_surcharges_total ?? 0).toFixed(2)}</b></span>
-                        <span>Commissione Piattaforma: <b className="text-orange-700">€ {Number(q.platform_fee || 0).toFixed(2)}</b></span>
-                        {q.reseller_surcharge_items?.map((sc, idx) => (
-                          <span key={idx} className="text-slate-500">
-                            • {sc.label}: € {sc.amount.toFixed(2)}
-                          </span>
-                        ))}
-                      </div>
-                    </div>
-                  )}
+            {quotes.quotes.length === 0 && (quotes.alternative_quotes || []).length > 0 && (
+              <div className="bg-amber-50 border border-amber-200 text-amber-900 rounded-sm p-3.5 text-xs">
+                Nessun corriere supporta tutti i supplementi selezionati su questa tratta. Puoi comunque scegliere una delle alternative standard qui sotto.
+              </div>
+            )}
+
+            {(quotes.alternative_quotes || []).length > 0 && (
+              <div className="space-y-3 pt-4 border-t border-slate-200">
+                <div>
+                  <div className="label-caps text-slate-700">
+                    Altre opzioni disponibili (senza {quotes.missing_surcharge_labels?.join(", ") || "supplemento opzionale"})
+                  </div>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Questi servizi coprono la tratta ma non includono il supplemento richiesto. Selezionandone uno, la spedizione verrà emessa senza quel servizio accessorio.
+                  </p>
                 </div>
-              );
-            })}
+                {quotes.alternative_quotes.map((q, i) => renderQuoteCard(q, i, true))}
+              </div>
+            )}
 
             {isInstantBilling && chosen && (
               <div className="bg-blue-50 border border-blue-200 rounded-sm p-3.5 text-xs text-blue-900">
