@@ -16,6 +16,12 @@ logger = logging.getLogger("spedportal.ups")
 
 _TOKEN_CACHE: Dict[str, Any] = {"token": "", "expires_at": 0.0}
 
+EU_COUNTRIES = {
+    "AT", "BE", "BG", "HR", "CY", "CZ", "DK", "EE", "FI", "FR", "DE", "GR",
+    "HU", "IE", "IT", "LV", "LT", "LU", "MT", "NL", "PL", "PT", "RO", "SK",
+    "SI", "ES", "SE",
+}
+
 UPS_SERVICE_NAMES = {
     "01": "UPS Next Day Air",
     "02": "UPS 2nd Day Air",
@@ -66,6 +72,10 @@ UPS_SURCHARGE_LABELS = {
 
 def _ups_base_url() -> str:
     return os.environ.get("UPS_BASE_URL", "https://wwwcie.ups.com").rstrip("/")
+
+
+def _is_ups_sandbox() -> bool:
+    return "wwwcie.ups.com" in _ups_base_url()
 
 
 def is_ups_configured() -> bool:
@@ -247,6 +257,7 @@ class UPSProvider(CarrierProvider):
         s_cc = (sender.get("country") or "IT").strip().upper()[:2]
         r_cc = (recipient.get("country") or "IT").strip().upper()[:2]
         is_intl = s_cc != r_cc
+        is_extra_eu = r_cc not in EU_COUNTRIES
 
         total_weight = sum(max(0.1, float(p.get("weight", 1.0))) for p in parcels)
         is_docs = parcel_type in ("documenti", "busta_documenti")
@@ -281,7 +292,8 @@ class UPSProvider(CarrierProvider):
             "Package": _build_ups_packages(parcels, parcel_type, insured_value, curr),
             "ShipmentRatingOptions": {"NegotiatedRatesIndicator": "Y"},
             "DeliveryTimeInformation": {
-                "PackageBillType": "02" if (is_docs and is_intl) else "03",
+                # PackageBillType "02" (Documenti) è valido solo per destinazioni Extra-UE; per Nazionale e Intra-UE UPS richiede "03"
+                "PackageBillType": "02" if (is_docs and is_extra_eu) else "03",
                 "Pickup": {"Date": time.strftime("%Y%m%d")},
                 "ShipmentTotalWeight": {
                     "UnitOfMeasurement": {"Code": "KGS", "Description": "Kilograms"},
@@ -290,7 +302,6 @@ class UPSProvider(CarrierProvider):
             },
         }
 
-        # UPS richiede InvoiceLineTotal su qualsiasi tratta internazionale (incluso intra-UE)
         if is_intl or customs_required:
             declared_val = max(1.0, float(customs_value or insured_value or 10.0))
             shipment_payload["InvoiceLineTotal"] = {
@@ -617,6 +628,10 @@ class UPSProvider(CarrierProvider):
 
     async def track_shipment(self, tracking_number: str) -> Optional[Dict[str, Any]]:
         if not tracking_number:
+            return None
+        # In sandbox CIE i tracking generati da Ship sono numeri fissi pre-popolati come già consegnati:
+        # evitiamo di sovrascrivere lo stato 'created' così puoi testare Ritiro e Void in sandbox.
+        if _is_ups_sandbox():
             return None
         try:
             token = await _get_ups_token()
