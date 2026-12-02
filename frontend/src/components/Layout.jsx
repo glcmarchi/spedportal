@@ -29,6 +29,13 @@ export default function Layout({ children }) {
   const nav = useNavigate();
   const [open, setOpen] = useState(false);
 
+  const hostname = typeof window !== "undefined" ? window.location.hostname.toLowerCase() : "";
+  const envBadge = hostname.includes("demo")
+    ? { label: "AMBIENTE DEMO", cls: "bg-amber-500/20 text-amber-300 border-amber-500/40" }
+    : hostname.includes("dev") || hostname.includes("localhost")
+    ? { label: "AMBIENTE DEV", cls: "bg-sky-500/20 text-sky-300 border-sky-500/40" }
+    : null;
+
   const isSuper = user?.role === "super_admin";
   const isReseller = user?.role === "reseller_admin";
   const f = user?.features || {};
@@ -74,6 +81,11 @@ export default function Layout({ children }) {
             </div>
           </div>
         </div>
+        {envBadge && (
+          <div className={`mt-3 px-2.5 py-1 text-[10px] font-bold uppercase tracking-widest border rounded-sm text-center ${envBadge.cls}`}>
+            {envBadge.label}
+          </div>
+        )}
       </div>
 
       <div className="flex-1 overflow-y-auto p-3 space-y-1">
@@ -127,9 +139,16 @@ export default function Layout({ children }) {
           <button onClick={() => setOpen(true)} className="p-2">
             {open ? <X size={22} /> : <List size={22} />}
           </button>
-          <span className="font-black tracking-tight" style={{ fontFamily: "Chivo" }}>
-            {user?.reseller_name || "SpedPortal"}
-          </span>
+          <div className="flex items-center gap-2">
+            <span className="font-black tracking-tight" style={{ fontFamily: "Chivo" }}>
+              {user?.reseller_name || "SpedPortal"}
+            </span>
+            {envBadge && (
+              <span className={`px-1.5 py-0.5 text-[9px] font-bold uppercase border rounded-sm ${envBadge.cls}`}>
+                {envBadge.label.replace("AMBIENTE ", "")}
+              </span>
+            )}
+          </div>
           <span className="text-xs text-orange-400 font-bold">
             {user?.billing_type === "prepaid" ? `€${(user?.credit_balance ?? 0).toFixed(0)}` : ""}
           </span>
