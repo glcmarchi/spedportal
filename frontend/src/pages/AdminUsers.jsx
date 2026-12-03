@@ -35,7 +35,7 @@ const emptyClientForm = {
   country: "IT",
   billing_type: "instant",
   rate_table_id: "",
-  allowed_carriers: ALL_CARRIERS.map((c) => c.id),
+  allowed_carriers: [],
 };
 
 export default function AdminUsers() {
@@ -51,7 +51,7 @@ export default function AdminUsers() {
   const [tab, setTab] = useState("clients");
   const [users, setUsers] = useState([]);
   const [rates, setRates] = useState([]);
-  const [availableCarriers, setAvailableCarriers] = useState(ALL_CARRIERS);
+  const [availableCarriers, setAvailableCarriers] = useState([]);
 
   const [notifEmail, setNotifEmail] = useState("");
   const [savingProfile, setSavingProfile] = useState(false);
@@ -82,8 +82,8 @@ export default function AdminUsers() {
         api.get("/admin/users"),
         api.get("/admin/rate-tables"),
       ]);
-      setUsers(uRes.data || []);
-      setRates(rRes.data || []);
+      setUsers(Array.isArray(uRes.data) ? uRes.data : []);
+      setRates(Array.isArray(rRes.data) ? rRes.data : []);
     } catch {}
 
     if (user?.role === "reseller_admin") {
@@ -94,8 +94,10 @@ export default function AdminUsers() {
       try {
         const cRes = await api.get("/reseller/carriers");
         const list = (cRes.data?.carriers || []).map((c) => ({ id: c.carrier_id, name: c.name }));
-        if (list.length > 0) setAvailableCarriers(list);
+        setAvailableCarriers(list);
       } catch {}
+    } else if (user?.role === "super_admin") {
+      setAvailableCarriers(ALL_CARRIERS);
     }
   };
 
@@ -103,7 +105,7 @@ export default function AdminUsers() {
     try {
       const q = uid && uid !== "all" ? `?user_id=${encodeURIComponent(uid)}` : "";
       const r = await api.get(`/admin/users-ledger${q}`);
-      setLedger(r.data || []);
+      setLedger(Array.isArray(r.data) ? r.data : []);
     } catch {}
   };
 
@@ -126,6 +128,7 @@ export default function AdminUsers() {
   };
 
   useEffect(() => {
+    if (!user) return;
     load();
     loadLedger("all");
     if (user?.role === "reseller_admin") {
@@ -189,6 +192,10 @@ export default function AdminUsers() {
   const openEditModal = (u) => {
     setEditingUser(u);
     setCityOptions([]);
+    const allowedSet = new Set(availableCarriers.map((c) => c.id));
+    const userCarriers = (u.allowed_carriers || availableCarriers.map((c) => c.id)).filter((id) =>
+      allowedSet.size > 0 ? allowedSet.has(id) : true
+    );
     setForm({
       company_name: u.company_name || "",
       email: u.email || "",
@@ -201,7 +208,7 @@ export default function AdminUsers() {
       country: u.country || "IT",
       billing_type: u.billing_type || "instant",
       rate_table_id: u.rate_table_id || defaultRateId,
-      allowed_carriers: u.allowed_carriers || availableCarriers.map((c) => c.id),
+      allowed_carriers: userCarriers,
     });
     setOpenModal(true);
   };
@@ -222,6 +229,11 @@ export default function AdminUsers() {
     }
     try {
       const chosenRt = form.rate_table_id || defaultRateId || null;
+      const validIds = new Set(availableCarriers.map((c) => c.id));
+      const cleanCarriers = (form.allowed_carriers || []).filter((id) =>
+        validIds.size > 0 ? validIds.has(id) : true
+      );
+
       if (editingUser) {
         await api.patch(`/admin/users/${editingUser.id}`, {
           company_name: form.company_name,
@@ -233,7 +245,7 @@ export default function AdminUsers() {
           country: form.country,
           billing_type: form.billing_type,
           rate_table_id: chosenRt,
-          allowed_carriers: form.allowed_carriers,
+          allowed_carriers: cleanCarriers,
         });
         toast.success("Sub-cliente aggiornato!");
       } else {
@@ -241,16 +253,24 @@ export default function AdminUsers() {
           toast.error("Inserisci email e password iniziale");
           return;
         }
+        if (form.password.trim().length < 8) {
+          toast.error("La password iniziale deve avere almeno 8 caratteri");
+          return;
+        }
         await api.post("/admin/users", {
           ...form,
+          email: form.email.trim().toLowerCase(),
           rate_table_id: chosenRt,
+          allowed_carriers: cleanCarriers,
         });
         toast.success("Sub-cliente creato e attivo!");
       }
       setOpenModal(false);
-      load();
+      await load();
     } catch (err) {
-      toast.error(err?.response?.data?.detail || "Errore salvataggio cliente");
+      const detail = err?.response?.data?.detail;
+      const msg = Array.isArray(detail) ? detail[0]?.msg || "Dati non validi" : detail || "Errore salvataggio cliente";
+      toast.error(msg);
     }
   };
 
@@ -626,14 +646,18 @@ export default function AdminUsers() {
                           </Select>
                         </td>
                         <td className="px-4 py-3">
-                          <Select value={effectiveRateId} onValueChange={(v) => quickUpdate(u.id, { rate_table_id: v })}>
-                            <SelectTrigger className="h-8 rounded-sm text-xs w-48"><SelectValue placeholder="Seleziona listino" /></SelectTrigger>
-                            <SelectContent>
-                              {rates.map((r) => (
-                                <SelectItem key={r.id} value={r.id}>{r.name}</SelectItem>
-                              ))}
-                            </SelectContent>
-                          </Select>
+                          {rates.length > 0 ? (
+                            <Select value={effectiveRateId || undefined} onValueChange={(v) => quickUpdate(u.id, { rate_table_id: v })}>
+                              <SelectTrigger className="h-8 rounded-sm text-xs w-48"><SelectValue placeholder="Seleziona listino" /></SelectTrigger>
+                              <SelectContent>
+                                {rates.map((r) => (
+                                  <SelectItem key={r.id} value={r.id}>{r.name}</SelectItem>
+                                ))}
+                              </SelectContent>
+                            </Select>
+                          ) : (
+                            <span className="text-xs text-slate-400">Listino Standard</span>
+                          )}
                         </td>
                         <td className="px-4 py-3 text-right font-mono font-bold">
                           {u.billing_type === "prepaid" ? `€ ${(u.credit_balance || 0).toFixed(2)}` : "—"}
@@ -771,7 +795,7 @@ export default function AdminUsers() {
                     <Input type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} className="mt-1 rounded-sm h-10" />
                   </div>
                   <div>
-                    <Label className="label-caps">Password Iniziale*</Label>
+                    <Label className="label-caps">Password Iniziale (min. 8 caratteri)*</Label>
                     <Input value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} className="mt-1 rounded-sm h-10" />
                   </div>
                 </>
@@ -836,30 +860,42 @@ export default function AdminUsers() {
               </div>
               <div>
                 <Label className="label-caps">Profilo Margini Assegnato</Label>
-                <Select value={form.rate_table_id || defaultRateId} onValueChange={(v) => setForm({ ...form, rate_table_id: v })}>
-                  <SelectTrigger className="mt-1 rounded-sm h-10"><SelectValue placeholder="Seleziona listino" /></SelectTrigger>
-                  <SelectContent>
-                    {rates.map((r) => (
-                      <SelectItem key={r.id} value={r.id}>{r.name}</SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                {rates.length > 0 ? (
+                  <Select value={(form.rate_table_id || defaultRateId) || undefined} onValueChange={(v) => setForm({ ...form, rate_table_id: v })}>
+                    <SelectTrigger className="mt-1 rounded-sm h-10"><SelectValue placeholder="Seleziona listino" /></SelectTrigger>
+                    <SelectContent>
+                      {rates.map((r) => (
+                        <SelectItem key={r.id} value={r.id}>{r.name}</SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                ) : (
+                  <div className="mt-1 h-10 px-3 flex items-center text-xs text-slate-500 border border-slate-200 rounded-sm bg-slate-50">
+                    Listino Standard (assegnato automaticamente)
+                  </div>
+                )}
               </div>
             </div>
 
             <div className="border-t border-slate-200 pt-3 space-y-2">
               <div className="label-caps text-slate-700">Corrieri Abilitati per questo Sub-Cliente</div>
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                {availableCarriers.map((c) => {
-                  const checked = (form.allowed_carriers || []).includes(c.id);
-                  return (
-                    <label key={c.id} className="flex items-center gap-2 border border-slate-200 rounded-sm px-3 py-2 cursor-pointer hover:bg-slate-50 text-xs font-semibold">
-                      <Checkbox checked={checked} onCheckedChange={(v) => toggleCarrier(c.id, !!v)} />
-                      <span>{c.name}</span>
-                    </label>
-                  );
-                })}
-              </div>
+              {availableCarriers.length > 0 ? (
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                  {availableCarriers.map((c) => {
+                    const checked = (form.allowed_carriers || []).includes(c.id);
+                    return (
+                      <label key={c.id} className="flex items-center gap-2 border border-slate-200 rounded-sm px-3 py-2 cursor-pointer hover:bg-slate-50 text-xs font-semibold">
+                        <Checkbox checked={checked} onCheckedChange={(v) => toggleCarrier(c.id, !!v)} />
+                        <span>{c.name}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="text-xs text-amber-800 bg-amber-50 border border-amber-200 p-2.5 rounded-sm">
+                  Nessun corriere attualmente abilitato sulla tua agenzia. Contatta l'amministratore della piattaforma.
+                </div>
+              )}
             </div>
 
             <div className="flex justify-end gap-2 pt-3 border-t border-slate-200">
