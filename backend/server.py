@@ -205,6 +205,14 @@ async def ensure_reseller_standard_rate_table(reseller_id: Optional[str]) -> Opt
     return doc
 
 
+async def _get_reseller_enabled_carrier_ids(reseller_id: Optional[str]) -> List[str]:
+    if not reseller_id:
+        return list(ALL_CARRIER_IDS)
+    res = await db.resellers.find_one({"id": reseller_id}, {"_id": 0, "carrier_policies": 1})
+    policies = (res or {}).get("carrier_policies") or {}
+    return [cid for cid in ALL_CARRIER_IDS if policies.get(cid, "admin_only") != "disabled"]
+
+
 async def _validate_client_billing_allowed(reseller_id: Optional[str], requested_billing: str):
     if requested_billing != "prepaid":
         return
@@ -363,9 +371,9 @@ CREDIT_PACKAGES = {
 
 @api_router.post("/auth/register")
 async def register(inp: RegisterInput):
-    existing = await db.users.find_one({"email": inp.email.lower()})
-    if existing:
-        raise HTTPException(400, "Email già registrata")
+    email_norm = inp.email.lower().strip()
+    if await db.users.find_one({"email": email_norm}) or await db.resellers.find_one({"admin_email": email_norm}):
+        raise HTTPException(400, "Questa email è già registrata in questo ambiente")
     reseller = None
     if inp.reseller_slug:
         reseller = await db.resellers.find_one({"slug": inp.reseller_slug.lower(), "active": True})
@@ -373,9 +381,10 @@ async def register(inp: RegisterInput):
         reseller = await db.resellers.find_one({"active": True})
     reseller_id = reseller["id"] if reseller else None
     std_rt = await ensure_reseller_standard_rate_table(reseller_id)
+    reseller_carriers = await _get_reseller_enabled_carrier_ids(reseller_id)
     user = {
         "id": new_id(),
-        "email": inp.email.lower(),
+        "email": email_norm,
         "password": hash_pw(inp.password),
         "company_name": inp.company_name,
         "phone": inp.phone or "",
@@ -389,7 +398,7 @@ async def register(inp: RegisterInput):
         "status": "pending",
         "billing_type": "instant",
         "rate_table_id": std_rt["id"] if std_rt else None,
-        "allowed_carriers": list(ALL_CARRIER_IDS),
+        "allowed_carriers": reseller_carriers,
         "credit_balance": 0.0,
         "created_at": now_iso(),
     }
@@ -410,7 +419,7 @@ async def register(inp: RegisterInput):
 
 @api_router.post("/auth/login")
 async def login(inp: LoginInput):
-    user = await db.users.find_one({"email": inp.email.lower()})
+    user = await db.users.find_one({"email": inp.email.lower().strip()})
     if not user or not verify_pw(inp.password, user["password"]):
         raise HTTPException(401, "Credenziali non valide")
     await _ensure_account_active(user)
@@ -537,31 +546,36 @@ async def list_users(user=Depends(require_admin)):
     if user.get("role") == "reseller_admin":
         q["reseller_id"] = rid
     std_rt = await ensure_reseller_standard_rate_table(rid)
+    reseller_carriers = await _get_reseller_enabled_carrier_ids(rid)
     items = await db.users.find(q, {"_id": 0, "password": 0}).to_list(1000)
     for it in items:
         if "allowed_carriers" not in it or it["allowed_carriers"] is None:
-            it["allowed_carriers"] = list(ALL_CARRIER_IDS)
+            it["allowed_carriers"] = list(reseller_carriers)
+        elif rid:
+            it["allowed_carriers"] = [c for c in it["allowed_carriers"] if c in reseller_carriers]
         if not it.get("rate_table_id") and std_rt:
             it["rate_table_id"] = std_rt["id"]
     return items
 
 @api_router.post("/admin/users")
 async def create_client_user(inp: CreateClientInput, admin=Depends(require_admin)):
-    if await db.users.find_one({"email": inp.email.lower()}):
-        raise HTTPException(400, "Email già registrata")
+    email_norm = inp.email.lower().strip()
+    if await db.users.find_one({"email": email_norm}) or await db.resellers.find_one({"admin_email": email_norm}):
+        raise HTTPException(400, "Questa email è già registrata in questo ambiente")
     rid = admin.get("reseller_id")
-    if not rid:
-        demo = await db.resellers.find_one({"active": True})
-        rid = demo["id"] if demo else None
+    if not rid and admin.get("role") != "super_admin":
+        raise HTTPException(400, "Agenzia Reseller non associata")
     b_type = inp.billing_type if inp.billing_type in VALID_BILLING_TYPES else "instant"
     await _validate_client_billing_allowed(rid, b_type)
     await _validate_rate_table_ownership(rid if admin.get("role") != "super_admin" else None, inp.rate_table_id)
     std_rt = await ensure_reseller_standard_rate_table(rid)
     rt_id = inp.rate_table_id if inp.rate_table_id else (std_rt["id"] if std_rt else None)
-    clean_carriers = [c for c in (inp.allowed_carriers if inp.allowed_carriers is not None else ALL_CARRIER_IDS) if c in ALL_CARRIER_IDS]
+    reseller_carriers = await _get_reseller_enabled_carrier_ids(rid)
+    requested_carriers = inp.allowed_carriers if inp.allowed_carriers is not None else reseller_carriers
+    clean_carriers = [c for c in requested_carriers if c in reseller_carriers]
     doc = {
         "id": new_id(),
-        "email": inp.email.lower(),
+        "email": email_norm,
         "password": hash_pw(inp.password),
         "company_name": inp.company_name,
         "phone": inp.phone or "",
@@ -599,7 +613,8 @@ async def update_user(user_id: str, inp: UpdateUserInput, admin=Depends(require_
     if "status" in update and update["status"] not in VALID_USER_STATUSES:
         raise HTTPException(400, "Stato utente non valido")
     if "allowed_carriers" in update and update["allowed_carriers"] is not None:
-        update["allowed_carriers"] = [c for c in update["allowed_carriers"] if c in ALL_CARRIER_IDS]
+        reseller_carriers = await _get_reseller_enabled_carrier_ids(target.get("reseller_id"))
+        update["allowed_carriers"] = [c for c in update["allowed_carriers"] if c in reseller_carriers]
     if "rate_table_id" in update:
         await _validate_rate_table_ownership(
             target.get("reseller_id") if admin.get("role") != "super_admin" else None,
@@ -1031,7 +1046,6 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
             if not opt["code"]:
                 continue
 
-            # Scala di tentativi progressivi per garantire che un supplemento/imballo non nasconda il corriere
             attempts: List[Dict[str, Any]] = [
                 {
                     "parcel_type": q.parcel_type,
@@ -1044,7 +1058,6 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
                 }
             ]
 
-            # Step intermedio: rimuove solo Consegna al Sabato / Neutra mantenendo Assicurazione e COD
             if q.services.saturday_delivery or q.services.neutral_delivery:
                 step2_missing = []
                 if q.services.saturday_delivery:
@@ -1061,7 +1074,6 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
                     "missing": step2_missing,
                 })
 
-            # Step finale: tariffa base pulita su imballo standard senza supplementi opzionali
             all_missing = list(optional_labels)
             if q.services.residential_delivery:
                 all_missing.append("Consegna Residenziale")
