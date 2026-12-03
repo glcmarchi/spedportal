@@ -516,13 +516,25 @@ def _build_rate_payload(
     r_country = (recipient.get("country") or "IT").upper()
     is_intl = s_country != r_country
     is_env = pkg_type == "FEDEX_ENVELOPE"
+    clean_acc = str(account_number).strip()
 
     requested_shipment: Dict[str, Any] = {
-        "shipper": {"address": _addr_obj(sender, False)},
+        "shipper": {
+            "accountNumber": {"value": clean_acc},
+            "address": _addr_obj(sender, False),
+        },
         "recipient": {"address": _addr_obj(recipient, residential_delivery)},
         "shipDateStamp": ship_date,
         "pickupType": "DROPOFF_AT_FEDEX_LOCATION",
         "packagingType": pkg_type,
+        "shippingChargesPayment": {
+            "paymentType": "SENDER",
+            "payor": {
+                "responsibleParty": {
+                    "accountNumber": {"value": clean_acc},
+                }
+            },
+        },
         "rateRequestType": ["ACCOUNT", "LIST"],
         "preferredCurrency": "EUR",
         "requestedPackageLineItems": _build_package_items(parcels, insured_value, is_env),
@@ -558,12 +570,15 @@ def _build_rate_payload(
             comm["harmonizedCode"] = clean_hs[:10]
 
         requested_shipment["customsClearanceDetail"] = {
-            "dutiesPayment": {"paymentType": "SENDER"},
+            "dutiesPayment": {
+                "paymentType": "SENDER",
+                "payor": {"responsibleParty": {"accountNumber": {"value": clean_acc}}},
+            },
             "commodities": [comm],
         }
 
     return {
-        "accountNumber": {"value": str(account_number).strip()},
+        "accountNumber": {"value": clean_acc},
         "rateRequestControlParameters": {"returnTransitTimes": True},
         "requestedShipment": requested_shipment,
     }
@@ -713,6 +728,7 @@ async def create_fedex_shipment(
     total_w = round(sum(float(p["weight"]) for p in parcels), 2)
     initial_pkg = resolve_fedex_packaging(parcel_type, parcels)
     pkg_candidates = [initial_pkg] if initial_pkg == "YOUR_PACKAGING" else [initial_pkg, "YOUR_PACKAGING"]
+    clean_acc = str(account_number).strip()
 
     shipper_addr = {
         "streetLines": _split_street(sender.get("address", "")),
@@ -758,7 +774,7 @@ async def create_fedex_shipment(
         duties_payor = "SENDER" if effective_incoterms == "DDP" else "RECIPIENT"
         duties_block: Dict[str, Any] = {"paymentType": duties_payor}
         if duties_payor == "SENDER":
-            duties_block["payor"] = {"responsibleParty": {"accountNumber": {"value": str(account_number).strip()}}}
+            duties_block["payor"] = {"responsibleParty": {"accountNumber": {"value": clean_acc}}}
 
         declared_val = (customs_value or insured_value or 1.0) if customs_required else 1.0
         default_desc = "Documents" if parcel_type in ("documenti", "busta_documenti") else "Commercial Goods"
@@ -790,6 +806,7 @@ async def create_fedex_shipment(
                 "packagingType": pkg_type,
                 "totalWeight": max(0.1, total_w),
                 "shipper": {
+                    "accountNumber": {"value": clean_acc},
                     "address": shipper_addr,
                     "contact": {
                         "personName": (sender.get("reference") or sender.get("company_name") or "Mittente")[:35],
@@ -811,7 +828,7 @@ async def create_fedex_shipment(
                 ],
                 "shippingChargesPayment": {
                     "paymentType": "SENDER",
-                    "payor": {"responsibleParty": {"accountNumber": {"value": str(account_number).strip()}}},
+                    "payor": {"responsibleParty": {"accountNumber": {"value": clean_acc}}},
                 },
                 "labelSpecification": {
                     "labelFormatType": "COMMON2D",
@@ -827,7 +844,7 @@ async def create_fedex_shipment(
 
             payload = {
                 "labelResponseOptions": "LABEL",
-                "accountNumber": {"value": str(account_number).strip()},
+                "accountNumber": {"value": clean_acc},
                 "requestedShipment": requested_shipment,
             }
 
