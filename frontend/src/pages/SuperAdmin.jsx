@@ -11,7 +11,7 @@ import { toast } from "sonner";
 import {
   Buildings, Plus, Receipt, Gear, Key, CheckCircle,
   WarningCircle, ShieldCheck, Wallet, EnvelopeSimple, PaperPlaneTilt, DownloadSimple,
-  Pulse, ArrowsClockwise, HardDrives, Globe, Envelope, Check
+  Pulse, ArrowsClockwise, HardDrives, Globe, Envelope, Check, LockKey, Prohibit
 } from "@phosphor-icons/react";
 
 const FEATURE_KEYS = [
@@ -89,6 +89,9 @@ const formatRuleShort = (rule) => {
 
 export default function SuperAdmin() {
   const { logout } = useAuth();
+  const hostname = typeof window !== "undefined" ? window.location.hostname.toLowerCase() : "";
+  const isDemoEnv = hostname.includes("demo");
+
   const [tab, setTab] = useState("resellers");
   const [resellers, setResellers] = useState([]);
   const [masterData, setMasterData] = useState({ schemas: {}, carriers: {} });
@@ -96,6 +99,12 @@ export default function SuperAdmin() {
   const [masterRules, setMasterRules] = useState({});
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState(null);
+
+  // Cambio password Super Admin
+  const [currentPw, setCurrentPw] = useState("");
+  const [newPw, setNewPw] = useState("");
+  const [confirmPw, setConfirmPw] = useState("");
+  const [savingPw, setSavingPw] = useState(false);
 
   // Contabilità Reseller
   const [billing, setBilling] = useState(null);
@@ -176,6 +185,47 @@ export default function SuperAdmin() {
     load();
     loadHealth();
   }, []);
+
+  const handleChangeSuperPassword = async () => {
+    if (!currentPw || !newPw) {
+      toast.error("Inserisci la password attuale e quella nuova");
+      return;
+    }
+    if (newPw.length < 8) {
+      toast.error("La nuova password deve avere almeno 8 caratteri");
+      return;
+    }
+    if (newPw !== confirmPw) {
+      toast.error("La conferma della nuova password non coincide");
+      return;
+    }
+    setSavingPw(true);
+    try {
+      await api.post("/auth/change-password", {
+        current_password: currentPw,
+        new_password: newPw,
+      });
+      toast.success("Password Super Admin aggiornata con successo!");
+      setCurrentPw("");
+      setNewPw("");
+      setConfirmPw("");
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || "Errore aggiornamento password");
+    } finally {
+      setSavingPw(false);
+    }
+  };
+
+  const toggleResellerActive = async (r) => {
+    const nextActive = r.active === false;
+    try {
+      await api.patch(`/super/resellers/${r.id}`, { active: nextActive });
+      toast.success(nextActive ? `Reseller "${r.company_name}" riattivato` : `Reseller "${r.company_name}" reso inattivo`);
+      load();
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || "Errore aggiornamento stato reseller");
+    }
+  };
 
   const saveSuperNotifEmail = async () => {
     try {
@@ -324,6 +374,7 @@ export default function SuperAdmin() {
     setForm({
       ...empty,
       ...r,
+      active: r.active !== false,
       billing_type: effBilling,
       fee_on_admin_codes: r.fee_on_admin_codes ?? 0,
       per_shipment_fee: r.per_shipment_fee ?? 0,
@@ -477,7 +528,56 @@ export default function SuperAdmin() {
           className={`rounded-sm ${tab === "health" ? "bg-slate-900" : ""}`}>
           <Pulse size={16} className="mr-2" /> Stato Sistemi & Diagnostica
         </Button>
+        {!isDemoEnv && (
+          <Button variant={tab === "security" ? "default" : "outline"} onClick={() => setTab("security")}
+            className={`rounded-sm ${tab === "security" ? "bg-slate-900" : ""}`}>
+            <LockKey size={16} className="mr-2" /> Impostazioni & Sicurezza
+          </Button>
+        )}
       </div>
+
+      {/* TAB IMPOSTAZIONI & SICUREZZA (CAMBIO PASSWORD SUPER ADMIN) */}
+      {tab === "security" && !isDemoEnv && (
+        <div className="max-w-lg bg-white border border-slate-200 rounded-sm p-6 space-y-4">
+          <div>
+            <div className="label-caps text-orange-600">Sicurezza Account Super Admin</div>
+            <h3 className="text-xl font-bold tracking-tight mt-0.5" style={{ fontFamily: "Chivo" }}>Cambia Password di Accesso</h3>
+            <p className="text-xs text-slate-500 mt-1">
+              Aggiorna la password di <b>admin@spedportal.it</b> per questo ambiente.
+            </p>
+          </div>
+          <div>
+            <Label className="label-caps">Password Attuale*</Label>
+            <Input
+              type="password"
+              value={currentPw}
+              onChange={(e) => setCurrentPw(e.target.value)}
+              className="mt-1 rounded-sm h-10"
+            />
+          </div>
+          <div>
+            <Label className="label-caps">Nuova Password (min. 8 caratteri)*</Label>
+            <Input
+              type="password"
+              value={newPw}
+              onChange={(e) => setNewPw(e.target.value)}
+              className="mt-1 rounded-sm h-10"
+            />
+          </div>
+          <div>
+            <Label className="label-caps">Conferma Nuova Password*</Label>
+            <Input
+              type="password"
+              value={confirmPw}
+              onChange={(e) => setConfirmPw(e.target.value)}
+              className="mt-1 rounded-sm h-10"
+            />
+          </div>
+          <Button onClick={handleChangeSuperPassword} disabled={savingPw} className="bg-orange-600 hover:bg-orange-700 rounded-sm h-10">
+            <LockKey size={16} className="mr-2" /> {savingPw ? "Aggiornamento…" : "Salva Nuova Password"}
+          </Button>
+        </div>
+      )}
 
       {/* TAB STATO SISTEMI & SALUTE */}
       {tab === "health" && (
@@ -497,7 +597,6 @@ export default function SuperAdmin() {
               </div>
             </div>
 
-            {/* Banner Stato Generale */}
             <div className={`p-4 rounded-sm border flex items-center justify-between flex-wrap gap-2 ${
               healthData?.status === "operational" ? "bg-green-50 border-green-200 text-green-900" : "bg-amber-50 border-amber-200 text-amber-900"
             }`}>
@@ -512,9 +611,7 @@ export default function SuperAdmin() {
               </span>
             </div>
 
-            {/* Griglia a 6 Riquadri Fonti Esterne */}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 pt-2">
-              {/* 1. Database MongoDB */}
               <div className="bg-slate-50 border border-slate-200 p-4 rounded-sm space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="font-bold text-sm text-slate-900 flex items-center gap-1.5">
@@ -530,7 +627,6 @@ export default function SuperAdmin() {
                 )}
               </div>
 
-              {/* 2. Connettore FedEx */}
               <div className="bg-slate-50 border border-slate-200 p-4 rounded-sm space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="font-bold text-sm text-slate-900 flex items-center gap-1.5">
@@ -546,7 +642,6 @@ export default function SuperAdmin() {
                 )}
               </div>
 
-              {/* 3. Lookup CAP Zippopotam */}
               <div className="bg-slate-50 border border-slate-200 p-4 rounded-sm space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="font-bold text-sm text-slate-900 flex items-center gap-1.5">
@@ -562,7 +657,6 @@ export default function SuperAdmin() {
                 )}
               </div>
 
-              {/* 4. Validazione Vie Nominatim */}
               <div className="bg-slate-50 border border-slate-200 p-4 rounded-sm space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="font-bold text-sm text-slate-900 flex items-center gap-1.5">
@@ -578,7 +672,6 @@ export default function SuperAdmin() {
                 )}
               </div>
 
-              {/* 5. Asset Bandierine FlagCDN */}
               <div className="bg-slate-50 border border-slate-200 p-4 rounded-sm space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="font-bold text-sm text-slate-900 flex items-center gap-1.5">
@@ -594,7 +687,6 @@ export default function SuperAdmin() {
                 )}
               </div>
 
-              {/* 6. Servizio Notifiche Email */}
               <div className="bg-slate-50 border border-slate-200 p-4 rounded-sm space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="font-bold text-sm text-slate-900 flex items-center gap-1.5">
@@ -611,7 +703,6 @@ export default function SuperAdmin() {
               </div>
             </div>
 
-            {/* Informazioni Keep-Alive & UptimeRobot */}
             <div className="bg-slate-900 text-white p-4 rounded-sm text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 mt-4">
               <div>
                 <div className="font-bold text-sm text-orange-400">Keep-Alive & Sleep Prevention (UptimeRobot)</div>
@@ -680,14 +771,26 @@ export default function SuperAdmin() {
             const customMk = r.admin_carrier_markups || {};
             const isPre = (r.billing_type || "prepaid") === "prepaid";
             const badge = billingBadge(r);
+            const isInactive = r.active === false;
             return (
-              <div key={r.id} className="bg-white border border-slate-200 rounded-sm p-5">
+              <div key={r.id} className={`bg-white border rounded-sm p-5 ${isInactive ? "border-red-200 bg-slate-50/80 opacity-80" : "border-slate-200"}`}>
                 <div className="flex items-start justify-between gap-4 flex-wrap">
                   <div className="flex items-center gap-4">
-                    <div className="w-12 h-12 bg-slate-900 text-white rounded-sm flex items-center justify-center"><Buildings size={22} weight="fill" /></div>
+                    <div className={`w-12 h-12 rounded-sm flex items-center justify-center ${isInactive ? "bg-slate-400 text-white" : "bg-slate-900 text-white"}`}>
+                      <Buildings size={22} weight="fill" />
+                    </div>
                     <div>
                       <div className="flex items-center gap-2 flex-wrap">
                         <span className="font-black text-xl" style={{ fontFamily: "Chivo" }}>{r.company_name}</span>
+                        {isInactive ? (
+                          <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-sm bg-red-100 text-red-800 border border-red-200">
+                            Inattivo
+                          </span>
+                        ) : (
+                          <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-sm bg-emerald-100 text-emerald-800">
+                            Attivo
+                          </span>
+                        )}
                         <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-sm bg-slate-900 text-white">{r.plan}</span>
                         <span className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-sm ${badge.cls}`}>
                           {badge.label}
@@ -721,6 +824,20 @@ export default function SuperAdmin() {
                       </Button>
                     )}
                     <Button variant="outline" size="sm" onClick={() => showBilling(r)} className="rounded-sm"><Receipt size={14} className="mr-1" /> Contabilità</Button>
+                    {!isDemoEnv && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => toggleResellerActive(r)}
+                        className={`rounded-sm ${isInactive ? "border-green-200 text-green-700 hover:bg-green-50" : "border-red-200 text-red-700 hover:bg-red-50"}`}
+                      >
+                        {isInactive ? (
+                          <><CheckCircle size={14} className="mr-1" /> Riattiva</>
+                        ) : (
+                          <><Prohibit size={14} className="mr-1" /> Disattiva</>
+                        )}
+                      </Button>
+                    )}
                     <Button variant="outline" size="sm" onClick={() => startEdit(r)} className="rounded-sm">Configura</Button>
                   </div>
                 </div>
