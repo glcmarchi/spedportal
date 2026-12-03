@@ -206,11 +206,17 @@ async def ensure_reseller_standard_rate_table(reseller_id: Optional[str]) -> Opt
 
 
 async def _get_reseller_enabled_carrier_ids(reseller_id: Optional[str]) -> List[str]:
+    """Restituisce l'elenco esatto degli ID corriere abilitati sul Reseller (escludendo quelli 'disabled')."""
     if not reseller_id:
         return list(ALL_CARRIER_IDS)
     res = await db.resellers.find_one({"id": reseller_id}, {"_id": 0, "carrier_policies": 1})
     policies = (res or {}).get("carrier_policies") or {}
-    return [cid for cid in ALL_CARRIER_IDS if policies.get(cid, "admin_only") != "disabled"]
+    enabled = []
+    for cid in ALL_CARRIER_IDS:
+        pol = policies.get(cid, "admin_only")
+        if pol != "disabled":
+            enabled.append(cid)
+    return enabled
 
 
 async def _validate_client_billing_allowed(reseller_id: Optional[str], requested_billing: str):
@@ -484,6 +490,13 @@ async def me(user=Depends(get_current_user)):
         user["reseller_billing_type"] = res_billing
 
         if user.get("role") == "user":
+            reseller_carriers = await _get_reseller_enabled_carrier_ids(rid)
+            raw_allowed = user.get("allowed_carriers")
+            if raw_allowed is None:
+                user["allowed_carriers"] = reseller_carriers
+            else:
+                user["allowed_carriers"] = [c for c in raw_allowed if c in reseller_carriers]
+
             user["reseller_address"] = {
                 "company_name": user.get("company_name", ""),
                 "address": user.get("address", ""),
@@ -546,13 +559,20 @@ async def list_users(user=Depends(require_admin)):
     if user.get("role") == "reseller_admin":
         q["reseller_id"] = rid
     std_rt = await ensure_reseller_standard_rate_table(rid)
-    reseller_carriers = await _get_reseller_enabled_carrier_ids(rid)
     items = await db.users.find(q, {"_id": 0, "password": 0}).to_list(1000)
+    reseller_cache: Dict[str, List[str]] = {}
     for it in items:
+        it_rid = it.get("reseller_id") or rid
+        if it_rid:
+            if it_rid not in reseller_cache:
+                reseller_cache[it_rid] = await _get_reseller_enabled_carrier_ids(it_rid)
+            allowed_for_res = reseller_cache[it_rid]
+        else:
+            allowed_for_res = list(ALL_CARRIER_IDS)
         if "allowed_carriers" not in it or it["allowed_carriers"] is None:
-            it["allowed_carriers"] = list(reseller_carriers)
-        elif rid:
-            it["allowed_carriers"] = [c for c in it["allowed_carriers"] if c in reseller_carriers]
+            it["allowed_carriers"] = list(allowed_for_res)
+        else:
+            it["allowed_carriers"] = [c for c in it["allowed_carriers"] if c in allowed_for_res]
         if not it.get("rate_table_id") and std_rt:
             it["rate_table_id"] = std_rt["id"]
     return items
@@ -758,11 +778,16 @@ MOCK_CARRIERS = [
 ]
 
 @api_router.get("/carriers")
-async def list_carriers(_=Depends(require_approved)):
-    if DEMO_MODE:
-        return MOCK_CARRIERS
-    live_ids = get_live_carrier_ids()
-    return [c for c in MOCK_CARRIERS if c["id"] in live_ids]
+async def list_carriers(user=Depends(require_approved)):
+    base_list = MOCK_CARRIERS if DEMO_MODE else [c for c in MOCK_CARRIERS if c["id"] in get_live_carrier_ids()]
+    rid = user.get("reseller_id")
+    if rid:
+        res_enabled = set(await _get_reseller_enabled_carrier_ids(rid))
+        base_list = [c for c in base_list if c["id"] in res_enabled]
+    if user.get("role") == "user" and user.get("allowed_carriers") is not None:
+        u_allowed = set(user.get("allowed_carriers") or [])
+        base_list = [c for c in base_list if c["id"] in u_allowed]
+    return base_list
 
 def _zone_of(sender: Address, recipient: Address) -> dict:
     s = (sender.country or "IT").upper()
@@ -887,12 +912,13 @@ async def _resolve_tenant_carrier_options(user: dict, zone_macro: str = "NAZ") -
         cid = c["id"]
         if not DEMO_MODE and cid not in live_ids:
             continue
-        if user_allowed is not None and cid not in user_allowed:
-            continue
         pol = policies.get(cid, "admin_only")
         if pol == "hybrid":
             pol = "reseller_only"
+        # Il sub-cliente eredita sempre i vincoli del proprio Reseller: se disabilitato sul Reseller, non può mai apparire
         if pol == "disabled":
+            continue
+        if user_allowed is not None and cid not in user_allowed:
             continue
 
         if pol == "admin_only":
