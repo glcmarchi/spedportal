@@ -52,6 +52,7 @@ export default function AdminUsers() {
   const [users, setUsers] = useState([]);
   const [rates, setRates] = useState([]);
   const [availableCarriers, setAvailableCarriers] = useState([]);
+  const [carriersLoaded, setCarriersLoaded] = useState(false);
 
   const [notifEmail, setNotifEmail] = useState("");
   const [savingProfile, setSavingProfile] = useState(false);
@@ -69,7 +70,6 @@ export default function AdminUsers() {
   const [ledger, setLedger] = useState([]);
   const [ledgerFilterUser, setLedgerFilterUser] = useState("all");
 
-  // Stato Contabilità & Estratto Conto Sub-Clienti
   const [accounting, setAccounting] = useState(null);
   const [accClientFilter, setAccClientFilter] = useState("all");
   const [accFrom, setAccFrom] = useState("");
@@ -95,9 +95,14 @@ export default function AdminUsers() {
         const cRes = await api.get("/reseller/carriers");
         const list = (cRes.data?.carriers || []).map((c) => ({ id: c.carrier_id, name: c.name }));
         setAvailableCarriers(list);
-      } catch {}
+      } catch {
+        setAvailableCarriers([]);
+      } finally {
+        setCarriersLoaded(true);
+      }
     } else if (user?.role === "super_admin") {
       setAvailableCarriers(ALL_CARRIERS);
+      setCarriersLoaded(true);
     }
   };
 
@@ -194,7 +199,7 @@ export default function AdminUsers() {
     setCityOptions([]);
     const allowedSet = new Set(availableCarriers.map((c) => c.id));
     const userCarriers = (u.allowed_carriers || availableCarriers.map((c) => c.id)).filter((id) =>
-      allowedSet.size > 0 ? allowedSet.has(id) : true
+      allowedSet.has(id)
     );
     setForm({
       company_name: u.company_name || "",
@@ -230,9 +235,7 @@ export default function AdminUsers() {
     try {
       const chosenRt = form.rate_table_id || defaultRateId || null;
       const validIds = new Set(availableCarriers.map((c) => c.id));
-      const cleanCarriers = (form.allowed_carriers || []).filter((id) =>
-        validIds.size > 0 ? validIds.has(id) : true
-      );
+      const cleanCarriers = (form.allowed_carriers || []).filter((id) => validIds.has(id));
 
       if (editingUser) {
         await api.patch(`/admin/users/${editingUser.id}`, {
@@ -348,7 +351,7 @@ export default function AdminUsers() {
           <h1 className="text-4xl font-black tracking-tighter" style={{ fontFamily: "Chivo" }}>Sub-Clienti & Contabilità</h1>
         </div>
         {tab === "clients" && (
-          <Button onClick={openCreateModal} className="bg-orange-600 hover:bg-orange-700 rounded-sm h-11">
+          <Button onClick={openCreateModal} disabled={!carriersLoaded} className="bg-orange-600 hover:bg-orange-700 rounded-sm h-11">
             <Plus size={16} className="mr-2" /> Nuovo Sub-Cliente
           </Button>
         )}
@@ -878,7 +881,7 @@ export default function AdminUsers() {
             </div>
 
             <div className="border-t border-slate-200 pt-3 space-y-2">
-              <div className="label-caps text-slate-700">Corrieri Abilitati per questo Sub-Cliente</div>
+              <div className="label-caps text-slate-700">Corrieri Abilitati per questo Sub-Cliente (solo corrieri attivi sulla tua agenzia)</div>
               {availableCarriers.length > 0 ? (
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
                   {availableCarriers.map((c) => {
