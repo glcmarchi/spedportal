@@ -45,6 +45,9 @@ export default function AdminUsers() {
     user?.role === "super_admin" ||
     (user?.reseller_billing_type === "postpaid" && features.client_prepaid !== false);
 
+  const hostname = typeof window !== "undefined" ? window.location.hostname.toLowerCase() : "";
+  const isDemoEnv = hostname.includes("demo");
+
   const [tab, setTab] = useState("clients");
   const [users, setUsers] = useState([]);
   const [rates, setRates] = useState([]);
@@ -254,7 +257,13 @@ export default function AdminUsers() {
   const quickUpdate = async (id, patch) => {
     try {
       await api.patch(`/admin/users/${id}`, patch);
-      toast.success("Cliente aggiornato");
+      if (patch.status === "suspended") {
+        toast.success("Sub-cliente reso inattivo");
+      } else if (patch.status === "approved") {
+        toast.success("Sub-cliente attivato");
+      } else {
+        toast.success("Cliente aggiornato");
+      }
       load();
     } catch (err) {
       toast.error(err?.response?.data?.detail || "Errore");
@@ -349,7 +358,6 @@ export default function AdminUsers() {
 
       {tab === "accounting" && user?.role === "reseller_admin" && (
         <div className="space-y-6">
-          {/* Filtri Contabilità */}
           <div className="bg-white border border-slate-200 rounded-sm p-4 flex flex-wrap items-end gap-3 text-xs">
             <div>
               <Label className="label-caps text-[10px]">Sub-Cliente</Label>
@@ -401,7 +409,6 @@ export default function AdminUsers() {
 
           {accounting && (
             <>
-              {/* KPI Totali */}
               <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
                 <div className="bg-white border border-slate-200 rounded-sm p-4">
                   <div className="label-caps text-slate-500">Costo Totale Reseller</div>
@@ -437,7 +444,6 @@ export default function AdminUsers() {
                 </div>
               </div>
 
-              {/* Tabella Riepilogo per Sub-Cliente */}
               <div className="bg-white border border-slate-200 rounded-sm overflow-hidden">
                 <div className="px-5 py-3.5 border-b border-slate-200">
                   <div className="label-caps text-orange-600">Riepilogo per Singolo Sub-Cliente</div>
@@ -487,7 +493,6 @@ export default function AdminUsers() {
                 </div>
               </div>
 
-              {/* Dettaglio Analitico Spedizioni */}
               <div className="bg-white border border-slate-200 rounded-sm overflow-hidden">
                 <div className="px-5 py-3.5 border-b border-slate-200">
                   <div className="label-caps text-slate-700">Dettaglio Analitico Spedizioni Sub-Clienti</div>
@@ -586,8 +591,10 @@ export default function AdminUsers() {
                 <tbody>
                   {users.map((u) => {
                     const effectiveRateId = rates.some((r) => r.id === u.rate_table_id) ? u.rate_table_id : defaultRateId;
+                    const isSuspended = u.status === "suspended";
+                    const isApproved = u.status === "approved";
                     return (
-                      <tr key={u.id} className="border-b border-slate-100">
+                      <tr key={u.id} className={`border-b border-slate-100 ${isSuspended ? "bg-slate-50/80 opacity-75" : ""}`}>
                         <td className="px-4 py-3 font-semibold">{u.company_name}</td>
                         <td className="px-4 py-3">
                           <div>{u.email}</div>
@@ -599,9 +606,13 @@ export default function AdminUsers() {
                         </td>
                         <td className="px-4 py-3">
                           <span className={`px-2 py-0.5 text-xs rounded-sm border font-semibold ${
-                            u.status === "approved" ? "bg-green-50 text-green-700 border-green-200" : "bg-amber-50 text-amber-800 border-amber-200"
+                            isApproved
+                              ? "bg-green-50 text-green-700 border-green-200"
+                              : isSuspended
+                              ? "bg-red-50 text-red-700 border-red-200"
+                              : "bg-amber-50 text-amber-800 border-amber-200"
                           }`}>
-                            {u.status}
+                            {isApproved ? "Attivo" : isSuspended ? "Inattivo" : "In attesa"}
                           </span>
                         </td>
                         <td className="px-4 py-3">
@@ -628,7 +639,7 @@ export default function AdminUsers() {
                           {u.billing_type === "prepaid" ? `€ ${(u.credit_balance || 0).toFixed(2)}` : "—"}
                         </td>
                         <td className="px-4 py-3">
-                          <div className="flex items-center gap-1 flex-wrap">
+                          <div className="flex items-center gap-1.5 flex-wrap">
                             <Button size="sm" variant="outline" onClick={() => openEditModal(u)} className="rounded-sm h-8" title="Modifica Anagrafica, Sede e Corrieri">
                               <PencilSimple size={14} />
                             </Button>
@@ -642,14 +653,14 @@ export default function AdminUsers() {
                                 <Wallet size={14} className="mr-1" /> Ricarica
                               </Button>
                             )}
-                            {u.status !== "approved" && (
-                              <Button size="sm" onClick={() => quickUpdate(u.id, { status: "approved" })} className="bg-green-600 hover:bg-green-700 rounded-sm h-8" title="Approva">
-                                <CheckCircle size={14} weight="fill" />
+                            {!isApproved && (
+                              <Button size="sm" onClick={() => quickUpdate(u.id, { status: "approved" })} className="bg-green-600 hover:bg-green-700 rounded-sm h-8 text-xs px-2.5" title="Attiva / Approva">
+                                <CheckCircle size={14} weight="fill" className="mr-1" /> Attiva
                               </Button>
                             )}
-                            {u.status !== "rejected" && (
-                              <Button size="sm" variant="outline" onClick={() => quickUpdate(u.id, { status: "rejected" })} className="rounded-sm h-8" title="Sospendi">
-                                <Prohibit size={14} />
+                            {!isDemoEnv && isApproved && (
+                              <Button size="sm" variant="outline" onClick={() => quickUpdate(u.id, { status: "suspended" })} className="rounded-sm h-8 text-xs px-2.5 border-red-200 text-red-700 hover:bg-red-50" title="Rendi Inattivo">
+                                <Prohibit size={14} className="mr-1" /> Disattiva
                               </Button>
                             )}
                             {u.billing_type === "postpaid" && features.client_billing && (
@@ -670,7 +681,6 @@ export default function AdminUsers() {
             </div>
           </div>
 
-          {/* Storico Transazioni Sub-Clienti */}
           <div className="bg-white border border-slate-200 rounded-sm overflow-hidden">
             <div className="px-5 py-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="flex items-center gap-2">

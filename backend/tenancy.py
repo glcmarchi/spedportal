@@ -234,6 +234,31 @@ class ResellerInput(BaseModel):
     active: bool = True
 
 
+class ResellerUpdateInput(BaseModel):
+    company_name: Optional[str] = None
+    slug: Optional[str] = None
+    admin_email: Optional[EmailStr] = None
+    notification_email: Optional[str] = None
+    admin_password: Optional[str] = None
+    address: Optional[str] = None
+    postal_code: Optional[str] = None
+    city: Optional[str] = None
+    province: Optional[str] = None
+    country: Optional[str] = None
+    phone: Optional[str] = None
+    plan: Optional[str] = None
+    billing_type: Optional[str] = None
+    allow_ddp: Optional[bool] = None
+    features: Optional[Dict[str, bool]] = None
+    enabled_surcharges: Optional[Dict[str, bool]] = None
+    carrier_policies: Optional[Dict[str, str]] = None
+    admin_carrier_markups: Optional[Dict[str, Any]] = None
+    carrier_credentials: Optional[Dict[str, Dict[str, Any]]] = None
+    fee_on_admin_codes: Optional[float] = None
+    per_shipment_fee: Optional[float] = None
+    active: Optional[bool] = None
+
+
 class ResellerProfileUpdate(BaseModel):
     notification_email: Optional[str] = None
     address: Optional[str] = None
@@ -467,7 +492,7 @@ async def list_resellers(_=Depends(require_super_admin)):
 
 
 @super_router.patch("/resellers/{rid}")
-async def update_reseller(rid: str, inp: ResellerInput, _=Depends(require_super_admin)):
+async def update_reseller(rid: str, inp: ResellerUpdateInput, _=Depends(require_super_admin)):
     existing = await db.resellers.find_one({"id": rid})
     if not existing:
         raise HTTPException(404, "Non trovato")
@@ -483,9 +508,9 @@ async def update_reseller(rid: str, inp: ResellerInput, _=Depends(require_super_
         doc["province"] = (doc["province"] or "").strip().upper()[:2]
     if "country" in doc:
         doc["country"] = (doc["country"] or "IT").strip().upper()[:2]
-    if "fee_on_admin_codes" in doc:
+    if "fee_on_admin_codes" in doc and doc["fee_on_admin_codes"] is not None:
         doc["fee_on_admin_codes"] = round(float(doc["fee_on_admin_codes"] or 0.0), 2)
-    if "per_shipment_fee" in doc:
+    if "per_shipment_fee" in doc and doc["per_shipment_fee"] is not None:
         doc["per_shipment_fee"] = round(float(doc["per_shipment_fee"] or 0.0), 2)
     if "features" in doc and doc["features"]:
         feats = {**DEFAULT_FEATURES, **doc["features"]}
@@ -499,6 +524,8 @@ async def update_reseller(rid: str, inp: ResellerInput, _=Depends(require_super_
         doc["carrier_policies"] = {k: _normalize_policy(v) for k, v in merged.items()}
     if "admin_carrier_markups" in doc and doc["admin_carrier_markups"] is not None:
         doc["admin_carrier_markups"] = _clean_admin_markups(doc["admin_carrier_markups"])
+    if not doc:
+        return {"ok": True}
     await db.resellers.update_one({"id": rid}, {"$set": doc})
 
     if eff_billing != "postpaid":

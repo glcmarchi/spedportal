@@ -88,6 +88,20 @@ def create_token(user_id: str, role: str) -> str:
     }
     return pyjwt.encode(payload, JWT_SECRET, algorithm=JWT_ALG)
 
+async def _ensure_account_active(user: dict):
+    if DEMO_MODE:
+        return
+    role = user.get("role")
+    if role == "super_admin":
+        return
+    if user.get("status") == "suspended":
+        raise HTTPException(403, "Account disattivato. Contatta l'amministratore.")
+    rid = user.get("reseller_id")
+    if rid:
+        res = await db.resellers.find_one({"id": rid}, {"_id": 0, "active": 1})
+        if res and res.get("active") is False:
+            raise HTTPException(403, "Account agenzia temporaneamente sospeso. Contatta il supporto.")
+
 async def get_current_user(creds: HTTPAuthorizationCredentials = Depends(security)):
     if not creds:
         raise HTTPException(401, "Missing token")
@@ -98,6 +112,7 @@ async def get_current_user(creds: HTTPAuthorizationCredentials = Depends(securit
     user = await db.users.find_one({"id": payload["sub"]}, {"_id": 0, "password": 0})
     if not user:
         raise HTTPException(401, "Utente non trovato")
+    await _ensure_account_active(user)
     return user
 
 async def require_approved(user=Depends(get_current_user)):
@@ -238,6 +253,10 @@ class CreateClientInput(BaseModel):
 class LoginInput(BaseModel):
     email: EmailStr
     password: str
+
+class ChangePasswordInput(BaseModel):
+    current_password: str
+    new_password: str = Field(min_length=8, max_length=128)
 
 class Address(BaseModel):
     company_name: str
@@ -394,6 +413,7 @@ async def login(inp: LoginInput):
     user = await db.users.find_one({"email": inp.email.lower()})
     if not user or not verify_pw(inp.password, user["password"]):
         raise HTTPException(401, "Credenziali non valide")
+    await _ensure_account_active(user)
     token = create_token(user["id"], user["role"])
     return {
         "token": token,
@@ -406,6 +426,21 @@ async def login(inp: LoginInput):
             "credit_balance": user.get("credit_balance", 0.0),
         },
     }
+
+@api_router.post("/auth/change-password")
+async def change_password(inp: ChangePasswordInput, user=Depends(get_current_user)):
+    if DEMO_MODE:
+        raise HTTPException(403, "Cambio password non consentito in ambiente Demo")
+    u_doc = await db.users.find_one({"id": user["id"]})
+    if not u_doc or not verify_pw(inp.current_password, u_doc["password"]):
+        raise HTTPException(400, "La password attuale non è corretta")
+    if inp.current_password == inp.new_password:
+        raise HTTPException(400, "La nuova password deve essere diversa da quella attuale")
+    await db.users.update_one(
+        {"id": user["id"]},
+        {"$set": {"password": hash_pw(inp.new_password), "password_updated_at": now_iso()}},
+    )
+    return {"ok": True}
 
 @api_router.get("/auth/me")
 async def me(user=Depends(get_current_user)):
