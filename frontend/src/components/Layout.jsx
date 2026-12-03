@@ -1,9 +1,15 @@
 import React, { useState } from "react";
 import { NavLink, useNavigate } from "react-router-dom";
 import { useAuth } from "@/lib/auth";
+import { api } from "@/lib/api";
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Button } from "@/components/ui/button";
+import { toast } from "sonner";
 import {
   Package, Truck, AddressBook, Cube, ClipboardText, Receipt,
-  Lifebuoy, Users, CurrencyEur, Megaphone, SignOut, List, X, House, Key, Lightning,
+  Lifebuoy, Users, CurrencyEur, Megaphone, SignOut, List, X, House, Key, Lightning, LockKey,
 } from "@phosphor-icons/react";
 
 const NavItem = ({ to, icon: Icon, label, end, onClick }) => (
@@ -29,8 +35,16 @@ export default function Layout({ children }) {
   const nav = useNavigate();
   const [open, setOpen] = useState(false);
 
+  // Modale Cambio Password
+  const [pwOpen, setPwOpen] = useState(false);
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [savingPw, setSavingPw] = useState(false);
+
   const hostname = typeof window !== "undefined" ? window.location.hostname.toLowerCase() : "";
-  const envBadge = hostname.includes("demo")
+  const isDemoEnv = hostname.includes("demo");
+  const envBadge = isDemoEnv
     ? { label: "AMBIENTE DEMO", cls: "bg-amber-500/20 text-amber-300 border-amber-500/40" }
     : hostname.includes("dev") || hostname.includes("localhost")
     ? { label: "AMBIENTE DEV", cls: "bg-sky-500/20 text-sky-300 border-sky-500/40" }
@@ -63,6 +77,37 @@ export default function Layout({ children }) {
   const handleLogout = () => {
     logout();
     nav("/login");
+  };
+
+  const submitChangePassword = async () => {
+    if (!currentPassword || !newPassword) {
+      toast.error("Compila tutti i campi password");
+      return;
+    }
+    if (newPassword.length < 8) {
+      toast.error("La nuova password deve contenere almeno 8 caratteri");
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      toast.error("La conferma password non coincide");
+      return;
+    }
+    setSavingPw(true);
+    try {
+      await api.post("/auth/change-password", {
+        current_password: currentPassword,
+        new_password: newPassword,
+      });
+      toast.success("Password aggiornata con successo!");
+      setPwOpen(false);
+      setCurrentPassword("");
+      setNewPassword("");
+      setConfirmPassword("");
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || "Errore durante il cambio password");
+    } finally {
+      setSavingPw(false);
+    }
   };
 
   const sidebar = (
@@ -103,7 +148,7 @@ export default function Layout({ children }) {
         )}
       </div>
 
-      <div className="p-4 border-t border-slate-800 space-y-3">
+      <div className="p-4 border-t border-slate-800 space-y-2.5">
         <div className="text-xs text-slate-400 truncate">
           <div className="font-semibold text-white truncate">{user?.company_name}</div>
           <div className="truncate">{user?.email}</div>
@@ -113,6 +158,18 @@ export default function Layout({ children }) {
             <span className="text-[11px] uppercase tracking-wider text-slate-400">Credito</span>
             <span className="text-sm font-bold text-orange-400">€ {(user?.credit_balance ?? 0).toFixed(2)}</span>
           </div>
+        )}
+        {!isDemoEnv && (
+          <button
+            onClick={() => {
+              setOpen(false);
+              setPwOpen(true);
+            }}
+            className="w-full flex items-center gap-2 px-3 py-2 text-xs font-semibold text-slate-300 hover:text-white hover:bg-slate-800 rounded-sm"
+          >
+            <LockKey size={16} />
+            Cambia Password
+          </button>
         )}
         <button
           onClick={handleLogout}
@@ -155,6 +212,52 @@ export default function Layout({ children }) {
         </header>
         <main className="flex-1 p-6 lg:p-10 max-w-7xl w-full mx-auto">{children}</main>
       </div>
+
+      {/* Dialog Cambio Password */}
+      <Dialog open={pwOpen} onOpenChange={setPwOpen}>
+        <DialogContent className="max-w-md rounded-sm">
+          <DialogHeader>
+            <DialogTitle style={{ fontFamily: "Chivo" }}>Cambia Password Account</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-4 text-sm">
+            <div>
+              <Label className="label-caps">Password Attuale*</Label>
+              <Input
+                type="password"
+                value={currentPassword}
+                onChange={(e) => setCurrentPassword(e.target.value)}
+                className="mt-1 rounded-sm h-10"
+              />
+            </div>
+            <div>
+              <Label className="label-caps">Nuova Password (min. 8 caratteri)*</Label>
+              <Input
+                type="password"
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                className="mt-1 rounded-sm h-10"
+              />
+            </div>
+            <div>
+              <Label className="label-caps">Conferma Nuova Password*</Label>
+              <Input
+                type="password"
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                className="mt-1 rounded-sm h-10"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <Button variant="outline" onClick={() => setPwOpen(false)} className="rounded-sm">
+                Annulla
+              </Button>
+              <Button onClick={submitChangePassword} disabled={savingPw} className="bg-orange-600 hover:bg-orange-700 rounded-sm">
+                {savingPw ? "Salvataggio…" : "Aggiorna Password"}
+              </Button>
+            </div>
+          </div>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
