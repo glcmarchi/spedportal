@@ -5,7 +5,7 @@ from typing import Optional, Dict, Any
 import io
 import openpyxl
 from openpyxl.styles import Font, PatternFill
-from server import db, get_current_user, hash_pw, new_id, now_iso, logger
+from server import db, get_current_user, hash_pw, new_id, now_iso, logger, DEMO_MODE
 
 super_router = APIRouter(prefix="/api/super")
 reseller_router = APIRouter(prefix="/api/reseller")
@@ -420,8 +420,9 @@ def _clean_admin_markups(raw_map: Optional[Dict[str, Any]]) -> Dict[str, Any]:
 
 @super_router.post("/resellers")
 async def create_reseller(inp: ResellerInput, _=Depends(require_super_admin)):
-    if await db.resellers.find_one({"admin_email": inp.admin_email.lower()}):
-        raise HTTPException(400, "Admin email già utilizzata")
+    email_norm = inp.admin_email.lower().strip()
+    if await db.resellers.find_one({"admin_email": email_norm}) or await db.users.find_one({"email": email_norm}):
+        raise HTTPException(400, "Questa email è già registrata in questo ambiente")
     rid = new_id()
     slug = (inp.slug or inp.company_name.lower().replace(" ", "-"))
     b_type = inp.billing_type if inp.billing_type in ("prepaid", "postpaid", "instant") else "prepaid"
@@ -433,10 +434,10 @@ async def create_reseller(inp: ResellerInput, _=Depends(require_super_admin)):
     raw_pol = {**DEFAULT_POLICIES, **(inp.carrier_policies or {})}
     policies = {k: _normalize_policy(v) for k, v in raw_pol.items()}
     markups = _clean_admin_markups(inp.admin_carrier_markups)
-    notif_email = (inp.notification_email or "").strip().lower() or inp.admin_email.lower()
+    notif_email = (inp.notification_email or "").strip().lower() or email_norm
     reseller = {
         "id": rid, "company_name": inp.company_name, "slug": slug,
-        "admin_email": inp.admin_email.lower(),
+        "admin_email": email_norm,
         "notification_email": notif_email,
         "address": inp.address or "",
         "postal_code": inp.postal_code or "",
@@ -461,13 +462,13 @@ async def create_reseller(inp: ResellerInput, _=Depends(require_super_admin)):
     await db.resellers.insert_one(reseller)
     pw = inp.admin_password or new_id()[:12]
     await db.users.insert_one({
-        "id": new_id(), "email": inp.admin_email.lower(), "password": hash_pw(pw),
+        "id": new_id(), "email": email_norm, "password": hash_pw(pw),
         "company_name": inp.company_name, "phone": inp.phone or "", "role": "reseller_admin",
         "reseller_id": rid, "status": "approved", "billing_type": b_type,
         "credit_balance": 0.0, "created_at": now_iso(),
     })
     reseller.pop("_id", None)
-    return {"reseller": reseller, "admin_credentials": {"email": inp.admin_email, "password": pw}}
+    return {"reseller": reseller, "admin_credentials": {"email": email_norm, "password": pw}}
 
 
 @super_router.get("/resellers")
@@ -955,6 +956,17 @@ async def reseller_authenticate_carrier(carrier_id: str, user=Depends(require_re
 async def bootstrap_multitenant():
     await db.users.update_one({"email": "admin@spedportal.it"}, {"$set": {"role": "super_admin", "reseller_id": None}})
 
+    # Garanzia indice univoco sulle email per singolo database/ambiente
+    try:
+        await db.users.create_index("email", unique=True)
+        await db.resellers.create_index("admin_email", unique=True)
+    except Exception as e:
+        logger.warning("Index unique email notice: %s", e)
+
+    # Su PROD e DEV (DEMO_MODE=false) NON creiamo mai corrieri o reseller fittizi
+    if not DEMO_MODE:
+        return
+
     master_doc = await db.system_settings.find_one({"id": "master_carriers"})
     if not master_doc:
         await db.system_settings.insert_one({
@@ -969,7 +981,7 @@ async def bootstrap_multitenant():
             }
         })
 
-    demo = await db.resellers.find_one({"company_name": "SpedPortal Demo"})
+    demo = await db.resellers.find_one({"slug": "demo"})
     if not demo:
         demo_id = new_id()
         await db.resellers.insert_one({
@@ -999,19 +1011,3 @@ async def bootstrap_multitenant():
                 "status": "approved", "billing_type": "prepaid", "credit_balance": 500.0, "created_at": now_iso(),
             })
         logger.info("Demo reseller seeded: reseller@spedportal.it / Reseller@2026")
-    else:
-        demo_id = demo["id"]
-        if demo.get("carrier_policies"):
-            cleaned = {k: _normalize_policy(v) for k, v in demo["carrier_policies"].items()}
-            await db.resellers.update_one({"id": demo_id}, {"$set": {"carrier_policies": cleaned}})
-
-    for coll in ["users", "shipments", "invoices", "rate_tables", "addressbook",
-                 "saved_parcels", "support_tickets", "broadcasts", "broadcast_reads",
-                 "manifests", "ledger", "payment_transactions", "bank_transfers"]:
-        c = db[coll]
-        if coll == "users":
-            await c.update_many({"role": {"$in": ["user", "reseller_admin"]}, "reseller_id": {"$exists": False}}, {"$set": {"reseller_id": demo_id}})
-            await c.update_many({"role": "admin"}, {"$set": {"role": "reseller_admin", "reseller_id": demo_id}})
-        else:
-            await c.update_many({"reseller_id": {"$exists": False}}, {"$set": {"reseller_id": demo_id}})
-    await db.shipments.update_many({"on_master_codes": {"$exists": False}}, {"$set": {"on_master_codes": True, "contract_owner": "admin"}})
