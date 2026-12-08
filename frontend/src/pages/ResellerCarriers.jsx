@@ -7,30 +7,23 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/u
 import { toast } from "sonner";
 import { Key, CheckCircle, ShieldCheck, Lock, Table, UploadSimple, Plus, Trash } from "@phosphor-icons/react";
 
-const DEFAULT_GLS_RATE_CARD = {
+const EMPTY_GLS_RATE_CARD = {
   volumetric_kg_per_mc: 250,
   tiers: [
-    { min_kg: 0, max_kg: 5, base_cost: 3.5, extra_cost: 0 },
-    { min_kg: 5, max_kg: 7, base_cost: 3.9, extra_cost: 0 },
-    { min_kg: 7, max_kg: 14, base_cost: 6.0, extra_cost: 0 },
-    { min_kg: 14, max_kg: 25, base_cost: 7.0, extra_cost: 0 },
-    { min_kg: 25, max_kg: 35, base_cost: 7.8, extra_cost: 0 },
-    { min_kg: 35, max_kg: 55, base_cost: 12.0, extra_cost: 0 },
-    { min_kg: 55, max_kg: 75, base_cost: 22.0, extra_cost: 0 },
-    { min_kg: 75, max_kg: 100, base_cost: 24.0, extra_cost: 0 },
+    { min_kg: 0, max_kg: 5, base_cost: 0, extra_cost: 0 },
   ],
-  over_max_per_kg: 0.24,
-  fuel_percent: 6.0,
-  cod_fixed: 2.0,
-  cod_percent: 0.0,
-  islands_surcharge: 17.0,
-  sardinia_first_tier_override: 3.5,
-  remote_area_fixed: 0.0,
-  insurance_min: 0.0,
-  insurance_percent: 0.0,
-  residential_fixed: 0.0,
-  saturday_fixed: 0.0,
-  neutral_fixed: 0.0,
+  over_max_per_kg: 0,
+  fuel_percent: 0,
+  cod_fixed: 0,
+  cod_percent: 0,
+  islands_surcharge: 0,
+  sardinia_first_tier_override: null,
+  remote_area_fixed: 0,
+  insurance_min: 0,
+  insurance_percent: 0,
+  residential_fixed: 0,
+  saturday_fixed: 0,
+  neutral_fixed: 0,
 };
 
 export default function ResellerCarriers() {
@@ -39,7 +32,7 @@ export default function ResellerCarriers() {
   const [drafts, setDrafts] = useState({});
 
   const [glsCardOpen, setGlsCardOpen] = useState(false);
-  const [glsCardDraft, setGlsCardDraft] = useState(DEFAULT_GLS_RATE_CARD);
+  const [glsCardDraft, setGlsCardDraft] = useState(EMPTY_GLS_RATE_CARD);
   const [savingGlsCard, setSavingGlsCard] = useState(false);
 
   const load = () => {
@@ -50,8 +43,12 @@ export default function ResellerCarriers() {
       const d = {};
       list.forEach(c => {
         d[c.carrier_id] = { ...(c.own_config?.values || {}) };
-        if (c.carrier_id === "gls" && c.own_config?.rate_card) {
-          setGlsCardDraft({ ...DEFAULT_GLS_RATE_CARD, ...c.own_config.rate_card });
+        if (c.carrier_id === "gls") {
+          setGlsCardDraft(
+            c.own_config?.rate_card
+              ? { ...EMPTY_GLS_RATE_CARD, ...c.own_config.rate_card }
+              : { ...EMPTY_GLS_RATE_CARD }
+          );
         }
       });
       setDrafts(d);
@@ -87,7 +84,7 @@ export default function ResellerCarriers() {
 
   const openGlsRateCard = (c) => {
     const savedCard = c.own_config?.rate_card;
-    setGlsCardDraft(savedCard ? { ...DEFAULT_GLS_RATE_CARD, ...savedCard } : { ...DEFAULT_GLS_RATE_CARD });
+    setGlsCardDraft(savedCard ? { ...EMPTY_GLS_RATE_CARD, ...savedCard } : { ...EMPTY_GLS_RATE_CARD });
     setGlsCardOpen(true);
   };
 
@@ -139,7 +136,7 @@ export default function ResellerCarriers() {
       const nextMin = Number(last.max_kg || 0);
       return {
         ...prev,
-        tiers: [...list, { min_kg: nextMin, max_kg: nextMin + 10, base_cost: Number(last.base_cost || 0) + 2, extra_cost: 0 }],
+        tiers: [...list, { min_kg: nextMin, max_kg: nextMin + 5, base_cost: 0, extra_cost: 0 }],
       };
     });
   };
@@ -167,6 +164,7 @@ export default function ResellerCarriers() {
           const own = c.own_config || {};
           const draft = drafts[c.carrier_id] || {};
           const isVerified = own.status === "verified";
+          const hasConfiguredGlsRates = (own.rate_card?.tiers || []).some(t => Number(t.base_cost || 0) > 0);
 
           return (
             <div key={c.carrier_id} className="bg-white border border-slate-200 rounded-sm p-5 space-y-4">
@@ -223,7 +221,9 @@ export default function ResellerCarriers() {
                       <div className="text-xs text-blue-950">
                         <div className="font-bold">Il Tuo Listino Costi GLS</div>
                         <div className="text-[11px] text-blue-800">
-                          {(own.rate_card?.tiers || DEFAULT_GLS_RATE_CARD.tiers).length} fasce peso · Fuel {own.rate_card?.fuel_percent ?? 6}% · Peso/Vol {own.rate_card?.volumetric_kg_per_mc ?? 250} kg/m³
+                          {hasConfiguredGlsRates
+                            ? `${(own.rate_card?.tiers || []).length} fasce peso · Fuel ${own.rate_card?.fuel_percent ?? 0}% · Peso/Vol ${own.rate_card?.volumetric_kg_per_mc ?? 250} kg/m³`
+                            : "Nessuna tariffa inserita (compila manualmente o importa Excel)"}
                         </div>
                       </div>
                       <Button type="button" size="sm" variant="outline" onClick={() => openGlsRateCard(c)} className="bg-white border-blue-300 text-blue-900 hover:bg-blue-100 rounded-sm h-8 text-xs shrink-0">
@@ -339,7 +339,7 @@ export default function ResellerCarriers() {
                       type="number"
                       step="0.01"
                       min="0"
-                      value={glsCardDraft.over_max_per_kg ?? 0.24}
+                      value={glsCardDraft.over_max_per_kg ?? 0}
                       onChange={(e) => setGlsCardDraft({ ...glsCardDraft, over_max_per_kg: parseFloat(e.target.value) || 0 })}
                       className="mt-1 h-8 rounded-sm bg-white font-mono text-xs"
                     />
@@ -350,7 +350,7 @@ export default function ResellerCarriers() {
                       type="number"
                       step="0.5"
                       min="0"
-                      value={glsCardDraft.fuel_percent ?? 6}
+                      value={glsCardDraft.fuel_percent ?? 0}
                       onChange={(e) => setGlsCardDraft({ ...glsCardDraft, fuel_percent: parseFloat(e.target.value) || 0 })}
                       className="mt-1 h-8 rounded-sm bg-white font-mono text-xs"
                     />
@@ -361,7 +361,7 @@ export default function ResellerCarriers() {
                       type="number"
                       step="0.5"
                       min="0"
-                      value={glsCardDraft.islands_surcharge ?? 17}
+                      value={glsCardDraft.islands_surcharge ?? 0}
                       onChange={(e) => setGlsCardDraft({ ...glsCardDraft, islands_surcharge: parseFloat(e.target.value) || 0 })}
                       className="mt-1 h-8 rounded-sm bg-white font-mono text-xs"
                     />
@@ -372,7 +372,7 @@ export default function ResellerCarriers() {
                       type="number"
                       step="0.1"
                       min="0"
-                      placeholder="3.50"
+                      placeholder=""
                       value={glsCardDraft.sardinia_first_tier_override ?? ""}
                       onChange={(e) => setGlsCardDraft({
                         ...glsCardDraft,
@@ -387,7 +387,7 @@ export default function ResellerCarriers() {
                       type="number"
                       step="0.1"
                       min="0"
-                      value={glsCardDraft.cod_fixed ?? 2}
+                      value={glsCardDraft.cod_fixed ?? 0}
                       onChange={(e) => setGlsCardDraft({ ...glsCardDraft, cod_fixed: parseFloat(e.target.value) || 0 })}
                       className="mt-1 h-8 rounded-sm bg-white font-mono text-xs"
                     />
