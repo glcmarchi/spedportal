@@ -1,4 +1,4 @@
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Depends, UploadFile, File
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, EmailStr
 from typing import Optional, Dict, Any
@@ -6,6 +6,7 @@ import io
 import openpyxl
 from openpyxl.styles import Font, PatternFill
 from server import db, get_current_user, hash_pw, new_id, now_iso, logger, DEMO_MODE
+from carriers.gls import normalize_gls_rate_card, parse_gls_excel_rate_card, default_gls_rate_card
 
 super_router = APIRouter(prefix="/api/super")
 reseller_router = APIRouter(prefix="/api/reseller")
@@ -48,11 +49,13 @@ PLAN_PRESETS = {
 }
 
 DEFAULT_CARRIERS = ["brt", "gls", "dhl", "ups", "tnt", "poste"]
+DOMESTIC_ONLY_CARRIERS = {"gls", "brt", "poste"}
 
 CARRIER_SCHEMAS = {
     "brt": {
         "name": "BRT",
         "auth_type": "credentials",
+        "domestic_only": True,
         "fields": [
             {"key": "user_id", "label": "UserID WebService", "type": "text", "required": True},
             {"key": "password", "label": "Password WebService", "type": "password", "required": True},
@@ -63,6 +66,8 @@ CARRIER_SCHEMAS = {
     "gls": {
         "name": "GLS Italy",
         "auth_type": "credentials",
+        "domestic_only": True,
+        "has_rate_card": True,
         "fields": [
             {"key": "sede", "label": "Sigla Sede (es. MI)", "type": "text", "required": True},
             {"key": "customer_code", "label": "Codice Cliente", "type": "text", "required": True},
@@ -73,6 +78,7 @@ CARRIER_SCHEMAS = {
     "dhl": {
         "name": "DHL Express",
         "auth_type": "credentials",
+        "domestic_only": False,
         "fields": [
             {"key": "api_key", "label": "MyDHL API Key", "type": "text", "required": True},
             {"key": "api_secret", "label": "MyDHL API Secret", "type": "password", "required": True},
@@ -82,6 +88,7 @@ CARRIER_SCHEMAS = {
     "ups": {
         "name": "UPS",
         "auth_type": "account_link",
+        "domestic_only": False,
         "auth_note": "Inserisci il codice cliente UPS (6 caratteri) e clicca su Autentica Account.",
         "fields": [
             {"key": "account_number", "label": "Codice Cliente UPS (Account Number)", "type": "text", "required": True},
@@ -91,6 +98,7 @@ CARRIER_SCHEMAS = {
     "tnt": {
         "name": "FedEx",
         "auth_type": "account_link",
+        "domestic_only": False,
         "auth_note": "Inserisci il tuo Account Number FedEx (9 cifre) e avvia la verifica/autenticazione account.",
         "fields": [
             {"key": "account_number", "label": "Account Number FedEx", "type": "text", "required": True},
@@ -100,6 +108,7 @@ CARRIER_SCHEMAS = {
     "poste": {
         "name": "Poste Italiane / SDA",
         "auth_type": "credentials",
+        "domestic_only": True,
         "fields": [
             {"key": "client_id", "label": "Client ID", "type": "text", "required": True},
             {"key": "client_secret", "label": "Client Secret", "type": "password", "required": True},
@@ -282,6 +291,11 @@ class CarrierCredsSave(BaseModel):
     values: Dict[str, Any]
     default_markup_percent: Optional[float] = None
     default_markup_rule: Optional[Dict[str, Any]] = None
+    rate_card: Optional[Dict[str, Any]] = None
+
+
+class CarrierRateCardSave(BaseModel):
+    rate_card: Dict[str, Any]
 
 
 @super_router.get("/settings")
@@ -352,6 +366,8 @@ async def list_master_carriers(_=Depends(require_super_admin)):
             cdata.get("default_markup_percent", 5.0),
             0.0,
         )
+        if cid == "gls":
+            cdata["rate_card"] = normalize_gls_rate_card(cdata.get("rate_card"))
     return {"schemas": CARRIER_SCHEMAS, "carriers": carriers}
 
 
@@ -373,7 +389,7 @@ async def save_master_carrier(carrier_id: str, inp: CarrierCredsSave, _=Depends(
     else:
         rule = normalize_markup_rule(existing_entry.get("default_markup_rule"), existing_entry.get("default_markup_percent", 5.0), 0.0)
 
-    entry = {
+    entry: Dict[str, Any] = {
         "values": merged_values,
         "primary_code": _extract_primary_code(carrier_id, merged_values),
         "auth_type": schema["auth_type"],
@@ -382,6 +398,9 @@ async def save_master_carrier(carrier_id: str, inp: CarrierCredsSave, _=Depends(
         "default_markup_rule": rule,
         "updated_at": now_iso(),
     }
+    if carrier_id == "gls":
+        entry["rate_card"] = normalize_gls_rate_card(inp.rate_card if inp.rate_card is not None else existing_entry.get("rate_card"))
+
     await db.system_settings.update_one(
         {"id": "master_carriers"},
         {"$set": {f"carriers.{carrier_id}": entry}},
@@ -389,6 +408,36 @@ async def save_master_carrier(carrier_id: str, inp: CarrierCredsSave, _=Depends(
     )
     masked_entry = {**entry, "values": _mask_carrier_values(carrier_id, entry["values"])}
     return {"ok": True, "carrier": masked_entry}
+
+
+@super_router.put("/master-carriers/{carrier_id}/rate-card")
+async def save_master_carrier_rate_card(carrier_id: str, inp: CarrierRateCardSave, _=Depends(require_super_admin)):
+    if carrier_id != "gls":
+        raise HTTPException(400, "Listino contrattuale disponibile per GLS Italy")
+    clean_card = normalize_gls_rate_card(inp.rate_card)
+    await db.system_settings.update_one(
+        {"id": "master_carriers"},
+        {"$set": {f"carriers.{carrier_id}.rate_card": clean_card, f"carriers.{carrier_id}.updated_at": now_iso()}},
+        upsert=True,
+    )
+    return {"ok": True, "rate_card": clean_card}
+
+
+@super_router.post("/master-carriers/{carrier_id}/import-xlsx")
+async def import_master_carrier_xlsx(carrier_id: str, file: UploadFile = File(...), _=Depends(require_super_admin)):
+    if carrier_id != "gls":
+        raise HTTPException(400, "Importazione Excel disponibile per GLS Italy")
+    raw = await file.read()
+    try:
+        clean_card = parse_gls_excel_rate_card(raw)
+    except Exception as e:
+        raise HTTPException(400, f"Impossibile leggere il file Excel GLS: {e}")
+    await db.system_settings.update_one(
+        {"id": "master_carriers"},
+        {"$set": {f"carriers.{carrier_id}.rate_card": clean_card, f"carriers.{carrier_id}.updated_at": now_iso()}},
+        upsert=True,
+    )
+    return {"ok": True, "rate_card": clean_card}
 
 
 @super_router.post("/master-carriers/{carrier_id}/authenticate")
@@ -884,10 +933,14 @@ async def reseller_list_carriers(user=Depends(require_reseller_admin)):
         own = dict(own_creds.get(cid) or {})
         if own.get("values"):
             own["values"] = _mask_carrier_values(cid, own["values"])
+        if cid == "gls" and pol == "reseller_only":
+            own["rate_card"] = normalize_gls_rate_card(own.get("rate_card"))
         items.append({
             "carrier_id": cid,
             "name": schema["name"],
             "auth_type": schema["auth_type"],
+            "domestic_only": bool(schema.get("domestic_only", False)),
+            "has_rate_card": bool(schema.get("has_rate_card", False) and pol == "reseller_only"),
             "auth_note": schema.get("auth_note", ""),
             "fields": schema["fields"],
             "policy": pol,
@@ -910,25 +963,69 @@ async def reseller_save_carrier(carrier_id: str, inp: CarrierCredsSave, user=Dep
     if policies.get(carrier_id) != "reseller_only":
         raise HTTPException(403, "L'amministratore non ha abilitato l'uso di codici propri per questo corriere")
 
-    existing_own = ((res.get("carrier_credentials") or {}).get(carrier_id) or {}).get("values")
+    existing_entry = (res.get("carrier_credentials") or {}).get(carrier_id) or {}
+    existing_own = existing_entry.get("values")
     merged_values = _merge_masked_carrier_values(carrier_id, inp.values, existing_own)
     _validate_carrier_payload(carrier_id, merged_values)
 
     schema = CARRIER_SCHEMAS[carrier_id]
     status = "verified" if schema["auth_type"] == "credentials" else "pending_auth"
-    entry = {
+    entry: Dict[str, Any] = {
         "values": merged_values,
         "primary_code": _extract_primary_code(carrier_id, merged_values),
         "auth_type": schema["auth_type"],
         "status": status,
         "updated_at": now_iso(),
     }
+    if carrier_id == "gls":
+        entry["rate_card"] = normalize_gls_rate_card(inp.rate_card if inp.rate_card is not None else existing_entry.get("rate_card"))
+
     await db.resellers.update_one(
         {"id": user["reseller_id"]},
         {"$set": {f"carrier_credentials.{carrier_id}": entry}},
     )
     masked_entry = {**entry, "values": _mask_carrier_values(carrier_id, entry["values"])}
     return {"ok": True, "config": masked_entry}
+
+
+@reseller_router.put("/carriers/{carrier_id}/rate-card")
+async def reseller_save_carrier_rate_card(carrier_id: str, inp: CarrierRateCardSave, user=Depends(require_reseller_admin)):
+    if carrier_id != "gls":
+        raise HTTPException(400, "Listino contrattuale disponibile per GLS Italy")
+    res = await db.resellers.find_one({"id": user["reseller_id"]})
+    if not res:
+        raise HTTPException(404)
+    policies = {k: _normalize_policy(v) for k, v in {**DEFAULT_POLICIES, **(res.get("carrier_policies") or {})}.items()}
+    if policies.get(carrier_id) != "reseller_only":
+        raise HTTPException(403, "Non puoi configurare un listino proprio quando utilizzi i codici Master della piattaforma")
+    clean_card = normalize_gls_rate_card(inp.rate_card)
+    await db.resellers.update_one(
+        {"id": user["reseller_id"]},
+        {"$set": {f"carrier_credentials.{carrier_id}.rate_card": clean_card, f"carrier_credentials.{carrier_id}.updated_at": now_iso()}},
+    )
+    return {"ok": True, "rate_card": clean_card}
+
+
+@reseller_router.post("/carriers/{carrier_id}/import-xlsx")
+async def reseller_import_carrier_xlsx(carrier_id: str, file: UploadFile = File(...), user=Depends(require_reseller_admin)):
+    if carrier_id != "gls":
+        raise HTTPException(400, "Importazione Excel disponibile per GLS Italy")
+    res = await db.resellers.find_one({"id": user["reseller_id"]})
+    if not res:
+        raise HTTPException(404)
+    policies = {k: _normalize_policy(v) for k, v in {**DEFAULT_POLICIES, **(res.get("carrier_policies") or {})}.items()}
+    if policies.get(carrier_id) != "reseller_only":
+        raise HTTPException(403, "Non puoi importare un listino proprio quando utilizzi i codici Master della piattaforma")
+    raw = await file.read()
+    try:
+        clean_card = parse_gls_excel_rate_card(raw)
+    except Exception as e:
+        raise HTTPException(400, f"Impossibile leggere il file Excel GLS: {e}")
+    await db.resellers.update_one(
+        {"id": user["reseller_id"]},
+        {"$set": {f"carrier_credentials.{carrier_id}.rate_card": clean_card, f"carrier_credentials.{carrier_id}.updated_at": now_iso()}},
+    )
+    return {"ok": True, "rate_card": clean_card}
 
 
 @reseller_router.post("/carriers/{carrier_id}/authenticate")
@@ -956,14 +1053,12 @@ async def reseller_authenticate_carrier(carrier_id: str, user=Depends(require_re
 async def bootstrap_multitenant():
     await db.users.update_one({"email": "admin@spedportal.it"}, {"$set": {"role": "super_admin", "reseller_id": None}})
 
-    # Garanzia indice univoco sulle email per singolo database/ambiente
     try:
         await db.users.create_index("email", unique=True)
         await db.resellers.create_index("admin_email", unique=True)
     except Exception as e:
         logger.warning("Index unique email notice: %s", e)
 
-    # Su PROD e DEV (DEMO_MODE=false) NON creiamo mai corrieri o reseller fittizi
     if not DEMO_MODE:
         return
 
@@ -973,7 +1068,7 @@ async def bootstrap_multitenant():
             "id": "master_carriers",
             "carriers": {
                 "brt": {"values": {"user_id": "MASTER_BRT", "password": "***", "customer_code": "1029384", "depot_code": "102"}, "primary_code": "1029384", "auth_type": "credentials", "status": "verified", "default_markup_percent": 6.0, "default_markup_rule": normalize_markup_rule(6.0, 6.0, 0.0), "updated_at": now_iso()},
-                "gls": {"values": {"sede": "MI", "customer_code": "998877", "password": "***", "contract_code": "GLS-MST01"}, "primary_code": "998877", "auth_type": "credentials", "status": "verified", "default_markup_percent": 6.0, "default_markup_rule": normalize_markup_rule(6.0, 6.0, 0.0), "updated_at": now_iso()},
+                "gls": {"values": {"sede": "MI", "customer_code": "998877", "password": "***", "contract_code": "GLS-MST01"}, "primary_code": "998877", "auth_type": "credentials", "status": "verified", "default_markup_percent": 6.0, "default_markup_rule": normalize_markup_rule(6.0, 6.0, 0.0), "rate_card": default_gls_rate_card(), "updated_at": now_iso()},
                 "dhl": {"values": {"api_key": "DHL_KEY_MST", "api_secret": "***", "account_number": "123456789"}, "primary_code": "123456789", "auth_type": "credentials", "status": "verified", "default_markup_percent": 5.0, "default_markup_rule": normalize_markup_rule(5.0, 5.0, 0.0), "updated_at": now_iso()},
                 "ups": {"values": {"account_number": "A1B2C3", "postal_code": "20100"}, "primary_code": "A1B2C3", "auth_type": "account_link", "status": "verified", "default_markup_percent": 5.0, "default_markup_rule": normalize_markup_rule(5.0, 5.0, 0.0), "updated_at": now_iso()},
                 "tnt": {"values": {"account_number": "987654321", "country_code": "IT"}, "primary_code": "987654321", "auth_type": "account_link", "status": "verified", "default_markup_percent": 5.0, "default_markup_rule": normalize_markup_rule(5.0, 5.0, 0.0), "updated_at": now_iso()},
