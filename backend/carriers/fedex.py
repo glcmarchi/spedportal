@@ -600,6 +600,7 @@ async def get_fedex_rates(
     saturday_delivery: bool = False,
     residential_delivery: bool = False,
     cod_amount: float = 0.0,
+    **kwargs,
 ) -> List[Dict[str, Any]]:
     token = await get_fedex_token()
     s_country = (sender.get("country") or "IT").upper()
@@ -719,6 +720,7 @@ async def create_fedex_shipment(
     saturday_delivery: bool = False,
     residential_delivery: bool = False,
     cod_amount: float = 0.0,
+    **kwargs,
 ) -> Dict[str, Any]:
     token = await get_fedex_token()
     ship_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -902,6 +904,7 @@ async def cancel_fedex_shipment(
     account_number: str,
     tracking_number: str,
     sender_country_code: str = "IT",
+    **kwargs,
 ) -> Dict[str, Any]:
     token = await get_fedex_token()
     payload = {
@@ -941,6 +944,7 @@ async def schedule_fedex_pickup(
     ready_time: str = "10:00",
     close_time: str = "18:00",
     remarks: str = "",
+    **kwargs,
 ) -> Dict[str, Any]:
     token = await get_fedex_token()
     s_country = (sender.get("country") or "IT").upper()
@@ -1019,6 +1023,7 @@ async def cancel_fedex_pickup(
     confirmation_code: str,
     scheduled_date: str,
     location: str = "",
+    **kwargs,
 ) -> Dict[str, Any]:
     token = await get_fedex_token()
     payload: Dict[str, Any] = {
@@ -1049,7 +1054,7 @@ async def cancel_fedex_pickup(
         }
 
 
-async def track_fedex_shipment(tracking_number: str) -> Optional[Dict[str, Any]]:
+async def track_fedex_shipment(tracking_number: str, **kwargs) -> Optional[Dict[str, Any]]:
     if not is_fedex_configured() or not tracking_number:
         return None
     token = await get_fedex_token()
