@@ -2,7 +2,6 @@ import os
 import io
 import re
 import uuid
-import base64
 import logging
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
@@ -23,28 +22,26 @@ GLS_TRACKING_URL = os.environ.get(
     "https://www.gls-italy.com/get_xml_track.php",
 ).rstrip("/")
 
-# Province insulari italiane
 SARDEGNA_PROVINCES = {"CA", "NU", "OR", "SS", "SU"}
 SICILIA_PROVINCES = {"AG", "CL", "CT", "EN", "ME", "PA", "RG", "SR", "TP"}
 
-# Prefissi CAP Isole Minori / Laguna / Zone Insulari principali
 MINOR_ISLANDS_PREFIXES = (
     "04020", "04027",  # Ponza, Ventotene
     "07024",           # La Maddalena
     "25050",           # Monte Isola
-    "30010", "30100", "30121", "30122", "30123", "30124", "30125", "30126", "30132", "30133", "30135", "30141", "30142",  # Venezia Laguna / Lido / Murano / Burano
-    "57030", "57031", "57032", "57033", "57034", "57036", "57037", "57038", "57039",  # Isola d'Elba
-    "58012", "58013",  # Isola del Giglio, Giannutri
-    "71040",           # Isole Tremiti
-    "80070", "80071", "80073", "80074", "80075", "80076", "80077", "80079",  # Capri, Ischia, Procida
-    "90010", "91017", "91023", "92010", "98050", "98052", "98055",  # Ustica, Pantelleria, Egadi, Pelagie, Eolie
+    "30010", "30100", "30121", "30122", "30123", "30124", "30125", "30126", "30132", "30133", "30135", "30141", "30142",
+    "57030", "57031", "57032", "57033", "57034", "57036", "57037", "57038", "57039",
+    "58012", "58013",
+    "71040",
+    "80070", "80071", "80073", "80074", "80075", "80076", "80077", "80079",
+    "90010", "91017", "91023", "92010", "98050", "98052", "98055",
 )
 
 
 def default_gls_rate_card() -> Dict[str, Any]:
-    """Listino base GLS precompilato con struttura standard italiana (es. Listino 3309)."""
+    """Listino precompilato per il Super Admin (codice Master)."""
     return {
-        "volumetric_kg_per_mc": 250.0,  # 250 kg/m³ => (L*P*H)/4000
+        "volumetric_kg_per_mc": 250.0,
         "tiers": [
             {"min_kg": 0.0, "max_kg": 5.0, "base_cost": 3.50, "extra_cost": 0.0},
             {"min_kg": 5.0, "max_kg": 7.0, "base_cost": 3.90, "extra_cost": 0.0},
@@ -60,7 +57,7 @@ def default_gls_rate_card() -> Dict[str, Any]:
         "cod_fixed": 2.00,
         "cod_percent": 0.0,
         "islands_surcharge": 17.00,
-        "sardinia_first_tier_override": 3.50,  # Eccezione Sardegna 0-5 kg = € 3,50
+        "sardinia_first_tier_override": 3.50,
         "remote_area_fixed": 0.0,
         "insurance_min": 0.0,
         "insurance_percent": 0.0,
@@ -70,8 +67,30 @@ def default_gls_rate_card() -> Dict[str, Any]:
     }
 
 
-def normalize_gls_rate_card(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-    base = default_gls_rate_card()
+def empty_gls_rate_card() -> Dict[str, Any]:
+    """Listino vuoto di partenza per il Reseller (nessuna tariffa Admin esposta)."""
+    return {
+        "volumetric_kg_per_mc": 250.0,
+        "tiers": [
+            {"min_kg": 0.0, "max_kg": 5.0, "base_cost": 0.0, "extra_cost": 0.0},
+        ],
+        "over_max_per_kg": 0.0,
+        "fuel_percent": 0.0,
+        "cod_fixed": 0.0,
+        "cod_percent": 0.0,
+        "islands_surcharge": 0.0,
+        "sardinia_first_tier_override": None,
+        "remote_area_fixed": 0.0,
+        "insurance_min": 0.0,
+        "insurance_percent": 0.0,
+        "residential_fixed": 0.0,
+        "saturday_fixed": 0.0,
+        "neutral_fixed": 0.0,
+    }
+
+
+def normalize_gls_rate_card(raw: Optional[Dict[str, Any]], use_empty_fallback: bool = False) -> Dict[str, Any]:
+    base = empty_gls_rate_card() if use_empty_fallback else default_gls_rate_card()
     if not raw or not isinstance(raw, dict):
         return base
 
@@ -122,16 +141,14 @@ def parse_gls_excel_rate_card(file_bytes: bytes) -> Dict[str, Any]:
     """Estrae automaticamente scaglioni peso e costi aggiuntivi da un file .xlsx GLS Italy."""
     wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True)
     ws = wb.active
-    card = default_gls_rate_card()
+    card = empty_gls_rate_card()
     parsed_tiers: List[Dict[str, float]] = []
 
     for row in ws.iter_rows(values_only=True):
         cells = [c for c in row if c is not None and str(c).strip() != ""]
         if not cells:
             continue
-        row_text = " ".join(str(c) for c in cells)
 
-        # Cerca fasce peso tipo "0 - 5", "5 - 7", "75 - 100"
         m_tier = re.search(r"(\d+(?:[.,]\d+)?)\s*[-–]\s*(\d+(?:[.,]\d+)?)", str(cells[0]))
         if m_tier and len(cells) >= 2:
             try:
@@ -153,7 +170,6 @@ def parse_gls_excel_rate_card(file_bytes: bytes) -> Dict[str, Any]:
             except Exception:
                 pass
 
-        # Cerca note aggiuntive nelle colonne laterali
         for idx, c in enumerate(cells):
             s_low = str(c).lower().strip()
             next_val = cells[idx + 1] if idx + 1 < len(cells) else None
@@ -191,16 +207,10 @@ def parse_gls_excel_rate_card(file_bytes: bytes) -> Dict[str, Any]:
         parsed_tiers.sort(key=lambda x: (x["min_kg"], x["max_kg"]))
         card["tiers"] = parsed_tiers
 
-    return normalize_gls_rate_card(card)
+    return normalize_gls_rate_card(card, use_empty_fallback=True)
 
 
 def _detect_italian_island_zone(postal_code: str, province: str) -> Tuple[str, str]:
-    """
-    Identifica la zona geografica italiana per GLS:
-    - 'SARDEGNA': Sardegna (CA, NU, OR, SS, SU o CAP 07xxx-09xxx)
-    - 'SICILIA_ISOLE': Sicilia (CAP 90xxx-98xxx) o Isole Minori / Laguna
-    - 'TERRAFERMA': Italia continentale
-    """
     cap = re.sub(r"\D", "", str(postal_code or ""))[:5].zfill(5) if postal_code else ""
     prov = (province or "").strip().upper()[:2]
 
@@ -228,9 +238,16 @@ def calculate_gls_cost_from_rate_card(
     cod_amount: float = 0.0,
     neutral_delivery: bool = False,
 ) -> Dict[str, Any]:
-    card = normalize_gls_rate_card(rate_card)
+    if not rate_card or not isinstance(rate_card, dict):
+        return {"carrier_cost": 0.0}
+
+    card = normalize_gls_rate_card(rate_card, use_empty_fallback=True)
+    # Se il listino non ha ancora tariffe configurate (> 0), non restituire preventivo fittizio a 0 €
+    if not any(float(t.get("base_cost") or 0) > 0 for t in card["tiers"]):
+        return {"carrier_cost": 0.0}
+
     kg_per_mc = card["volumetric_kg_per_mc"]
-    divisor = 1_000_000.0 / kg_per_mc  # es. 250 kg/m³ -> 4000
+    divisor = 1_000_000.0 / kg_per_mc
 
     actual_weight = sum(max(0.1, float(p.get("weight", 0.1))) for p in parcels)
     vol_weight = sum(
@@ -249,7 +266,6 @@ def calculate_gls_cost_from_rate_card(
     if chosen_tier is not None:
         tier_idx, tier_obj = chosen_tier
         base_freight = round(tier_obj["base_cost"] + tier_obj.get("extra_cost", 0.0), 2)
-        over_weight_cost = 0.0
     else:
         tier_idx = len(tiers) - 1
         tier_obj = tiers[-1]
@@ -264,7 +280,6 @@ def calculate_gls_cost_from_rate_card(
 
     surcharge_items: List[Dict[str, Any]] = []
 
-    # Gestione Addizionale Isole + Eccezione Sardegna fascia 0-5 kg
     if island_zone == "SARDEGNA":
         if tier_idx == 0 and card.get("sardinia_first_tier_override") is not None:
             base_freight = round(float(card["sardinia_first_tier_override"]), 2)
@@ -362,7 +377,6 @@ def _xml_escape(val: Any) -> str:
 
 
 def is_gls_configured() -> bool:
-    """Il motore GLS è sempre disponibile se configurato su Master Admin o Reseller."""
     return True
 
 
@@ -399,7 +413,6 @@ class GLSProvider(CarrierProvider):
     ) -> List[Dict[str, Any]]:
         s_cc = (sender.get("country") or "IT").upper().strip()
         r_cc = (recipient.get("country") or "IT").upper().strip()
-        # GLS Italy opera esclusivamente sul territorio nazionale italiano
         if s_cc != "IT" or r_cc != "IT":
             return []
 
@@ -413,6 +426,8 @@ class GLSProvider(CarrierProvider):
             cod_amount=cod_amount,
             neutral_delivery=neutral_delivery,
         )
+        if calc["carrier_cost"] <= 0:
+            return []
 
         hint = (
             f"Consegna standard 24/48h ({calc['zone_label']})"
@@ -470,7 +485,6 @@ class GLSProvider(CarrierProvider):
         if not (sede and codice_cliente and password and codice_contratto):
             raise RuntimeError("Credenziali WebService GLS incomplete (Sede, Codice Cliente, Password, Codice Contratto)")
 
-        total_weight = round(sum(max(0.1, float(p.get("weight", 0.5))) for p in parcels), 2)
         bda_ref = uuid.uuid4().hex[:10].upper()
 
         parcel_xml_blocks = []
@@ -532,9 +546,7 @@ class GLSProvider(CarrierProvider):
                 logger.error("GLS AddParcel HTTP %s: %s", resp.status_code, resp.text[:700])
                 raise RuntimeError(f"GLS WebService error (HTTP {resp.status_code})")
 
-            raw_text = resp.text
-            # Estrae il contenuto di AddParcelResult (XML escaped dentro SOAP)
-            root = ET.fromstring(raw_text)
+            root = ET.fromstring(resp.text)
             result_xml_str = ""
             for elem in root.iter():
                 if elem.tag.endswith("AddParcelResult") and elem.text:
@@ -676,7 +688,6 @@ class GLSProvider(CarrierProvider):
         return {"supported": False}
 
     async def schedule_pickup(self, **kwargs) -> Dict[str, Any]:
-        # GLS Italy gestisce il ritiro tramite prenotazione standard / borderò
         return {
             "confirmation_code": f"GLSPK{datetime.now(timezone.utc).strftime('%H%M%S')}",
             "location": "",
