@@ -10,6 +10,8 @@ import { toast } from "sonner";
 import { Percent, Plus, PencilSimple, Trash } from "@phosphor-icons/react";
 
 const ALL_CARRIER_IDS = ["brt", "gls", "dhl", "ups", "tnt", "poste"];
+const DOMESTIC_ONLY_CARRIERS = new Set(["gls", "brt", "poste"]);
+
 const CARRIER_LABELS = {
   brt: "BRT",
   gls: "GLS Italy",
@@ -88,7 +90,12 @@ export default function AdminRates() {
     const existing = t.carrier_markups || {};
     ALL_CARRIER_IDS.forEach((cid) => {
       if (existing[cid]) {
-        base[cid] = { ...emptyRule(20, 0), ...existing[cid] };
+        const isDom = DOMESTIC_ONLY_CARRIERS.has(cid);
+        base[cid] = {
+          ...emptyRule(20, 0),
+          ...existing[cid],
+          mode: isDom ? "flat" : existing[cid].mode || "flat",
+        };
       }
     });
     setMarkups(base);
@@ -115,7 +122,13 @@ export default function AdminRates() {
       return;
     }
     try {
-      const payload = { name: name.trim(), carrier_markups: markups };
+      const cleanMarkups = { ...markups };
+      ALL_CARRIER_IDS.forEach((cid) => {
+        if (DOMESTIC_ONLY_CARRIERS.has(cid) && cleanMarkups[cid]) {
+          cleanMarkups[cid] = { ...cleanMarkups[cid], mode: "flat" };
+        }
+      });
+      const payload = { name: name.trim(), carrier_markups: cleanMarkups };
       if (editing) {
         await api.put(`/admin/rate-tables/${editing.id}`, payload);
       } else {
@@ -136,9 +149,13 @@ export default function AdminRates() {
     load();
   };
 
-  const formatRuleBadge = (r) => {
-    if (!r) return "Nolo +20% · Suppl +0%";
+  const formatRuleBadge = (r, cid) => {
+    const isDom = DOMESTIC_ONLY_CARRIERS.has(cid);
+    if (!r) return isDom ? "Nolo IT +20% · Suppl +0%" : "Nolo +20% · Suppl +0%";
     const surch = Number(r.surcharge_percent || 0);
+    if (isDom) {
+      return `Nolo IT +${r.flat}% · Suppl +${surch}%`;
+    }
     const freightStr = r.mode === "area"
       ? `Nolo IT +${r.domestic}% · UE +${r.europe}% · Mondo +${r.world}%`
       : `Nolo +${r.flat}%`;
@@ -156,7 +173,7 @@ export default function AdminRates() {
             Profili Margini Corrieri
           </h1>
           <p className="text-sm text-slate-600 mt-1">
-            Configura separatamente il margine sul <b>Nolo Base</b> (unico o per macro-area) e il margine unico sui <b>Supplementi</b> per ogni corriere.
+            Configura separatamente il margine sul <b>Nolo Base</b> e il margine unico sui <b>Supplementi</b> per ogni corriere.
           </p>
         </div>
         <Button onClick={startNew} className="bg-orange-600 hover:bg-orange-700 rounded-sm h-11">
@@ -187,7 +204,7 @@ export default function AdminRates() {
                 <div key={cid} className="flex items-center justify-between py-1 border-b border-slate-50 last:border-0 gap-2">
                   <span className="font-semibold text-slate-800">{CARRIER_LABELS[cid] || cid.toUpperCase()}</span>
                   <span className="font-mono font-bold text-orange-700 bg-orange-50 px-2 py-0.5 rounded-sm text-right">
-                    {formatRuleBadge(t.carrier_markups?.[cid])}
+                    {formatRuleBadge(t.carrier_markups?.[cid], cid)}
                   </span>
                 </div>
               ))}
@@ -253,30 +270,42 @@ export default function AdminRates() {
 
             <div className="space-y-3">
               {visibleCarrierIds.map((cid) => {
+                const isDomesticOnly = DOMESTIC_ONLY_CARRIERS.has(cid);
                 const rule = markups[cid] || emptyRule(20, 0);
                 return (
                   <div key={cid} className="border border-slate-200 rounded-sm p-3.5 bg-white space-y-3">
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                      <div className="font-bold text-slate-900">{CARRIER_LABELS[cid] || cid.toUpperCase()}</div>
-                      <Select
-                        value={rule.mode}
-                        onValueChange={(m) => updateRule(cid, { mode: m })}
-                      >
-                        <SelectTrigger className="w-60 h-8 rounded-sm text-xs">
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="flat">Nolo: Margine unico (tutte le aree)</SelectItem>
-                          <SelectItem value="area">Nolo: Differenziato per Macro-Area</SelectItem>
-                        </SelectContent>
-                      </Select>
+                      <div className="flex items-center gap-2">
+                        <span className="font-bold text-slate-900">{CARRIER_LABELS[cid] || cid.toUpperCase()}</span>
+                        {isDomesticOnly && (
+                          <span className="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded-sm bg-slate-100 text-slate-600">
+                            Solo Italia
+                          </span>
+                        )}
+                      </div>
+                      {!isDomesticOnly && (
+                        <Select
+                          value={rule.mode}
+                          onValueChange={(m) => updateRule(cid, { mode: m })}
+                        >
+                          <SelectTrigger className="w-60 h-8 rounded-sm text-xs">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="flat">Nolo: Margine unico (tutte le aree)</SelectItem>
+                            <SelectItem value="area">Nolo: Differenziato per Macro-Area</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      )}
                     </div>
 
                     <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
                       <div className="md:col-span-8">
-                        {rule.mode === "flat" ? (
+                        {isDomesticOnly || rule.mode === "flat" ? (
                           <div className="flex items-center gap-2 max-w-xs">
-                            <Label className="label-caps text-[11px] shrink-0">Margine Nolo Base %:</Label>
+                            <Label className="label-caps text-[11px] shrink-0">
+                              {isDomesticOnly ? "Margine Nolo Italia %:" : "Margine Nolo Base %:"}
+                            </Label>
                             <Input
                               type="number"
                               min="0"
@@ -284,7 +313,7 @@ export default function AdminRates() {
                               value={rule.flat}
                               onChange={(e) => {
                                 const v = Math.max(0, parseFloat(e.target.value) || 0);
-                                updateRule(cid, { flat: v, domestic: v, europe: v, world: v });
+                                updateRule(cid, { mode: "flat", flat: v, domestic: v, europe: v, world: v });
                               }}
                               className="h-9 rounded-sm font-mono text-right"
                             />
