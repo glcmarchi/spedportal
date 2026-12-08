@@ -3,21 +3,56 @@ import { api } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { toast } from "sonner";
-import { Key, CheckCircle, ShieldCheck, Lock } from "@phosphor-icons/react";
+import { Key, CheckCircle, ShieldCheck, Lock, Table, UploadSimple, Plus, Trash } from "@phosphor-icons/react";
+
+const DEFAULT_GLS_RATE_CARD = {
+  volumetric_kg_per_mc: 250,
+  tiers: [
+    { min_kg: 0, max_kg: 5, base_cost: 3.5, extra_cost: 0 },
+    { min_kg: 5, max_kg: 7, base_cost: 3.9, extra_cost: 0 },
+    { min_kg: 7, max_kg: 14, base_cost: 6.0, extra_cost: 0 },
+    { min_kg: 14, max_kg: 25, base_cost: 7.0, extra_cost: 0 },
+    { min_kg: 25, max_kg: 35, base_cost: 7.8, extra_cost: 0 },
+    { min_kg: 35, max_kg: 55, base_cost: 12.0, extra_cost: 0 },
+    { min_kg: 55, max_kg: 75, base_cost: 22.0, extra_cost: 0 },
+    { min_kg: 75, max_kg: 100, base_cost: 24.0, extra_cost: 0 },
+  ],
+  over_max_per_kg: 0.24,
+  fuel_percent: 6.0,
+  cod_fixed: 2.0,
+  cod_percent: 0.0,
+  islands_surcharge: 17.0,
+  sardinia_first_tier_override: 3.5,
+  remote_area_fixed: 0.0,
+  insurance_min: 0.0,
+  insurance_percent: 0.0,
+  residential_fixed: 0.0,
+  saturday_fixed: 0.0,
+  neutral_fixed: 0.0,
+};
 
 export default function ResellerCarriers() {
   const [carriers, setCarriers] = useState([]);
   const [fee, setFee] = useState(0);
   const [drafts, setDrafts] = useState({});
 
+  const [glsCardOpen, setGlsCardOpen] = useState(false);
+  const [glsCardDraft, setGlsCardDraft] = useState(DEFAULT_GLS_RATE_CARD);
+  const [savingGlsCard, setSavingGlsCard] = useState(false);
+
   const load = () => {
     api.get("/reseller/carriers").then(r => {
-      setCarriers(r.data.carriers || []);
+      const list = r.data.carriers || [];
+      setCarriers(list);
       setFee(r.data.per_shipment_fee || 0);
       const d = {};
-      (r.data.carriers || []).forEach(c => {
+      list.forEach(c => {
         d[c.carrier_id] = { ...(c.own_config?.values || {}) };
+        if (c.carrier_id === "gls" && c.own_config?.rate_card) {
+          setGlsCardDraft({ ...DEFAULT_GLS_RATE_CARD, ...c.own_config.rate_card });
+        }
       });
       setDrafts(d);
     }).catch(() => toast.error("Errore caricamento corrieri"));
@@ -27,7 +62,11 @@ export default function ResellerCarriers() {
 
   const save = async (c) => {
     try {
-      await api.put(`/reseller/carriers/${c.carrier_id}`, { values: drafts[c.carrier_id] || {} });
+      const payload = { values: drafts[c.carrier_id] || {} };
+      if (c.carrier_id === "gls") {
+        payload.rate_card = glsCardDraft;
+      }
+      await api.put(`/reseller/carriers/${c.carrier_id}`, payload);
       toast.success(`Credenziali ${c.name} salvate`);
       load();
     } catch (err) {
@@ -44,6 +83,73 @@ export default function ResellerCarriers() {
     } catch (err) {
       toast.error(err?.response?.data?.detail || "Errore verifica account");
     }
+  };
+
+  const openGlsRateCard = (c) => {
+    const savedCard = c.own_config?.rate_card;
+    setGlsCardDraft(savedCard ? { ...DEFAULT_GLS_RATE_CARD, ...savedCard } : { ...DEFAULT_GLS_RATE_CARD });
+    setGlsCardOpen(true);
+  };
+
+  const saveGlsRateCard = async () => {
+    setSavingGlsCard(true);
+    try {
+      const r = await api.put("/reseller/carriers/gls/rate-card", { rate_card: glsCardDraft });
+      if (r.data?.rate_card) setGlsCardDraft(r.data.rate_card);
+      toast.success("Listino costi GLS salvato!");
+      setGlsCardOpen(false);
+      load();
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || "Errore salvataggio listino GLS");
+    } finally {
+      setSavingGlsCard(false);
+    }
+  };
+
+  const handleImportGlsXlsx = async (file) => {
+    if (!file) return;
+    const fd = new FormData();
+    fd.append("file", file);
+    try {
+      const r = await api.post("/reseller/carriers/gls/import-xlsx", fd, {
+        headers: { "Content-Type": "multipart/form-data" },
+      });
+      if (r.data?.rate_card) {
+        setGlsCardDraft(r.data.rate_card);
+        toast.success(`Listino importato da "${file.name}" (${r.data.rate_card.tiers?.length || 0} fasce peso)!`);
+        load();
+      }
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || "Errore importazione file Excel GLS");
+    }
+  };
+
+  const updateGlsTier = (idx, field, val) => {
+    setGlsCardDraft((prev) => {
+      const nextTiers = [...(prev.tiers || [])];
+      nextTiers[idx] = { ...nextTiers[idx], [field]: parseFloat(val) || 0 };
+      return { ...prev, tiers: nextTiers };
+    });
+  };
+
+  const addGlsTier = () => {
+    setGlsCardDraft((prev) => {
+      const list = prev.tiers || [];
+      const last = list[list.length - 1] || { max_kg: 0, base_cost: 0 };
+      const nextMin = Number(last.max_kg || 0);
+      return {
+        ...prev,
+        tiers: [...list, { min_kg: nextMin, max_kg: nextMin + 10, base_cost: Number(last.base_cost || 0) + 2, extra_cost: 0 }],
+      };
+    });
+  };
+
+  const removeGlsTier = (idx) => {
+    setGlsCardDraft((prev) => {
+      const list = prev.tiers || [];
+      if (list.length <= 1) return prev;
+      return { ...prev, tiers: list.filter((_, i) => i !== idx) };
+    });
   };
 
   return (
@@ -66,7 +172,14 @@ export default function ResellerCarriers() {
             <div key={c.carrier_id} className="bg-white border border-slate-200 rounded-sm p-5 space-y-4">
               <div className="flex items-start justify-between gap-2">
                 <div>
-                  <div className="font-black text-xl" style={{ fontFamily: "Chivo" }}>{c.name}</div>
+                  <div className="flex items-center gap-2">
+                    <span className="font-black text-xl" style={{ fontFamily: "Chivo" }}>{c.name}</span>
+                    {c.domestic_only && (
+                      <span className="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded-sm bg-slate-100 text-slate-700 border border-slate-200">
+                        Solo Italia
+                      </span>
+                    )}
+                  </div>
                   <div className="text-xs text-slate-500">
                     Contratto: <b>{c.can_configure_own ? "Codice Proprio Reseller" : "Contratto Piattaforma"}</b>
                   </div>
@@ -104,6 +217,21 @@ export default function ResellerCarriers() {
                       </div>
                     ))}
                   </div>
+
+                  {c.carrier_id === "gls" && (
+                    <div className="bg-blue-50/70 border border-blue-200 rounded-sm p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div className="text-xs text-blue-950">
+                        <div className="font-bold">Il Tuo Listino Costi GLS</div>
+                        <div className="text-[11px] text-blue-800">
+                          {(own.rate_card?.tiers || DEFAULT_GLS_RATE_CARD.tiers).length} fasce peso · Fuel {own.rate_card?.fuel_percent ?? 6}% · Peso/Vol {own.rate_card?.volumetric_kg_per_mc ?? 250} kg/m³
+                        </div>
+                      </div>
+                      <Button type="button" size="sm" variant="outline" onClick={() => openGlsRateCard(c)} className="bg-white border-blue-300 text-blue-900 hover:bg-blue-100 rounded-sm h-8 text-xs shrink-0">
+                        <Table size={14} className="mr-1.5" /> Configura Listino Costi
+                      </Button>
+                    </div>
+                  )}
+
                   <div className="flex justify-end pt-1">
                     {c.auth_type === "account_link" ? (
                       <Button onClick={() => authenticate(c)} className="bg-slate-900 hover:bg-slate-800 rounded-sm h-9 text-xs">
@@ -125,6 +253,213 @@ export default function ResellerCarriers() {
           );
         })}
       </div>
+
+      {/* DIALOG LISTINO COSTI GLS RESELLER */}
+      <Dialog open={glsCardOpen} onOpenChange={setGlsCardOpen}>
+        <DialogContent className="max-w-4xl max-h-[90vh] overflow-y-auto rounded-sm">
+          <DialogHeader>
+            <div className="flex items-center justify-between gap-2 flex-wrap pr-6">
+              <DialogTitle style={{ fontFamily: "Chivo" }}>Il Tuo Listino Costi · GLS Italy (Solo Italia)</DialogTitle>
+              <label className="inline-flex items-center gap-1.5 bg-slate-900 hover:bg-slate-800 text-white px-3 py-1.5 rounded-sm text-xs font-semibold cursor-pointer">
+                <UploadSimple size={14} /> Importa da Excel GLS (.xlsx)
+                <input
+                  type="file"
+                  accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                  className="hidden"
+                  onChange={(e) => handleImportGlsXlsx(e.target.files?.[0])}
+                />
+              </label>
+            </div>
+          </DialogHeader>
+
+          <div className="space-y-5 text-xs">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+              <div className="lg:col-span-7 border border-slate-200 rounded-sm overflow-hidden bg-white">
+                <div className="px-3.5 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+                  <span className="label-caps text-slate-800">Scaglioni Peso Italia Terraferma (€)</span>
+                  <Button type="button" size="sm" variant="outline" onClick={addGlsTier} className="h-7 rounded-sm text-[11px]">
+                    <Plus size={12} className="mr-1" /> Aggiungi Fascia
+                  </Button>
+                </div>
+                <table className="w-full text-left">
+                  <thead className="bg-slate-50/70 border-b border-slate-200 text-[10px] uppercase text-slate-500">
+                    <tr>
+                      <th className="p-2">Da (kg)</th>
+                      <th className="p-2">A (kg)</th>
+                      <th className="p-2">Costo Base (€)</th>
+                      <th className="p-2">Addiz. (€)</th>
+                      <th className="p-2 w-8"></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(glsCardDraft.tiers || []).map((t, idx) => (
+                      <tr key={idx} className="border-b border-slate-100">
+                        <td className="p-1.5">
+                          <Input type="number" step="0.5" min="0" value={t.min_kg} onChange={(e) => updateGlsTier(idx, "min_kg", e.target.value)} className="h-8 rounded-sm font-mono text-xs" />
+                        </td>
+                        <td className="p-1.5">
+                          <Input type="number" step="0.5" min="0.1" value={t.max_kg} onChange={(e) => updateGlsTier(idx, "max_kg", e.target.value)} className="h-8 rounded-sm font-mono text-xs" />
+                        </td>
+                        <td className="p-1.5">
+                          <Input type="number" step="0.01" min="0" value={t.base_cost} onChange={(e) => updateGlsTier(idx, "base_cost", e.target.value)} className="h-8 rounded-sm font-mono text-xs font-bold" />
+                        </td>
+                        <td className="p-1.5">
+                          <Input type="number" step="0.01" min="0" value={t.extra_cost ?? 0} onChange={(e) => updateGlsTier(idx, "extra_cost", e.target.value)} className="h-8 rounded-sm font-mono text-xs" />
+                        </td>
+                        <td className="p-1.5 text-center">
+                          <button type="button" onClick={() => removeGlsTier(idx)} className="text-slate-400 hover:text-red-600 p-1">
+                            <Trash size={14} />
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="lg:col-span-5 space-y-3 bg-slate-50 border border-slate-200 rounded-sm p-3.5">
+                <div className="label-caps text-orange-700">Parametri & Supplementi Contrattuali</div>
+
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <Label className="label-caps text-[10px]">Rapporto Peso/Vol (kg/m³)*</Label>
+                    <Input
+                      type="number"
+                      step="10"
+                      min="50"
+                      value={glsCardDraft.volumetric_kg_per_mc ?? 250}
+                      onChange={(e) => setGlsCardDraft({ ...glsCardDraft, volumetric_kg_per_mc: parseFloat(e.target.value) || 250 })}
+                      className="mt-1 h-8 rounded-sm bg-white font-mono text-xs"
+                    />
+                    <div className="text-[10px] text-slate-500 mt-0.5">250 = /4000 · 300 = /3333</div>
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Eccedenza oltre max kg (€/kg)</Label>
+                    <Input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      value={glsCardDraft.over_max_per_kg ?? 0.24}
+                      onChange={(e) => setGlsCardDraft({ ...glsCardDraft, over_max_per_kg: parseFloat(e.target.value) || 0 })}
+                      className="mt-1 h-8 rounded-sm bg-white font-mono text-xs"
+                    />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Supplemento Carburante (%)</Label>
+                    <Input
+                      type="number"
+                      step="0.5"
+                      min="0"
+                      value={glsCardDraft.fuel_percent ?? 6}
+                      onChange={(e) => setGlsCardDraft({ ...glsCardDraft, fuel_percent: parseFloat(e.target.value) || 0 })}
+                      className="mt-1 h-8 rounded-sm bg-white font-mono text-xs"
+                    />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Addizionale Isole (€)</Label>
+                    <Input
+                      type="number"
+                      step="0.5"
+                      min="0"
+                      value={glsCardDraft.islands_surcharge ?? 17}
+                      onChange={(e) => setGlsCardDraft({ ...glsCardDraft, islands_surcharge: parseFloat(e.target.value) || 0 })}
+                      className="mt-1 h-8 rounded-sm bg-white font-mono text-xs"
+                    />
+                  </div>
+                  <div className="col-span-2">
+                    <Label className="label-caps text-[10px]">Eccezione Sardegna 1ª Fascia 0-5 kg (€, lascia vuoto se standard)</Label>
+                    <Input
+                      type="number"
+                      step="0.1"
+                      min="0"
+                      placeholder="3.50"
+                      value={glsCardDraft.sardinia_first_tier_override ?? ""}
+                      onChange={(e) => setGlsCardDraft({
+                        ...glsCardDraft,
+                        sardinia_first_tier_override: e.target.value === "" ? null : parseFloat(e.target.value),
+                      })}
+                      className="mt-1 h-8 rounded-sm bg-white font-mono text-xs"
+                    />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Contrassegno Fisso (€)</Label>
+                    <Input
+                      type="number"
+                      step="0.1"
+                      min="0"
+                      value={glsCardDraft.cod_fixed ?? 2}
+                      onChange={(e) => setGlsCardDraft({ ...glsCardDraft, cod_fixed: parseFloat(e.target.value) || 0 })}
+                      className="mt-1 h-8 rounded-sm bg-white font-mono text-xs"
+                    />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Contrassegno (%)</Label>
+                    <Input
+                      type="number"
+                      step="0.1"
+                      min="0"
+                      value={glsCardDraft.cod_percent ?? 0}
+                      onChange={(e) => setGlsCardDraft({ ...glsCardDraft, cod_percent: parseFloat(e.target.value) || 0 })}
+                      className="mt-1 h-8 rounded-sm bg-white font-mono text-xs"
+                    />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Assicurazione Min (€)</Label>
+                    <Input
+                      type="number"
+                      step="0.5"
+                      min="0"
+                      value={glsCardDraft.insurance_min ?? 0}
+                      onChange={(e) => setGlsCardDraft({ ...glsCardDraft, insurance_min: parseFloat(e.target.value) || 0 })}
+                      className="mt-1 h-8 rounded-sm bg-white font-mono text-xs"
+                    />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Assicurazione (%)</Label>
+                    <Input
+                      type="number"
+                      step="0.1"
+                      min="0"
+                      value={glsCardDraft.insurance_percent ?? 0}
+                      onChange={(e) => setGlsCardDraft({ ...glsCardDraft, insurance_percent: parseFloat(e.target.value) || 0 })}
+                      className="mt-1 h-8 rounded-sm bg-white font-mono text-xs"
+                    />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Consegna Privato (€)</Label>
+                    <Input
+                      type="number"
+                      step="0.1"
+                      min="0"
+                      value={glsCardDraft.residential_fixed ?? 0}
+                      onChange={(e) => setGlsCardDraft({ ...glsCardDraft, residential_fixed: parseFloat(e.target.value) || 0 })}
+                      className="mt-1 h-8 rounded-sm bg-white font-mono text-xs"
+                    />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Consegna Sabato (€)</Label>
+                    <Input
+                      type="number"
+                      step="0.5"
+                      min="0"
+                      value={glsCardDraft.saturday_fixed ?? 0}
+                      onChange={(e) => setGlsCardDraft({ ...glsCardDraft, saturday_fixed: parseFloat(e.target.value) || 0 })}
+                      className="mt-1 h-8 rounded-sm bg-white font-mono text-xs"
+                    />
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-3 border-t border-slate-200">
+              <Button variant="outline" onClick={() => setGlsCardOpen(false)} className="rounded-sm">Annulla</Button>
+              <Button onClick={saveGlsRateCard} disabled={savingGlsCard} className="bg-orange-600 hover:bg-orange-700 rounded-sm">
+                {savingGlsCard ? "Salvataggio…" : "Salva Listino Costi GLS"}
+              </Button>
+            </div>
+          </div>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
