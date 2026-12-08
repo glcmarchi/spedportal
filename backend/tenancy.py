@@ -6,7 +6,12 @@ import io
 import openpyxl
 from openpyxl.styles import Font, PatternFill
 from server import db, get_current_user, hash_pw, new_id, now_iso, logger, DEMO_MODE
-from carriers.gls import normalize_gls_rate_card, parse_gls_excel_rate_card, default_gls_rate_card
+from carriers.gls import (
+    normalize_gls_rate_card,
+    parse_gls_excel_rate_card,
+    default_gls_rate_card,
+    empty_gls_rate_card,
+)
 
 super_router = APIRouter(prefix="/api/super")
 reseller_router = APIRouter(prefix="/api/reseller")
@@ -367,7 +372,7 @@ async def list_master_carriers(_=Depends(require_super_admin)):
             0.0,
         )
         if cid == "gls":
-            cdata["rate_card"] = normalize_gls_rate_card(cdata.get("rate_card"))
+            cdata["rate_card"] = normalize_gls_rate_card(cdata.get("rate_card"), use_empty_fallback=False)
     return {"schemas": CARRIER_SCHEMAS, "carriers": carriers}
 
 
@@ -399,7 +404,10 @@ async def save_master_carrier(carrier_id: str, inp: CarrierCredsSave, _=Depends(
         "updated_at": now_iso(),
     }
     if carrier_id == "gls":
-        entry["rate_card"] = normalize_gls_rate_card(inp.rate_card if inp.rate_card is not None else existing_entry.get("rate_card"))
+        entry["rate_card"] = normalize_gls_rate_card(
+            inp.rate_card if inp.rate_card is not None else existing_entry.get("rate_card"),
+            use_empty_fallback=False,
+        )
 
     await db.system_settings.update_one(
         {"id": "master_carriers"},
@@ -414,7 +422,7 @@ async def save_master_carrier(carrier_id: str, inp: CarrierCredsSave, _=Depends(
 async def save_master_carrier_rate_card(carrier_id: str, inp: CarrierRateCardSave, _=Depends(require_super_admin)):
     if carrier_id != "gls":
         raise HTTPException(400, "Listino contrattuale disponibile per GLS Italy")
-    clean_card = normalize_gls_rate_card(inp.rate_card)
+    clean_card = normalize_gls_rate_card(inp.rate_card, use_empty_fallback=False)
     await db.system_settings.update_one(
         {"id": "master_carriers"},
         {"$set": {f"carriers.{carrier_id}.rate_card": clean_card, f"carriers.{carrier_id}.updated_at": now_iso()}},
@@ -934,7 +942,7 @@ async def reseller_list_carriers(user=Depends(require_reseller_admin)):
         if own.get("values"):
             own["values"] = _mask_carrier_values(cid, own["values"])
         if cid == "gls" and pol == "reseller_only":
-            own["rate_card"] = normalize_gls_rate_card(own.get("rate_card"))
+            own["rate_card"] = normalize_gls_rate_card(own.get("rate_card"), use_empty_fallback=True)
         items.append({
             "carrier_id": cid,
             "name": schema["name"],
@@ -978,7 +986,10 @@ async def reseller_save_carrier(carrier_id: str, inp: CarrierCredsSave, user=Dep
         "updated_at": now_iso(),
     }
     if carrier_id == "gls":
-        entry["rate_card"] = normalize_gls_rate_card(inp.rate_card if inp.rate_card is not None else existing_entry.get("rate_card"))
+        entry["rate_card"] = normalize_gls_rate_card(
+            inp.rate_card if inp.rate_card is not None else existing_entry.get("rate_card"),
+            use_empty_fallback=True,
+        )
 
     await db.resellers.update_one(
         {"id": user["reseller_id"]},
@@ -998,7 +1009,7 @@ async def reseller_save_carrier_rate_card(carrier_id: str, inp: CarrierRateCardS
     policies = {k: _normalize_policy(v) for k, v in {**DEFAULT_POLICIES, **(res.get("carrier_policies") or {})}.items()}
     if policies.get(carrier_id) != "reseller_only":
         raise HTTPException(403, "Non puoi configurare un listino proprio quando utilizzi i codici Master della piattaforma")
-    clean_card = normalize_gls_rate_card(inp.rate_card)
+    clean_card = normalize_gls_rate_card(inp.rate_card, use_empty_fallback=True)
     await db.resellers.update_one(
         {"id": user["reseller_id"]},
         {"$set": {f"carrier_credentials.{carrier_id}.rate_card": clean_card, f"carrier_credentials.{carrier_id}.updated_at": now_iso()}},
