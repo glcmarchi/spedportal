@@ -23,6 +23,7 @@ from openpyxl.styles import Font, PatternFill
 from carriers.base import get_provider, get_live_carrier_ids
 import carriers.fedex  # noqa: F401 - registra FedExProvider nel registry
 import carriers.ups    # noqa: F401 - registra UPSProvider nel registry
+import carriers.gls    # noqa: F401 - registra GLSProvider nel registry
 from carriers.fedex import is_fedex_configured, get_fedex_transit_times
 
 ROOT_DIR = Path(__file__).parent
@@ -60,6 +61,7 @@ EU_COUNTRIES = {
 EUROPE_EXTRA_COUNTRIES = {"GB", "UK", "CH", "NO", "IS", "LI", "AL", "RS", "BA", "ME", "MK", "MD", "UA", "TR"}
 NORTH_AMERICA_COUNTRIES = {"US", "CA", "MX"}
 ALL_CARRIER_IDS = ["brt", "gls", "dhl", "ups", "tnt", "poste"]
+DOMESTIC_ONLY_CARRIER_IDS = {"gls", "brt", "poste"}
 VALID_BILLING_TYPES = ("instant", "prepaid", "postpaid")
 VALID_USER_STATUSES = ("pending", "approved", "suspended")
 
@@ -206,7 +208,6 @@ async def ensure_reseller_standard_rate_table(reseller_id: Optional[str]) -> Opt
 
 
 async def _get_reseller_enabled_carrier_ids(reseller_id: Optional[str]) -> List[str]:
-    """Restituisce l'elenco esatto degli ID corriere abilitati sul Reseller (escludendo quelli 'disabled')."""
     if not reseller_id:
         return list(ALL_CARRIER_IDS)
     res = await db.resellers.find_one({"id": reseller_id}, {"_id": 0, "carrier_policies": 1})
@@ -885,6 +886,8 @@ async def _resolve_tenant_carrier_options(user: dict, zone_macro: str = "NAZ") -
         out = {}
         for c in MOCK_CARRIERS:
             cid = c["id"]
+            if cid in DOMESTIC_ONLY_CARRIER_IDS and zone_macro != "NAZ":
+                continue
             if not DEMO_MODE and cid not in live_ids:
                 continue
             m = master_carriers.get(cid) or {}
@@ -895,6 +898,8 @@ async def _resolve_tenant_carrier_options(user: dict, zone_macro: str = "NAZ") -
                     "admin_markup_percent": 0.0,
                     "admin_surcharge_markup_percent": 0.0,
                     "platform_fee": 0.0,
+                    "carrier_values": m.get("values") or {},
+                    "rate_card": m.get("rate_card"),
                 }
         return out
 
@@ -910,12 +915,13 @@ async def _resolve_tenant_carrier_options(user: dict, zone_macro: str = "NAZ") -
 
     for c in MOCK_CARRIERS:
         cid = c["id"]
+        if cid in DOMESTIC_ONLY_CARRIER_IDS and zone_macro != "NAZ":
+            continue
         if not DEMO_MODE and cid not in live_ids:
             continue
         pol = policies.get(cid, "admin_only")
         if pol == "hybrid":
             pol = "reseller_only"
-        # Il sub-cliente eredita sempre i vincoli del proprio Reseller: se disabilitato sul Reseller, non può mai apparire
         if pol == "disabled":
             continue
         if user_allowed is not None and cid not in user_allowed:
@@ -936,6 +942,8 @@ async def _resolve_tenant_carrier_options(user: dict, zone_macro: str = "NAZ") -
                     "admin_markup_percent": pair["freight_pct"],
                     "admin_surcharge_markup_percent": pair["surcharge_pct"],
                     "platform_fee": fee_admin,
+                    "carrier_values": m.get("values") or {},
+                    "rate_card": m.get("rate_card"),
                 }
         elif pol == "reseller_only":
             o = own_creds.get(cid) or {}
@@ -946,6 +954,8 @@ async def _resolve_tenant_carrier_options(user: dict, zone_macro: str = "NAZ") -
                     "admin_markup_percent": 0.0,
                     "admin_surcharge_markup_percent": 0.0,
                     "platform_fee": fee_own,
+                    "carrier_values": o.get("values") or {},
+                    "rate_card": o.get("rate_card"),
                 }
     return out
 
@@ -1068,8 +1078,49 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
         reseller_mk_pair = await _reseller_markup_for_carrier(user, cid, zone_info["macro"])
         provider = get_provider(cid)
 
-        if provider and provider.is_configured() and not DEMO_MODE:
-            if not opt["code"]:
+        # GLS calcola il preventivo dal listino contrattuale salvato anche in modalità standard
+        if provider and provider.is_configured() and (not DEMO_MODE or cid == "gls"):
+            if not opt["code"] and not DEMO_MODE:
+                continue
+
+            if cid == "gls":
+                try:
+                    rates = await provider.get_rates(
+                        account_number=opt["code"],
+                        sender=q.sender.model_dump(),
+                        recipient=q.recipient.model_dump(),
+                        parcels=[p.model_dump() for p in q.parcels],
+                        parcel_type=q.parcel_type,
+                        insured_value=q.services.insurance_value if q.services.insurance else 0.0,
+                        saturday_delivery=q.services.saturday_delivery,
+                        residential_delivery=q.services.residential_delivery,
+                        cod_amount=q.services.cod_amount if q.services.cod else 0.0,
+                        neutral_delivery=q.services.neutral_delivery,
+                        carrier_values=opt.get("carrier_values"),
+                        rate_card=opt.get("rate_card"),
+                    )
+                    for lr in rates:
+                        quotes.append(
+                            _build_quote_option(
+                                cid=cid,
+                                carrier_label=lr["service_name"],
+                                color=c["color"],
+                                service_type=lr["service_type"],
+                                is_live=not DEMO_MODE,
+                                carrier_cost=lr["carrier_cost"],
+                                raw_freight=lr["base_charge"],
+                                raw_surcharge_items=list(lr["surcharge_list"]),
+                                transit=lr["transit_days"],
+                                commit_hint=lr.get("commit_hint", ""),
+                                billed_weight=billed_weight,
+                                zone_macro=zone_info["macro"],
+                                opt=opt,
+                                reseller_mk_pair=reseller_mk_pair,
+                                missing_surcharges=None,
+                            )
+                        )
+                except Exception as e:
+                    warnings.append(f"GLS Italy: {e}")
                 continue
 
             attempts: List[Dict[str, Any]] = [
@@ -1279,6 +1330,16 @@ def _tracking_number(carrier_id: str) -> str:
     return f"{carrier_id.upper()}{''.join(random.choices(string.digits, k=10))}"
 
 
+async def _get_shipment_carrier_values(shipment: dict) -> Dict[str, Any]:
+    cid = shipment.get("carrier_id", "")
+    owner = shipment.get("contract_owner", "admin" if shipment.get("on_master_codes", True) else "reseller")
+    if owner == "reseller" and shipment.get("reseller_id"):
+        res = await db.resellers.find_one({"id": shipment["reseller_id"]}, {"_id": 0, "carrier_credentials": 1})
+        return (((res or {}).get("carrier_credentials") or {}).get(cid) or {}).get("values") or {}
+    master_doc = await db.system_settings.find_one({"id": "master_carriers"}, {"_id": 0})
+    return (((master_doc or {}).get("carriers") or {}).get(cid) or {}).get("values") or {}
+
+
 async def _issue_single_shipment_invoice(shipment: dict) -> dict:
     existing = await db.invoices.find_one({"shipment_ids": shipment["id"]}, {"_id": 0})
     if existing:
@@ -1435,6 +1496,7 @@ async def _dispatch_shipment_to_carrier(shipment: dict, already_paid_instant: bo
         try:
             c_info = shipment.get("customs") or {}
             s_info = shipment.get("services") or {}
+            c_vals = await _get_shipment_carrier_values(shipment)
             ship_res = await provider.create_shipment(
                 account_number=code_used,
                 sender=shipment["sender"],
@@ -1453,6 +1515,7 @@ async def _dispatch_shipment_to_carrier(shipment: dict, already_paid_instant: bo
                 saturday_delivery=bool(s_info.get("saturday_delivery", False)),
                 residential_delivery=bool(s_info.get("residential_delivery", False)),
                 cod_amount=float(s_info.get("cod_amount") or 0.0) if s_info.get("cod") else 0.0,
+                carrier_values=c_vals,
             )
             if ship_res.get("tracking_number"):
                 tracking_num = ship_res["tracking_number"]
@@ -1753,7 +1816,12 @@ async def _sync_live_tracking(s: dict) -> dict:
             s["status"] = _simulate_status(s)
         return s
 
-    live = await provider.track_shipment(s.get("tracking_number", ""))
+    if s.get("carrier_id") == "gls":
+        c_vals = await _get_shipment_carrier_values(s)
+        live = await provider.track_shipment(s.get("tracking_number", ""), carrier_values=c_vals)
+    else:
+        live = await provider.track_shipment(s.get("tracking_number", ""))
+
     if live:
         updates: Dict[str, Any] = {
             "status": live["status"],
@@ -1956,11 +2024,13 @@ async def cancel_shipment(sid: str, user=Depends(require_approved)):
     if not DEMO_MODE and provider and s.get("is_live") and provider.is_configured():
         account_num = s.get("carrier_code_used", "")
         sender_country = (s.get("sender") or {}).get("country", "IT")
+        c_vals = await _get_shipment_carrier_values(s)
         try:
             await provider.cancel_shipment(
                 account_number=account_num,
                 tracking_number=s.get("tracking_number", ""),
                 sender_country_code=sender_country,
+                carrier_values=c_vals,
             )
         except Exception as e:
             raise HTTPException(502, str(e))
