@@ -257,6 +257,11 @@ def parse_gls_excel_rate_card(file_bytes: bytes) -> Dict[str, Any]:
                     card["remote_area_fixed"] = round(float(str(next_val).replace("€", "").replace(",", ".").strip()), 2)
                 except Exception:
                     pass
+            elif ("ritiro" in s_low or "presa" in s_low or "pickup" in s_low) and next_val is not None:
+                try:
+                    card["pickup_fixed"] = round(float(str(next_val).replace("€", "").replace(",", ".").strip()), 2)
+                except Exception:
+                    pass
             elif "carburante" in s_low or "fuel" in s_low:
                 if next_val is not None:
                     try:
