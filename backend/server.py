@@ -1078,7 +1078,6 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
         reseller_mk_pair = await _reseller_markup_for_carrier(user, cid, zone_info["macro"])
         provider = get_provider(cid)
 
-        # GLS calcola il preventivo dal listino contrattuale salvato anche in modalità standard
         if provider and provider.is_configured() and (not DEMO_MODE or cid == "gls"):
             if not opt["code"] and not DEMO_MODE:
                 continue
@@ -1317,12 +1316,16 @@ async def check_transit_times(q: QuoteRequest, _=Depends(require_approved)):
 
 
 @api_router.post("/shipments/validate-address")
-async def validate_shipment_address(inp: ValidateAddressInput, _=Depends(require_approved)):
+async def validate_shipment_address(inp: ValidateAddressInput, user=Depends(require_approved)):
     if DEMO_MODE:
         return {"supported": False}
     provider = get_provider(inp.carrier_id)
     if not provider or not provider.is_configured():
         return {"supported": False}
+    if inp.carrier_id == "gls":
+        opts = await _resolve_tenant_carrier_options(user, "NAZ")
+        gls_vals = (opts.get("gls") or {}).get("carrier_values") or {}
+        return await provider.validate_address(inp.address.model_dump(), carrier_values=gls_vals)
     return await provider.validate_address(inp.address.model_dump())
 
 
