@@ -195,16 +195,20 @@ async def validate_fedex_postal(country_code: str, postal_code: str) -> Optional
     }
 
 
-def _format_address(addr: Dict[str, Any]) -> Dict[str, Any]:
+def _format_address(addr: Dict[str, Any], allow_empty_street: bool = False) -> Dict[str, Any]:
     cc = (addr.get("country") or "IT").strip().upper()
     if cc == "UK":
         cc = "GB"
+    raw_street = (addr.get("address") or "").strip()
     out: Dict[str, Any] = {
-        "streetLines": [(addr.get("address") or "Via Roma 1")[:35]],
-        "city": (addr.get("city") or "Milano")[:35],
+        "city": (addr.get("city") or "").strip()[:35],
         "postalCode": _normalize_postal_code(addr.get("postal_code", ""), cc),
         "countryCode": cc,
     }
+    if raw_street:
+        out["streetLines"] = [raw_street[:35]]
+    elif not allow_empty_street:
+        out["streetLines"] = ["Via Roma 1"]
     prov = re.sub(r"[^A-Z0-9]", "", (addr.get("province") or "").strip().upper())
     if cc in STATE_REQUIRED_COUNTRIES and len(prov) in (2, 3):
         out["stateOrProvinceCode"] = prov
@@ -963,9 +967,9 @@ class FedExProvider(CarrierProvider):
     async def search_locations(
         self,
         address: Dict[str, Any],
-        radius_km: int = 15,
+        radius_km: int = 25,
     ) -> List[Dict[str, Any]]:
-        """Cerca punti di ritiro FedEx Location / Locker vicini all'indirizzo destinatario."""
+        """Cerca punti di ritiro FedEx Location / Locker vicini all'indirizzo o CAP destinatario."""
         if not is_fedex_configured():
             return []
         try:
@@ -974,39 +978,50 @@ class FedExProvider(CarrierProvider):
             return []
 
         url = f"{FEDEX_BASE_URL}/location/v1/locations"
-        payload = {
-            "locationsSummaryRequestControlParameters": {
-                "distance": {"units": "KM", "value": max(1, min(50, int(radius_km)))},
-                "maxResults": 12,
-            },
-            "location": {
-                "address": _format_address(address),
-            },
-            "locationSearchCriterion": "ADDRESS",
-            "multipleMatchesAction": "RETURN_ALL",
-            "sort": {"criteria": "DISTANCE", "order": "ASCENDING"},
-        }
-        try:
-            async with httpx.AsyncClient(timeout=15.0) as client:
-                resp = await client.post(
-                    url,
-                    json=payload,
-                    headers={
-                        "Authorization": f"Bearer {token}",
-                        "Content-Type": "application/json",
-                        "X-locale": "it_IT",
+        has_street = bool((address.get("address") or "").strip())
+        formatted_addr = _format_address(address, allow_empty_street=True)
+
+        criteria_order = ["ADDRESS", "POSTAL_CODE"] if has_street else ["POSTAL_CODE", "ADDRESS"]
+        details = []
+
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            for criterion in criteria_order:
+                addr_for_req = dict(formatted_addr)
+                if criterion == "ADDRESS" and not addr_for_req.get("streetLines"):
+                    addr_for_req["streetLines"] = ["Main St"]
+                payload = {
+                    "locationsSummaryRequestControlParameters": {
+                        "distance": {"units": "KM", "value": max(1, min(50, int(radius_km)))},
+                        "maxResults": 12,
                     },
-                )
-                if resp.status_code != 200:
-                    logger.info("FedEx Locations API (%s): %s", resp.status_code, resp.text[:250])
-                    return []
-                data = resp.json()
-        except Exception as e:
-            logger.warning("FedEx Locations exception: %s", e)
-            return []
+                    "location": {
+                        "address": addr_for_req,
+                    },
+                    "locationSearchCriterion": criterion,
+                    "multipleMatchesAction": "RETURN_ALL",
+                    "sort": {"criteria": "DISTANCE", "order": "ASCENDING"},
+                }
+                try:
+                    resp = await client.post(
+                        url,
+                        json=payload,
+                        headers={
+                            "Authorization": f"Bearer {token}",
+                            "Content-Type": "application/json",
+                            "X-locale": "en_US",
+                        },
+                    )
+                    if resp.status_code != 200:
+                        logger.info("FedEx Locations API (%s, %s): %s", criterion, resp.status_code, resp.text[:250])
+                        continue
+                    data = resp.json()
+                    details = (data.get("output") or {}).get("locationDetailList") or []
+                    if details:
+                        break
+                except Exception as e:
+                    logger.warning("FedEx Locations exception (%s): %s", criterion, e)
 
         out: List[Dict[str, Any]] = []
-        details = (data.get("output") or {}).get("locationDetailList") or []
         for idx, d in enumerate(details):
             loc_id = (d.get("locationId") or "").strip()
             contact_addr = d.get("contactAndAddress") or {}
