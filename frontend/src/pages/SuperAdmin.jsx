@@ -80,6 +80,7 @@ const DEFAULT_GLS_RATE_CARD = {
   islands_surcharge: 17.0,
   sardinia_first_tier_override: 3.5,
   remote_area_fixed: 0.0,
+  pickup_fixed: 0.0,
   insurance_min: 0.0,
   insurance_percent: 0.0,
   residential_fixed: 0.0,
@@ -963,7 +964,7 @@ export default function SuperAdmin() {
                       <div className="text-xs text-blue-950">
                         <div className="font-bold">Listino Contrattuale Costi GLS Italy</div>
                         <div className="text-[11px] text-blue-800">
-                          {(saved.rate_card?.tiers || DEFAULT_GLS_RATE_CARD.tiers).length} fasce peso · Fuel {saved.rate_card?.fuel_percent ?? 6}% · Rapp. Peso/Vol {saved.rate_card?.volumetric_kg_per_mc ?? 250} kg/m³
+                          {(saved.rate_card?.tiers || DEFAULT_GLS_RATE_CARD.tiers).length} fasce peso · Fuel {saved.rate_card?.fuel_percent ?? 6}% · Disagiate € {Number(saved.rate_card?.remote_area_fixed ?? 0).toFixed(2)} · Ritiro € {Number(saved.rate_card?.pickup_fixed ?? 0).toFixed(2)}
                         </div>
                       </div>
                       <Button type="button" size="sm" variant="outline" onClick={openGlsRateCardModal} className="bg-white border-blue-300 text-blue-900 hover:bg-blue-100 rounded-sm h-8 text-xs shrink-0">
@@ -1191,6 +1192,28 @@ export default function SuperAdmin() {
                       min="0"
                       value={glsCardDraft.islands_surcharge ?? 17}
                       onChange={(e) => setGlsCardDraft({ ...glsCardDraft, islands_surcharge: parseFloat(e.target.value) || 0 })}
+                      className="mt-1 h-8 rounded-sm bg-white font-mono text-xs"
+                    />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Località Disagiate / Area Remota (€)</Label>
+                    <Input
+                      type="number"
+                      step="0.5"
+                      min="0"
+                      value={glsCardDraft.remote_area_fixed ?? 0}
+                      onChange={(e) => setGlsCardDraft({ ...glsCardDraft, remote_area_fixed: parseFloat(e.target.value) || 0 })}
+                      className="mt-1 h-8 rounded-sm bg-white font-mono text-xs"
+                    />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Ritiro a Domicilio / Presa (€)</Label>
+                    <Input
+                      type="number"
+                      step="0.5"
+                      min="0"
+                      value={glsCardDraft.pickup_fixed ?? 0}
+                      onChange={(e) => setGlsCardDraft({ ...glsCardDraft, pickup_fixed: parseFloat(e.target.value) || 0 })}
                       className="mt-1 h-8 rounded-sm bg-white font-mono text-xs"
                     />
                   </div>
