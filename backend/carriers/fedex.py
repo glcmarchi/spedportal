@@ -134,6 +134,67 @@ def _normalize_postal_code(postal_code: str, country_code: str) -> str:
     return raw
 
 
+async def validate_fedex_postal(country_code: str, postal_code: str) -> Optional[Dict[str, Any]]:
+    """Valida CAP/località tramite FedEx Country/Postal API (usata da extras.py in /api/geo/lookup)."""
+    if not is_fedex_configured():
+        return None
+    cc = (country_code or "IT").strip().upper()
+    if cc == "UK":
+        cc = "GB"
+    cap = _normalize_postal_code(postal_code, cc)
+    if not cap:
+        return None
+    try:
+        token = await get_fedex_token()
+    except Exception:
+        return None
+
+    url = f"{FEDEX_BASE_URL}/country/v1/postal/validate"
+    payload = {
+        "carrierCode": "FDXE",
+        "countryCode": cc,
+        "postalCode": cap,
+    }
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post(
+                url,
+                json=payload,
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Content-Type": "application/json",
+                    "X-locale": "it_IT",
+                },
+            )
+            if resp.status_code != 200:
+                return None
+            data = resp.json()
+    except Exception:
+        return None
+
+    out = data.get("output") or {}
+    loc_list = out.get("locationDescriptions") or []
+    if not loc_list:
+        return {"valid": False, "cap": cap, "cities": [], "city": "", "province": ""}
+
+    cities: List[str] = []
+    province = ""
+    for item in loc_list:
+        c_name = (item.get("city") or "").strip().title()
+        if c_name and c_name not in cities:
+            cities.append(c_name)
+        if not province and item.get("stateOrProvinceCode"):
+            province = str(item["stateOrProvinceCode"]).strip().upper()
+
+    return {
+        "valid": True,
+        "cap": out.get("cleanedPostalCode") or cap,
+        "cities": cities,
+        "city": cities[0] if cities else "",
+        "province": province,
+    }
+
+
 def _format_address(addr: Dict[str, Any]) -> Dict[str, Any]:
     cc = (addr.get("country") or "IT").strip().upper()
     if cc == "UK":
@@ -532,7 +593,7 @@ class FedExProvider(CarrierProvider):
                 resp = await client.post(
                     url,
                     headers={"Authorization": f"Bearer {token}"},
-                    data={"document": httpx._content.json_dumps(payload["document"]) if hasattr(httpx, "_content") else __import__("json").dumps(payload["document"])},
+                    data={"document": __import__("json").dumps(payload["document"])},
                     files={"attachment": (file_name or "invoice.pdf", file_bytes, "application/pdf")},
                 )
                 if resp.status_code in (200, 201):
