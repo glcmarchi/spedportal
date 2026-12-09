@@ -244,6 +244,7 @@ class UPSProvider(CarrierProvider):
         saturday_delivery: bool = False,
         residential_delivery: bool = False,
         cod_amount: float = 0.0,
+        **kwargs,
     ) -> List[Dict[str, Any]]:
         token = await _get_ups_token()
         acc = _clean_account(account_number)
@@ -449,6 +450,7 @@ class UPSProvider(CarrierProvider):
         saturday_delivery: bool = False,
         residential_delivery: bool = False,
         cod_amount: float = 0.0,
+        **kwargs,
     ) -> Dict[str, Any]:
         token = await _get_ups_token()
         acc = _clean_account(account_number)
@@ -614,6 +616,7 @@ class UPSProvider(CarrierProvider):
         account_number: str,
         tracking_number: str,
         sender_country_code: str = "IT",
+        **kwargs,
     ) -> Dict[str, Any]:
         token = await _get_ups_token()
         url = f"{_ups_base_url()}/api/shipments/v2403/void/cancel/{tracking_number}"
@@ -628,7 +631,7 @@ class UPSProvider(CarrierProvider):
                 raise RuntimeError(err_msg)
         return {"cancelled": True}
 
-    async def track_shipment(self, tracking_number: str) -> Optional[Dict[str, Any]]:
+    async def track_shipment(self, tracking_number: str, **kwargs) -> Optional[Dict[str, Any]]:
         if not tracking_number:
             return None
         if _is_ups_sandbox():
@@ -706,7 +709,7 @@ class UPSProvider(CarrierProvider):
 
     async def validate_address(self, address: Dict[str, Any]) -> Dict[str, Any]:
         cc = (address.get("country") or "IT").strip().upper()[:2]
-        if cc not in ("US", "PR"):
+        if cc not in ("US", "PR", "IT", "CA", "DE", "FR", "ES", "GB"):
             return {"supported": False}
         try:
             token = await _get_ups_token()
@@ -756,6 +759,7 @@ class UPSProvider(CarrierProvider):
         ready_time: str = "10:00",
         close_time: str = "18:00",
         remarks: str = "",
+        **kwargs,
     ) -> Dict[str, Any]:
         token = await _get_ups_token()
         acc = _clean_account(account_number)
@@ -822,6 +826,7 @@ class UPSProvider(CarrierProvider):
         confirmation_code: str,
         scheduled_date: str,
         location: str = "",
+        **kwargs,
     ) -> Dict[str, Any]:
         token = await _get_ups_token()
         url = f"{_ups_base_url()}/api/shipments/v2403/pickup/02"
