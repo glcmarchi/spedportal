@@ -464,9 +464,16 @@ export default function NewShipment() {
   const handleSelectCarrier = async (q) => {
     setChosen(q);
     setIdempotencyKey(createIdempotencyKey());
-    const carrierLabel = q.carrier_id === "ups" ? "UPS" : (q.carrier_id === "tnt" ? "FedEx" : q.carrier_name);
+    const carrierLabel =
+      q.carrier_id === "ups"
+        ? "UPS"
+        : q.carrier_id === "tnt"
+          ? "FedEx"
+          : q.carrier_id === "gls"
+            ? "GLS Italy"
+            : q.carrier_name;
     setAddrCheck(null);
-    if (q.carrier_id === "tnt" || q.carrier_id === "ups") {
+    if (q.carrier_id === "tnt" || q.carrier_id === "ups" || q.carrier_id === "gls") {
       setCheckingAddr(true);
       try {
         const r = await api.post("/shipments/validate-address", {
@@ -1294,7 +1301,7 @@ export default function NewShipment() {
               ) : (
                 <div className="border rounded-sm p-3.5 text-xs bg-slate-50 border-slate-200 text-slate-700 flex items-center justify-between flex-wrap gap-2">
                   <div>
-                    <b>Verifica Indirizzo {addrCheck.carrier_label || "Corriere"}:</b> CAP e località destinatario validati (<b>{recipient.postal_code} {recipient.city}</b>). La classificazione automatica civico privato/azienda non è restituita dal database {addrCheck.carrier_label || "corriere"} su questa tratta.
+                    <b>Verifica Indirizzo {addrCheck.carrier_label || "Corriere"}:</b> CAP e località destinatario validati (<b>{recipient.postal_code} {recipient.city}</b>). La verifica dettagliata del civico non è restituita dal database {addrCheck.carrier_label || "corriere"} su questa tratta.
                   </div>
                 </div>
               )
