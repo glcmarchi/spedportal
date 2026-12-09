@@ -62,49 +62,62 @@ export default function PickupPointModal({
   const lookupCap = async (rawCap, overrideCountry = null) => {
     const cleanCap = (rawCap || "").trim();
     const cc = (overrideCountry || country || "IT").toUpperCase();
-    if (!cleanCap) return;
+    if (!cleanCap) return null;
     try {
       const r = await api.get(`/geo/lookup?country=${cc}&cap=${encodeURIComponent(cleanCap)}`);
       if (r.data?.valid === false) {
         toast.error(`Il CAP "${cleanCap}" non è valido per ${cc}`);
         setCityOptions([]);
-        return;
+        return null;
       }
       const list = r.data?.cities || (r.data?.city ? [r.data.city] : []);
       setCityOptions(list);
       if (r.data?.cap) setPostalCode(r.data.cap);
       if (r.data?.city) setCity(r.data.city);
       if (r.data?.province) setProvince(r.data.province);
+      return {
+        cap: r.data?.cap || cleanCap,
+        city: r.data?.city || "",
+        province: r.data?.province || "",
+      };
     } catch {
-      // ignora errori di rete silenziosamente
+      return null;
     }
   };
 
   const runSearch = async (overrideAddr = null) => {
-    const target = overrideAddr || {
-      company_name: "Destinatario",
-      address: street || city || "Centro",
-      postal_code: postalCode,
-      city: city,
-      province: province,
-      country: country || "IT",
-    };
-    if (!target.postal_code && !target.city) {
+    const cc = ((overrideAddr?.country || country || "IT")).toUpperCase();
+    let cap = (overrideAddr?.postal_code ?? postalCode).trim();
+    let cty = (overrideAddr?.city ?? city).trim();
+    let prv = (overrideAddr?.province ?? province).trim();
+    const str = (overrideAddr?.address ?? street).trim();
+
+    if (!cap && !cty) {
       toast.error("Inserisci almeno un CAP o una città per cercare i punti di ritiro");
       return;
     }
+
     setLoading(true);
     try {
+      if (cap && (!cty || !prv)) {
+        const resolved = await lookupCap(cap, cc);
+        if (resolved) {
+          cap = resolved.cap || cap;
+          if (!cty && resolved.city) cty = resolved.city;
+          if (!prv && resolved.province) prv = resolved.province;
+        }
+      }
+
       const r = await api.post("/shipments/locations", {
         address: {
           company_name: "Destinatario",
-          address: target.address || target.city || "Centro",
-          postal_code: target.postal_code || "",
-          city: target.city || "",
-          province: target.province || "",
-          country: (target.country || "IT").toUpperCase(),
+          address: str,
+          postal_code: cap,
+          city: cty,
+          province: prv,
+          country: cc,
         },
-        radius_km: 15,
+        radius_km: 25,
       });
       const list = r.data?.locations || [];
       setLocations(list);
@@ -189,8 +202,8 @@ export default function PickupPointModal({
                 onChange={(e) => {
                   const v = e.target.value;
                   setPostalCode(v);
-                  if (country === "IT" && v.replace(/\D/g, "").length === 5) {
-                    lookupCap(v, "IT");
+                  if ((country === "IT" || country === "US") && v.replace(/\D/g, "").length === 5) {
+                    lookupCap(v, country);
                   }
                 }}
                 onBlur={(e) => lookupCap(e.target.value)}
