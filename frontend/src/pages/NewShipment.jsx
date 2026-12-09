@@ -651,7 +651,12 @@ export default function NewShipment() {
     if (step === 0) return sender.company_name && sender.address && sender.postal_code && sender.city;
     if (step === 1) {
       if (deliveryMode === "pickup_point") {
-        return recipient.company_name && pickupPoint;
+        return (
+          recipient.company_name?.trim() &&
+          pickupPoint &&
+          recipient.email?.trim() &&
+          recipient.phone?.trim()
+        );
       }
       return recipient.company_name && recipient.address && recipient.postal_code && recipient.city;
     }
@@ -668,6 +673,10 @@ export default function NewShipment() {
     if (step === 1 && deliveryMode === "pickup_point") {
       if (!pickupPoint) {
         toast.error("Seleziona un punto di ritiro / Fermo Deposito dal Locator prima di proseguire.");
+        return;
+      }
+      if (!recipient.email?.trim() || !recipient.phone?.trim()) {
+        toast.error("Per le spedizioni verso Punto di Ritiro / Locker sono obbligatori sia l'Email sia il Telefono del destinatario (per SMS/email con il codice PIN di ritiro).");
         return;
       }
       setStep(2);
@@ -923,7 +932,7 @@ export default function NewShipment() {
               >
                 <div className="font-bold text-sm text-slate-900 flex items-center gap-2">
                   <User size={16} weight="fill" className={deliveryMode === "address" ? "text-orange-600" : "text-slate-500"} />
-                  Consegna all'indirizzo del destinatario
+                  Consegna all&apos;indirizzo del destinatario
                 </div>
                 <div className="text-xs text-slate-500 mt-0.5">Consegna standard a domicilio o in azienda</div>
               </button>
@@ -984,6 +993,10 @@ export default function NewShipment() {
                     Compila almeno il nome/ragione sociale e il CAP/Città del destinatario qui sotto, poi clicca su <b>Apri Mappa & Cerca Punto</b>.
                   </div>
                 )}
+
+                <div className="text-xs bg-amber-50 border border-amber-200 text-amber-950 rounded-sm px-3 py-2">
+                  <b>Nota importante per i Locker / Punti di Ritiro:</b> inserisci obbligatoriamente <b>Email</b> e <b>Telefono cellulare</b> del destinatario per ricevere l&apos;SMS/email di avviso arrivo e il codice PIN di ritiro.
+                </div>
               </div>
             )}
 
@@ -994,6 +1007,7 @@ export default function NewShipment() {
               addressbook={addressbook}
               onSavedToBook={reloadBook}
               canSaveToBook={features.address_book !== false}
+              requireContact={deliveryMode === "pickup_point"}
             />
             {streetWarning && deliveryMode === "address" && (
               <div className="bg-amber-50 border-2 border-amber-300 rounded-sm p-4 text-xs text-amber-950 space-y-2.5">
@@ -1032,7 +1046,7 @@ export default function NewShipment() {
                     onClick={() => { setStreetWarning(null); setStep(2); }}
                     className="underline font-semibold text-amber-800 hover:text-amber-950"
                   >
-                    Mantieni comunque l'indirizzo inserito e prosegui →
+                    Mantieni comunque l&apos;indirizzo inserito e prosegui →
                   </button>
                 </div>
               </div>
@@ -1102,7 +1116,7 @@ export default function NewShipment() {
                   </div>
                 </div>
                 <p className="text-xs text-slate-600 mt-3 leading-relaxed">
-                  Include qualsiasi merce, campione o oggetto con valore commerciale. Nel caso di spedizione fuori dall'Unione Europea, le merci saranno soggette a controllo doganale.
+                  Include qualsiasi merce, campione o oggetto con valore commerciale. Nel caso di spedizione fuori dall&apos;Unione Europea, le merci saranno soggette a controllo doganale.
                 </p>
               </button>
             </div>
@@ -1140,7 +1154,7 @@ export default function NewShipment() {
                   onClick={() => { setNewPkgName(""); setNewPkgDefault(true); setSavePkgOpen(true); }}
                   className="inline-flex items-center gap-1 text-xs font-bold text-orange-700 bg-orange-50 hover:bg-orange-100 border border-orange-200 px-3 py-1.5 rounded-sm"
                 >
-                  <FloppyDisk size={14} weight="fill" /> Salva questo imballo in "I miei pacchi"
+                  <FloppyDisk size={14} weight="fill" /> Salva questo imballo in &quot;I miei pacchi&quot;
                 </button>
               </div>
 
@@ -1302,7 +1316,7 @@ export default function NewShipment() {
                 <div className="flex-1">
                   <div className="font-semibold text-sm">Richiedi ritiro a domicilio del corriere</div>
                   <div className="text-xs text-slate-500">
-                    Include l'eventuale costo di presa nel preventivo e prenota automaticamente il passaggio del corriere all'emissione dell'etichetta.
+                    Include l&apos;eventuale costo di presa nel preventivo e prenota automaticamente il passaggio del corriere all&apos;emissione dell&apos;etichetta.
                   </div>
                 </div>
               </label>
@@ -1346,7 +1360,7 @@ export default function NewShipment() {
                     />
                   </div>
                   <div className="sm:col-span-3">
-                    <Label className="label-caps">Note per l'autista (opzionale)</Label>
+                    <Label className="label-caps">Note per l&apos;autista (opzionale)</Label>
                     <Input
                       value={services.pickup_remarks || ""}
                       onChange={(e) => {
@@ -1411,7 +1425,7 @@ export default function NewShipment() {
                   <Checkbox checked={services.residential_delivery} onCheckedChange={(v) => setServices({ ...services, residential_delivery: !!v })} className="mt-1" />
                   <div>
                     <div className="font-semibold text-sm">Consegna a Indirizzo Privato / Residenziale</div>
-                    <div className="text-xs text-slate-500">Seleziona se il destinatario è un'abitazione privata (evita addebiti postumi di rettifica).</div>
+                    <div className="text-xs text-slate-500">Seleziona se il destinatario è un&apos;abitazione privata (evita addebiti postumi di rettifica).</div>
                   </div>
                 </label>
               )}
@@ -1442,11 +1456,11 @@ export default function NewShipment() {
                     </PopoverTrigger>
                     <PopoverContent align="end" className="w-96 text-xs space-y-2.5 p-4 rounded-sm leading-relaxed">
                       <div className="font-bold text-slate-900 text-sm">Guida Dogana, Rese & Codici</div>
-                      <p><b>• DAP (Delivered At Place):</b> dazi e IVA d'importazione sono pagati dal <b>destinatario</b> alla consegna.</p>
-                      <p><b>• DDP (Delivered Duty Paid):</b> dazi e IVA d'importazione sono addebitati al <b>mittente</b> (richiede abilitazione espressa).</p>
-                      <p><b>• Fattura Proforma / Commerciale (Obbligatoria):</b> documento che dichiara contenuto, valore della merce, valuta, paese d'origine e causale dell'esportazione.</p>
+                      <p><b>• DAP (Delivered At Place):</b> dazi e IVA d&apos;importazione sono pagati dal <b>destinatario</b> alla consegna.</p>
+                      <p><b>• DDP (Delivered Duty Paid):</b> dazi e IVA d&apos;importazione sono addebitati al <b>mittente</b> (richiede abilitazione espressa).</p>
+                      <p><b>• Fattura Proforma / Commerciale (Obbligatoria):</b> documento che dichiara contenuto, valore della merce, valuta, paese d&apos;origine e causale dell&apos;esportazione.</p>
                       <p><b>• Codice Doganale HS Code (6-10 cifre):</b> codice tariffario internazionale che identifica la tipologia di merce (es. <code>620342</code> abbigliamento cotone, <code>850440</code> alimentatori).</p>
-                      <p><b>• Codice EORI:</b> codice doganale dell'esportatore (in Italia <code>IT</code> + Partita IVA).</p>
+                      <p><b>• Codice EORI:</b> codice doganale dell&apos;esportatore (in Italia <code>IT</code> + Partita IVA).</p>
                       <p><b>• DAE:</b> obbligatorio per spedizioni commerciali di valore superiore a <b>1.000 €</b>.</p>
                     </PopoverContent>
                   </Popover>
@@ -1463,7 +1477,7 @@ export default function NewShipment() {
                       </SelectContent>
                     </Select>
                     {!allowDdp && (
-                      <div className="text-[11px] text-slate-500 mt-1">Resa DDP disabilitata di default: per spedire in DDP richiedi l'abilitazione all'amministratore.</div>
+                      <div className="text-[11px] text-slate-500 mt-1">Resa DDP disabilitata di default: per spedire in DDP richiedi l&apos;abilitazione all&apos;amministratore.</div>
                     )}
                   </div>
 
@@ -1621,7 +1635,7 @@ export default function NewShipment() {
                   </div>
                 ) : (
                   <div>
-                    <b>Attenzione — Documentazione Cartacea Richiesta:</b> per questa destinazione o corriere l'invio doganale elettronico (Paperless) non è disponibile. Nonostante il caricamento dei file, è <b>obbligatorio stampare e allegare fisicamente 3 copie della Fattura Proforma/Commerciale (e DAE se presente)</b> nella busta portadocumenti sul collo.
+                    <b>Attenzione — Documentazione Cartacea Richiesta:</b> per questa destinazione o corriere l&apos;invio doganale elettronico (Paperless) non è disponibile. Nonostante il caricamento dei file, è <b>obbligatorio stampare e allegare fisicamente 3 copie della Fattura Proforma/Commerciale (e DAE se presente)</b> nella busta portadocumenti sul collo.
                   </div>
                 )}
               </div>
@@ -1791,7 +1805,7 @@ export function FieldTooltip({ text }) {
   );
 }
 
-function AddressForm({ title, data, setData, addressbook = [], onClient, onSavedToBook, canSaveToBook }) {
+function AddressForm({ title, data, setData, addressbook = [], onClient, onSavedToBook, canSaveToBook, requireContact = false }) {
   const [savingBook, setSavingBook] = useState(false);
   const [bookSearch, setBookSearch] = useState("");
   const [cityOptions, setCityOptions] = useState([]);
@@ -2016,8 +2030,12 @@ function AddressForm({ title, data, setData, addressbook = [], onClient, onSaved
             <Input value={data.province || ""} maxLength={2} onChange={(e) => setData({ ...data, province: e.target.value.toUpperCase() })} className="rounded-sm h-11" placeholder={cc === "IT" ? "MI" : "WA"} />
           </Field>
         )}
-        <Field label="Email (opzionale)"><Input type="email" value={data.email} onChange={set("email")} className="rounded-sm h-11" /></Field>
-        <Field label="Telefono (opzionale)"><Input value={data.phone} onChange={set("phone")} className="rounded-sm h-11" /></Field>
+        <Field label={requireContact ? "Email (per avviso ritiro)" : "Email (opzionale)"} required={requireContact}>
+          <Input type="email" value={data.email} onChange={set("email")} placeholder={requireContact ? "Obbligatoria per notifiche Locker" : ""} className="rounded-sm h-11" />
+        </Field>
+        <Field label={requireContact ? "Telefono cellulare (per SMS/PIN)" : "Telefono (opzionale)"} required={requireContact}>
+          <Input value={data.phone} onChange={set("phone")} placeholder={requireContact ? "Obbligatorio per SMS/PIN ritiro" : ""} className="rounded-sm h-11" />
+        </Field>
       </div>
     </div>
   );
