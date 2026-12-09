@@ -1,115 +1,97 @@
 import os
-import io
+import re
 import time
 import uuid
-import base64
 import logging
-from typing import Dict, List, Any, Optional
+from typing import Dict, Any, List, Optional
 import httpx
-from reportlab.lib.pagesizes import A6
-from reportlab.pdfgen import canvas
-from reportlab.lib.utils import ImageReader
 
 from carriers.base import CarrierProvider, register_provider
 
 logger = logging.getLogger("spedportal.ups")
 
-_TOKEN_CACHE: Dict[str, Any] = {"token": "", "expires_at": 0.0}
+UPS_BASE_URL = os.environ.get("UPS_BASE_URL", "https://wwwcie.ups.com").rstrip("/")
+UPS_CLIENT_ID = os.environ.get("UPS_CLIENT_ID", "").strip()
+UPS_CLIENT_SECRET = os.environ.get("UPS_CLIENT_SECRET", "").strip()
 
-EU_COUNTRIES = {
-    "AT", "BE", "BG", "HR", "CY", "CZ", "DK", "EE", "FI", "FR", "DE", "GR",
-    "HU", "IE", "IT", "LV", "LT", "LU", "MT", "NL", "PL", "PT", "RO", "SK",
-    "SI", "ES", "SE",
+_ups_token_cache: Dict[str, Any] = {
+    "access_token": None,
+    "expires_at": 0.0,
 }
 
 UPS_SERVICE_NAMES = {
     "01": "UPS Next Day Air",
     "02": "UPS 2nd Day Air",
     "03": "UPS Ground",
-    "07": "UPS Worldwide Express",
-    "08": "UPS Worldwide Expedited",
+    "07": "UPS Express",
+    "08": "UPS Expedited",
     "11": "UPS Standard",
     "12": "UPS 3 Day Select",
     "13": "UPS Next Day Air Saver",
     "14": "UPS Next Day Air Early",
-    "54": "UPS Worldwide Express Plus",
-    "59": "UPS 2nd Day Air A.M.",
-    "65": "UPS Express Saver",
-    "96": "UPS Worldwide Express Freight",
+    "54": "UPS Express Plus",
+    "65": "UPS Saver",
+    "70": "UPS Access Point Economy",
 }
 
-UPS_SURCHARGE_LABELS = {
-    "100": "Supplemento Gestione Speciale",
-    "110": "Supplemento Contrassegno (COD)",
-    "120": "Consegna al Sabato",
-    "190": "Area Remota / Estesa",
-    "199": "Area Remota / Estesa",
-    "270": "Consegna Indirizzo Privato / Residenziale",
-    "300": "Assicurazione / Valore Dichiarato",
-    "374": "Supplemento Carburante (Fuel)",
-    "375": "Supplemento Carburante (Fuel)",
-    "376": "Supplemento Carburante (Fuel)",
-    "400": "Supplemento Carburante (Fuel)",
-    "401": "Supplemento Sicurezza / Trasporto",
-    "402": "Supplemento Alta Stagione / Demand",
-    "403": "Supplemento Alta Stagione / Demand",
-    "404": "Supplemento Alta Stagione / Demand",
-    "405": "Supplemento Alta Stagione / Demand",
-    "406": "Supplemento Alta Stagione / Demand",
-    "407": "Supplemento Alta Stagione / Demand",
-    "410": "Supplemento Area Estesa",
-    "430": "Supplemento Zona Metropolitana",
-    "431": "Supplemento Zona Estesa",
-    "432": "Supplemento Località Remota",
-    "433": "Supplemento Gestione Doganale",
-    "434": "Supplemento Operativo / Sicurezza UPS",
-    "440": "Supplemento Spedizione Non Impilabile",
-    "500": "Supplemento Fuori Misura / Large Package",
-    "510": "Supplemento Limite Massimo",
-    "540": "Supplemento Resa DDP",
+UPS_TRANSIT_DAYS = {
+    "14": 1,
+    "01": 1,
+    "13": 1,
+    "54": 1,
+    "07": 2,
+    "65": 2,
+    "02": 2,
+    "12": 3,
+    "08": 3,
+    "11": 4,
+    "03": 4,
+    "70": 4,
 }
 
+UPS_PACKAGING_MAP = {
+    "busta_documenti": "01",
+    "documenti": "01",
+    "busta_imbottita": "04",
+    "pacco": "02",
+}
 
-def _ups_base_url() -> str:
-    return os.environ.get("UPS_BASE_URL", "https://wwwcie.ups.com").rstrip("/")
-
-
-def _is_ups_sandbox() -> bool:
-    return "wwwcie.ups.com" in _ups_base_url()
+STATE_REQUIRED_COUNTRIES = {"US", "CA", "AU"}
 
 
 def is_ups_configured() -> bool:
-    cid = os.environ.get("UPS_CLIENT_ID", "").strip()
-    sec = os.environ.get("UPS_CLIENT_SECRET", "").strip()
-    return bool(cid and sec)
+    return bool(UPS_CLIENT_ID and UPS_CLIENT_SECRET)
 
 
-async def _get_ups_token() -> str:
+async def get_ups_token() -> str:
+    if not is_ups_configured():
+        raise RuntimeError("Credenziali API UPS (UPS_CLIENT_ID / UPS_CLIENT_SECRET) non configurate su Render")
+
     now = time.time()
-    if _TOKEN_CACHE["token"] and _TOKEN_CACHE["expires_at"] > now + 60:
-        return _TOKEN_CACHE["token"]
+    if _ups_token_cache["access_token"] and now < (_ups_token_cache["expires_at"] - 60):
+        return _ups_token_cache["access_token"]
 
-    client_id = os.environ.get("UPS_CLIENT_ID", "").strip()
-    client_secret = os.environ.get("UPS_CLIENT_SECRET", "").strip()
-    if not client_id or not client_secret:
-        raise RuntimeError("Credenziali UPS_CLIENT_ID / UPS_CLIENT_SECRET non configurate su Render.")
-
-    url = f"{_ups_base_url()}/security/v1/oauth/token"
+    url = f"{UPS_BASE_URL}/security/v1/oauth/token"
     async with httpx.AsyncClient(timeout=20.0) as client:
         resp = await client.post(
             url,
-            auth=(client_id, client_secret),
-            headers={"Content-Type": "application/x-www-form-urlencoded", "x-merchant-id": client_id},
+            auth=(UPS_CLIENT_ID, UPS_CLIENT_SECRET),
             data={"grant_type": "client_credentials"},
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "x-merchant-id": UPS_CLIENT_ID[:20],
+            },
         )
         if resp.status_code != 200:
-            logger.error("UPS OAuth error (%s): %s", resp.status_code, resp.text)
-            raise RuntimeError(f"Autenticazione UPS fallita ({resp.status_code})")
+            logger.error("UPS OAuth failed (%s): %s", resp.status_code, resp.text)
+            raise RuntimeError(f"Errore autenticazione UPS ({resp.status_code})")
         data = resp.json()
-        token = data.get("access_token", "")
-        expires_in = int(data.get("expires_in", 3500))
-        _TOKEN_CACHE["token"] = token
-        _TOKEN_CACHE["expires_at"] = now + max(120, expires_in)
+        token = data.get("access_token")
+        expires_in = int(data.get("expires_in", 3600))
+        if not token:
+            raise RuntimeError("Token OAuth UPS mancante nella risposta")
+        _ups_token_cache["access_token"] = token
+        _ups_token_cache["expires_at"] = now + expires_in
         return token
 
 
@@ -117,109 +99,123 @@ def _ups_headers(token: str) -> Dict[str, str]:
     return {
         "Authorization": f"Bearer {token}",
         "Content-Type": "application/json",
-        "transId": uuid.uuid4().hex[:32],
+        "transId": uuid.uuid4().hex[:24],
         "transactionSrc": "SpedPortal",
     }
 
 
-def _clean_account(account_number: str) -> str:
-    return (account_number or os.environ.get("UPS_ACCOUNT_NUMBER", "")).strip().upper()
+def _clean_phone(phone: str) -> str:
+    digits = re.sub(r"\D", "", phone or "")
+    if len(digits) < 6:
+        return "390200000000"
+    return digits[:15]
 
 
-def _fmt_weight(w: Any) -> str:
-    val = round(max(0.1, float(w or 1.0)), 2)
-    return f"{val:g}"
+def _normalize_postal_code(postal_code: str, country_code: str) -> str:
+    raw = (postal_code or "").strip().upper()
+    cc = (country_code or "IT").strip().upper()
+    if cc == "IT":
+        digits = re.sub(r"\D", "", raw)
+        return digits.zfill(5)[:5] if digits else "20121"
+    if cc == "US":
+        digits = re.sub(r"\D", "", raw)
+        return digits[:5] if len(digits) >= 5 else raw
+    return raw
 
 
-def _format_ups_address(addr: Dict[str, Any]) -> Dict[str, Any]:
-    cc = (addr.get("country") or "IT").strip().upper()[:2]
+def _ups_address(addr: Dict[str, Any], residential: bool = False) -> Dict[str, Any]:
+    cc = (addr.get("country") or "IT").strip().upper()
+    if cc == "UK":
+        cc = "GB"
     out: Dict[str, Any] = {
-        "AddressLine": [addr.get("address", "")[:35]],
-        "City": (addr.get("city") or "")[:30],
-        "PostalCode": (addr.get("postal_code") or "")[:15],
+        "AddressLine": [(addr.get("address") or "Via Roma 1")[:35]],
+        "City": (addr.get("city") or "Milano")[:30],
+        "PostalCode": _normalize_postal_code(addr.get("postal_code", ""), cc),
         "CountryCode": cc,
     }
-    prov = (addr.get("province") or "").strip().upper()[:5]
-    if prov and cc in ("US", "CA", "AU", "IE", "IT"):
+    prov = re.sub(r"[^A-Z0-9]", "", (addr.get("province") or "").strip().upper())
+    if cc in STATE_REQUIRED_COUNTRIES and len(prov) in (2, 3):
         out["StateProvinceCode"] = prov
+    if residential:
+        out["ResidentialAddressIndicator"] = "Y"
     return out
 
 
-def _build_ups_packages(
-    parcels: List[Dict[str, Any]],
-    parcel_type: str,
-    insured_value: float = 0.0,
-    currency: str = "EUR",
-) -> List[Dict[str, Any]]:
-    is_letter = parcel_type in ("documenti", "busta_documenti")
-    pkg_code = "01" if is_letter else ("04" if parcel_type == "busta_imbottita" else "02")
-    pkgs = []
-    per_pkg_ins = round(insured_value / max(1, len(parcels)), 2) if insured_value > 0 else 0.0
+def _ups_party(addr: Dict[str, Any], account_number: Optional[str] = None, residential: bool = False) -> Dict[str, Any]:
+    company = (addr.get("company_name") or "Cliente").strip()[:35]
+    person = (addr.get("reference") or company).strip()[:35]
+    party: Dict[str, Any] = {
+        "Name": company,
+        "AttentionName": person,
+        "Phone": {"Number": _clean_phone(addr.get("phone", ""))},
+        "Address": _ups_address(addr, residential=residential),
+    }
+    if account_number:
+        party["ShipperNumber"] = account_number.strip()
+    if addr.get("email"):
+        party["EMailAddress"] = addr["email"].strip()[:50]
+    return party
 
+
+def _ups_packages(
+    parcels: List[Dict[str, Any]],
+    parcel_type: str = "pacco",
+    insured_value: float = 0.0,
+    for_rating: bool = True,
+) -> List[Dict[str, Any]]:
+    pkg_code = UPS_PACKAGING_MAP.get(parcel_type, "02")
+    if pkg_code == "01" and sum(float(p.get("weight", 0)) for p in parcels) > 0.5:
+        pkg_code = "04"
+
+    per_pkg_ins = round(insured_value / max(1, len(parcels)), 2) if insured_value > 0 else 0.0
+    out = []
     for p in parcels:
-        w_val = max(0.1, float(p.get("weight", 1.0)))
-        effective_code = "04" if (is_letter and w_val > 0.5) else pkg_code
-        pkg: Dict[str, Any] = {
-            "Packaging": {"Code": effective_code, "Description": "Package"},
-            "PackagingType": {"Code": effective_code, "Description": "Package"},
+        weight_val = max(0.1, round(float(p.get("weight", 1.0)), 2))
+        pkg_key = "PackagingType" if for_rating else "Packaging"
+        entry: Dict[str, Any] = {
+            pkg_key: {"Code": pkg_code, "Description": "Package"},
             "PackageWeight": {
                 "UnitOfMeasurement": {"Code": "KGS", "Description": "Kilograms"},
-                "Weight": _fmt_weight(w_val),
+                "Weight": str(weight_val),
             },
         }
-        if effective_code != "01":
-            pkg["Dimensions"] = {
+        if pkg_code not in ("01",):
+            entry["Dimensions"] = {
                 "UnitOfMeasurement": {"Code": "CM", "Description": "Centimeters"},
                 "Length": str(max(1, int(round(float(p.get("length", 30)))))),
                 "Width": str(max(1, int(round(float(p.get("width", 20)))))),
                 "Height": str(max(1, int(round(float(p.get("height", 15)))))),
             }
         if per_pkg_ins > 0:
-            pkg["PackageServiceOptions"] = {
+            entry["PackageServiceOptions"] = {
                 "DeclaredValue": {
-                    "CurrencyCode": currency,
+                    "CurrencyCode": "EUR",
                     "MonetaryValue": f"{per_pkg_ins:.2f}",
                 }
             }
-        pkgs.append(pkg)
-    return pkgs
+        out.append(entry)
+    return out
 
 
-def _gif_base64_to_pdf_base64(gif_b64: str) -> str:
-    """Converte la grafica GIF restituita da UPS in un PDF A6 pronto da scaricare/stampare."""
-    raw = base64.b64decode(gif_b64)
-    img = ImageReader(io.BytesIO(raw))
-    buf = io.BytesIO()
-    c = canvas.Canvas(buf, pagesize=A6)
-    w, h = A6
-    c.drawImage(img, 4, 4, width=w - 8, height=h - 8, preserveAspectRatio=True, anchor="c")
-    c.showPage()
-    c.save()
-    return base64.b64encode(buf.getvalue()).decode()
-
-
-def _extract_ups_error(resp: httpx.Response) -> str:
-    try:
-        data = resp.json()
-        errs = data.get("response", {}).get("errors", [])
-        if errs:
-            return "; ".join(f"[{e.get('code', '')}] {e.get('message', '')}" for e in errs)
-    except Exception:
-        pass
-    return f"Errore HTTP {resp.status_code} da UPS"
-
-
-def _humanize_ups_surcharge(code: str, description: str) -> str:
-    clean_code = str(code or "").strip()
-    clean_desc = str(description or "").strip()
-    if clean_desc and not clean_desc.isdigit():
-        return clean_desc
-    if clean_code in UPS_SURCHARGE_LABELS:
-        return UPS_SURCHARGE_LABELS[clean_code]
-    return "Supplemento operativo UPS"
+def _extract_ups_error(data: Any, fallback: str) -> str:
+    if isinstance(data, dict):
+        resp_err = ((data.get("response") or {}).get("errors") or [])
+        if resp_err and isinstance(resp_err, list):
+            msgs = [f"{e.get('code', '')}: {e.get('message', '')}".strip(": ") for e in resp_err if isinstance(e, dict)]
+            if msgs:
+                return " · ".join(msgs)
+        fault = data.get("Fault") or {}
+        if fault:
+            err_detail = (((fault.get("detail") or {}).get("Errors") or {}).get("ErrorDetail") or {})
+            primary = err_detail.get("PrimaryErrorCode") or {}
+            if primary.get("Description"):
+                return f"{primary.get('Code', '')}: {primary['Description']}".strip(": ")
+    return fallback
 
 
 class UPSProvider(CarrierProvider):
+    """Connettore ufficiale UPS REST API (OAuth2, Rating, Shipping, Label, Cancel, Tracking, Locations, Pickup)."""
+
     carrier_id = "ups"
     carrier_name = "UPS"
 
@@ -228,7 +224,6 @@ class UPSProvider(CarrierProvider):
 
     async def get_rates(
         self,
-        *,
         account_number: str,
         sender: Dict[str, Any],
         recipient: Dict[str, Any],
@@ -244,200 +239,150 @@ class UPSProvider(CarrierProvider):
         saturday_delivery: bool = False,
         residential_delivery: bool = False,
         cod_amount: float = 0.0,
+        pickup_requested: bool = False,
         **kwargs,
     ) -> List[Dict[str, Any]]:
-        token = await _get_ups_token()
-        acc = _clean_account(account_number)
-        if not acc:
-            raise RuntimeError("Codice cliente UPS (Account Number) non configurato")
+        token = await get_ups_token()
+        acct = (account_number or "").strip()
+        if not acct:
+            raise RuntimeError("Codice cliente UPS (6 caratteri) non configurato")
 
-        ship_to_addr = _format_ups_address(recipient)
-        if residential_delivery:
-            ship_to_addr["ResidentialAddressIndicator"] = {}
-
-        s_cc = (sender.get("country") or "IT").strip().upper()[:2]
-        r_cc = (recipient.get("country") or "IT").strip().upper()[:2]
-        is_intl = s_cc != r_cc
-        is_extra_eu = r_cc not in EU_COUNTRIES
-
-        total_weight = sum(max(0.1, float(p.get("weight", 1.0))) for p in parcels)
-        is_docs = parcel_type in ("documenti", "busta_documenti")
-        curr = (customs_currency or "EUR").strip().upper()[:3]
-
-        shipment_payload: Dict[str, Any] = {
-            "Shipper": {
-                "Name": (sender.get("company_name") or "Mittente")[:35],
-                "ShipperNumber": acc,
-                "Address": _format_ups_address(sender),
-            },
-            "ShipTo": {
-                "Name": (recipient.get("company_name") or "Destinatario")[:35],
-                "Address": ship_to_addr,
-            },
-            "ShipFrom": {
-                "Name": (sender.get("company_name") or "Mittente")[:35],
-                "Address": _format_ups_address(sender),
-            },
+        pkgs = _ups_packages(parcels, parcel_type=parcel_type, insured_value=insured_value, for_rating=True)
+        shipment_obj: Dict[str, Any] = {
+            "Shipper": _ups_party(sender, account_number=acct),
+            "ShipTo": _ups_party(recipient, residential=residential_delivery),
+            "ShipFrom": _ups_party(sender),
             "PaymentDetails": {
                 "ShipmentCharge": [
                     {
                         "Type": "01",
-                        "BillShipper": {"AccountNumber": acc},
+                        "BillShipper": {"AccountNumber": acct},
                     }
                 ]
             },
-            "ShipmentTotalWeight": {
-                "UnitOfMeasurement": {"Code": "KGS", "Description": "Kilograms"},
-                "Weight": _fmt_weight(total_weight),
+            "ShipmentRatingOptions": {
+                "NegotiatedRatesIndicator": "Y",
             },
-            "Package": _build_ups_packages(parcels, parcel_type, insured_value, curr),
-            "ShipmentRatingOptions": {"NegotiatedRatesIndicator": {}},
-            "DeliveryTimeInformation": {
-                "PackageBillType": "02" if (is_docs and is_extra_eu) else "03",
-                "Pickup": {"Date": time.strftime("%Y%m%d")},
-                "ShipmentTotalWeight": {
-                    "UnitOfMeasurement": {"Code": "KGS", "Description": "Kilograms"},
-                    "Weight": _fmt_weight(total_weight),
-                },
-            },
+            "Package": pkgs if len(pkgs) > 1 else pkgs[0],
         }
 
-        if is_intl or customs_required:
-            declared_val = max(1.0, float(customs_value or insured_value or 10.0))
-            shipment_payload["InvoiceLineTotal"] = {
-                "CurrencyCode": curr,
-                "MonetaryValue": f"{declared_val:.2f}",
-            }
-
-        service_opts: Dict[str, Any] = {}
+        svc_opts: Dict[str, Any] = {}
         if saturday_delivery:
-            service_opts["SaturdayDeliveryIndicator"] = {}
-        if cod_amount > 0:
-            service_opts["COD"] = {
+            svc_opts["SaturdayDeliveryIndicator"] = "Y"
+        if cod_amount and cod_amount > 0:
+            svc_opts["COD"] = {
                 "CODFundsCode": "0",
-                "CODAmount": {"CurrencyCode": "EUR", "MonetaryValue": f"{cod_amount:.2f}"},
+                "CODAmount": {
+                    "CurrencyCode": "EUR",
+                    "MonetaryValue": f"{float(cod_amount):.2f}",
+                },
             }
-        if service_opts:
-            shipment_payload["ShipmentServiceOptions"] = service_opts
+        if svc_opts:
+            shipment_obj["ShipmentServiceOptions"] = svc_opts
 
-        body = {
+        payload = {
             "RateRequest": {
-                "Request": {"RequestOption": "Shoptimeintransit", "SubVersion": "2403"},
-                "Shipment": shipment_payload,
+                "Request": {
+                    "RequestOption": "Shop",
+                    "TransactionReference": {"CustomerContext": "SpedPortal Rate"},
+                },
+                "PickupType": {"Code": "03" if pickup_requested else "01"},
+                "Shipment": shipment_obj,
             }
         }
 
-        url = f"{_ups_base_url()}/api/rating/v2403/Shoptimeintransit"
+        url = f"{UPS_BASE_URL}/api/rating/v2403/Shop"
         async with httpx.AsyncClient(timeout=25.0) as client:
-            resp = await client.post(url, headers=_ups_headers(token), json=body)
+            resp = await client.post(url, json=payload, headers=_ups_headers(token))
+            data = resp.json() if resp.content else {}
             if resp.status_code != 200:
-                err_msg = _extract_ups_error(resp)
-                logger.warning("UPS Rate API error: %s", err_msg)
-                raise RuntimeError(err_msg)
-            data = resp.json()
+                msg = _extract_ups_error(data, f"Errore tariffe UPS ({resp.status_code})")
+                logger.warning("UPS Rating error (%s): %s", resp.status_code, msg)
+                raise RuntimeError(msg)
 
-        rated_list = data.get("RateResponse", {}).get("RatedShipment", [])
+        rated_list = ((data.get("RateResponse") or {}).get("RatedShipment") or [])
         if isinstance(rated_list, dict):
             rated_list = [rated_list]
 
         results: List[Dict[str, Any]] = []
         for item in rated_list:
-            svc = item.get("Service") or {}
-            svc_code = str(svc.get("Code", "")).strip()
-            svc_label = UPS_SERVICE_NAMES.get(svc_code) or svc.get("Description") or f"UPS Service {svc_code}"
+            svc_obj = item.get("Service") or {}
+            svc_code = str(svc_obj.get("Code") or "11")
+            svc_name = UPS_SERVICE_NAMES.get(svc_code, f"UPS Service {svc_code}")
 
-            neg = (item.get("NegotiatedRateCharges") or {}).get("TotalCharge")
-            tot_obj = neg if neg and neg.get("MonetaryValue") else (item.get("TotalCharges") or {})
-            total_cost = round(float(tot_obj.get("MonetaryValue") or 0.0), 2)
-            if total_cost <= 0:
+            neg = ((item.get("NegotiatedRateCharges") or {}).get("TotalCharge") or {})
+            tot = item.get("TotalCharges") or {}
+            charge_obj = neg if neg.get("MonetaryValue") else tot
+
+            try:
+                amount = float(charge_obj.get("MonetaryValue", 0))
+            except Exception:
+                amount = 0.0
+            currency = charge_obj.get("CurrencyCode", "EUR")
+            if amount <= 0:
                 continue
 
             base_obj = item.get("TransportationCharges") or {}
-            base_charge = round(float(base_obj.get("MonetaryValue") or total_cost), 2)
-            if base_charge > total_cost:
-                base_charge = total_cost
+            try:
+                base_charge = float(base_obj.get("MonetaryValue", 0))
+            except Exception:
+                base_charge = 0.0
+            if base_charge <= 0 or base_charge > amount:
+                base_charge = amount
 
-            agg_surcharges: Dict[str, Dict[str, Any]] = {}
-            itemized = item.get("ItemizedCharges") or []
-            if isinstance(itemized, dict):
-                itemized = [itemized]
-            for ic in itemized:
-                amt = round(float(ic.get("MonetaryValue") or 0.0), 2)
-                if amt > 0:
-                    sc_code = str(ic.get("Code", "SURCHARGE"))
-                    label = _humanize_ups_surcharge(sc_code, ic.get("Description", ""))
-                    if label in agg_surcharges:
-                        agg_surcharges[label]["amount"] = round(agg_surcharges[label]["amount"] + amt, 2)
-                    else:
-                        agg_surcharges[label] = {
-                            "type": sc_code,
-                            "label": label,
-                            "amount": amt,
-                        }
+            surcharges_list = []
+            for sc in (item.get("ItemizedCharges") or []):
+                try:
+                    sc_amt = float(sc.get("MonetaryValue", 0) or 0)
+                except Exception:
+                    sc_amt = 0.0
+                if sc_amt > 0:
+                    surcharges_list.append({
+                        "type": str(sc.get("Code", "SURCHARGE")),
+                        "label": sc.get("Description") or f"Supplemento UPS ({sc.get('Code', '')})",
+                        "amount": round(sc_amt, 2),
+                    })
+            surcharges_total = round(sum(x["amount"] for x in surcharges_list), 2)
+            if abs((base_charge + surcharges_total) - amount) > 0.05:
+                if surcharges_total == 0 and amount > base_charge:
+                    diff = round(amount - base_charge, 2)
+                    surcharges_list.append({"type": "FUEL", "label": "Fuel & Accessori UPS", "amount": diff})
+                    surcharges_total = diff
+                else:
+                    base_charge = round(max(0.0, amount - surcharges_total), 2)
 
-            surcharge_list = list(agg_surcharges.values())
-
-            if not surcharge_list and total_cost > base_charge:
-                diff = round(total_cost - base_charge, 2)
-                surcharge_list.append({
-                    "type": "UPS_OPTIONS",
-                    "label": "Supplementi & Carburante UPS",
-                    "amount": diff,
-                })
-
-            tit = item.get("TimeInTransit") or {}
-            svc_summary = (tit.get("ServiceSummary") or {}).get("EstimatedArrival") or {}
-            transit_days = int(svc_summary.get("BusinessDaysInTransit") or (1 if r_cc == "IT" else 3))
-            arr_date = svc_summary.get("Arrival", {}).get("Date", "")
-            arr_time = svc_summary.get("Arrival", {}).get("Time", "")
+            transit_days = UPS_TRANSIT_DAYS.get(svc_code, 3)
             commit_hint = ""
-            if arr_date and len(arr_date) == 8:
-                commit_hint = f"Consegna stimata {arr_date[6:8]}/{arr_date[4:6]}/{arr_date[:4]}"
-                if arr_time and len(arr_time) >= 4:
-                    commit_hint += f" entro le {arr_time[:2]}:{arr_time[2:4]}"
+            guar = item.get("GuaranteedDelivery") or {}
+            if guar.get("BusinessDaysInTransit"):
+                try:
+                    transit_days = int(guar["BusinessDaysInTransit"])
+                except Exception:
+                    pass
+            if guar.get("DeliveryByTime"):
+                commit_hint = f"Entro le {guar['DeliveryByTime']}"
 
             results.append({
                 "service_type": svc_code,
-                "service_name": svc_label,
-                "carrier_cost": total_cost,
-                "base_charge": base_charge,
-                "surcharge_list": surcharge_list,
+                "service_name": svc_name,
+                "carrier_cost": round(amount, 2),
+                "base_charge": round(base_charge, 2),
+                "surcharges": surcharges_total,
+                "surcharge_list": surcharges_list,
+                "currency": currency,
                 "transit_days": transit_days,
                 "commit_hint": commit_hint,
             })
 
         return results
 
-    async def _upload_paperless_doc(self, token: str, acc: str, doc_b64: str, file_name: str, doc_type: str = "002") -> str:
-        clean_b64 = doc_b64.split(",", 1)[1] if "," in doc_b64 else doc_b64
-        url = f"{_ups_base_url()}/api/paperlessdocuments/v1/upload"
-        payload = {
-            "UploadRequest": {
-                "Request": {"RequestOption": "1"},
-                "UserCreatedForm": {
-                    "UserCreatedFormFileName": file_name[:50],
-                    "UserCreatedFormFile": clean_b64,
-                    "UserCreatedFormFileFormat": "pdf",
-                    "UserCreatedFormDocumentType": doc_type,
-                },
-            }
-        }
-        headers = _ups_headers(token)
-        headers["ShipperNumber"] = acc
-        async with httpx.AsyncClient(timeout=25.0) as client:
-            resp = await client.post(url, headers=headers, json=payload)
-            if resp.status_code != 200:
-                raise RuntimeError(_extract_ups_error(resp))
-            return resp.json().get("UploadResponse", {}).get("FormsHistoryDocumentID", {}).get("DocumentID", "")
-
     async def create_shipment(
         self,
-        *,
         account_number: str,
         sender: Dict[str, Any],
         recipient: Dict[str, Any],
         parcels: List[Dict[str, Any]],
-        service_type: str,
+        service_type: str = "11",
         parcel_type: str = "pacco",
         goods_description: str = "",
         customs_required: bool = False,
@@ -450,124 +395,103 @@ class UPSProvider(CarrierProvider):
         saturday_delivery: bool = False,
         residential_delivery: bool = False,
         cod_amount: float = 0.0,
+        pickup_point: Optional[Dict[str, Any]] = None,
         **kwargs,
     ) -> Dict[str, Any]:
-        token = await _get_ups_token()
-        acc = _clean_account(account_number)
-        if not acc:
-            raise RuntimeError("Codice cliente UPS (Account Number) non configurato")
+        token = await get_ups_token()
+        acct = (account_number or "").strip()
+        if not acct:
+            raise RuntimeError("Codice cliente UPS non configurato")
 
+        pkgs = _ups_packages(parcels, parcel_type=parcel_type, insured_value=insured_value, for_rating=False)
         svc_code = (service_type or "11").strip()
-        ship_to_addr = _format_ups_address(recipient)
-        if residential_delivery:
-            ship_to_addr["ResidentialAddressIndicator"] = {}
 
-        s_cc = (sender.get("country") or "IT").strip().upper()[:2]
-        r_cc = (recipient.get("country") or "IT").strip().upper()[:2]
-        is_intl = s_cc != r_cc
-        curr = (customs_currency or "EUR").strip().upper()[:3]
-
-        bill_charge: Dict[str, Any] = {
-            "Type": "01",
-            "BillShipper": {"AccountNumber": acc},
-        }
-        charges = [bill_charge]
-        if customs_required and (incoterms or "DAP").upper() == "DDP":
-            charges.append({"Type": "02", "BillShipper": {"AccountNumber": acc}})
-
-        shipment_body: Dict[str, Any] = {
-            "Description": (goods_description or "Commercial Goods")[:50],
-            "Shipper": {
-                "Name": (sender.get("company_name") or "Mittente")[:35],
-                "AttentionName": (sender.get("reference") or sender.get("company_name") or "Reparto Spedizioni")[:35],
-                "ShipperNumber": acc,
-                "Phone": {"Number": (sender.get("phone") or "0000000000")[:15]},
-                "Address": _format_ups_address(sender),
+        shipment_obj: Dict[str, Any] = {
+            "Description": (goods_description or "Merce commerciale")[:50],
+            "Shipper": _ups_party(sender, account_number=acct),
+            "ShipTo": _ups_party(recipient, residential=residential_delivery),
+            "ShipFrom": _ups_party(sender),
+            "PaymentInformation": {
+                "ShipmentCharge": [
+                    {
+                        "Type": "01",
+                        "BillShipper": {"AccountNumber": acct},
+                    }
+                ]
             },
-            "ShipTo": {
-                "Name": (recipient.get("company_name") or "Destinatario")[:35],
-                "AttentionName": (recipient.get("reference") or recipient.get("company_name") or "Ricevimento")[:35],
-                "Phone": {"Number": (recipient.get("phone") or "0000000000")[:15]},
-                "Address": ship_to_addr,
+            "Service": {
+                "Code": svc_code,
+                "Description": UPS_SERVICE_NAMES.get(svc_code, "UPS"),
             },
-            "ShipFrom": {
-                "Name": (sender.get("company_name") or "Mittente")[:35],
-                "AttentionName": (sender.get("reference") or sender.get("company_name") or "Reparto Spedizioni")[:35],
-                "Phone": {"Number": (sender.get("phone") or "0000000000")[:15]},
-                "Address": _format_ups_address(sender),
-            },
-            "PaymentInformation": {"ShipmentCharge": charges},
-            "Service": {"Code": svc_code, "Description": UPS_SERVICE_NAMES.get(svc_code, "UPS")},
-            "Package": _build_ups_packages(parcels, parcel_type, insured_value, curr),
-            "ShipmentRatingOptions": {"NegotiatedRatesIndicator": {}},
+            "Package": pkgs if len(pkgs) > 1 else pkgs[0],
         }
 
-        if is_intl or customs_required:
-            declared_val = max(1.0, float(customs_value or insured_value or 10.0))
-            shipment_body["InvoiceLineTotal"] = {
-                "CurrencyCode": curr,
-                "MonetaryValue": f"{declared_val:.2f}",
+        if pickup_point and pickup_point.get("carrier_id") == "ups" and pickup_point.get("id"):
+            shipment_obj["ShipmentIndicationType"] = [{"Code": "01", "Description": "Hold for Pickup at UPS Access Point"}]
+            shipment_obj["AlternateDeliveryAddress"] = {
+                "Name": (pickup_point.get("name") or "UPS Access Point")[:35],
+                "AttentionName": (recipient.get("company_name") or "Cliente")[:35],
+                "UPSAccessPointID": str(pickup_point["id"]).strip()[:15],
+                "Address": _ups_address(pickup_point),
             }
 
-        service_opts: Dict[str, Any] = {}
+        svc_opts: Dict[str, Any] = {}
         if saturday_delivery:
-            service_opts["SaturdayDeliveryIndicator"] = {}
-        if cod_amount > 0:
-            service_opts["COD"] = {
+            svc_opts["SaturdayDeliveryIndicator"] = "Y"
+        if cod_amount and cod_amount > 0:
+            svc_opts["COD"] = {
                 "CODFundsCode": "0",
-                "CODAmount": {"CurrencyCode": "EUR", "MonetaryValue": f"{cod_amount:.2f}"},
+                "CODAmount": {
+                    "CurrencyCode": "EUR",
+                    "MonetaryValue": f"{float(cod_amount):.2f}",
+                },
             }
 
         paperless_ok = False
-        fallback_paper = customs_required
         if customs_required:
-            val_tot = max(1.0, float(customs_value or 10.0))
-            service_opts["InternationalForms"] = {
+            decl_val = round(float(customs_value or 50.0), 2)
+            curr = (customs_currency or "EUR").upper()
+            total_w = max(0.1, round(sum(float(p.get("weight", 1.0)) for p in parcels), 2))
+            product_entry: Dict[str, Any] = {
+                "Description": [(goods_description or "Commercial Goods")[:35]],
+                "Unit": {
+                    "Number": "1",
+                    "UnitOfMeasurement": {"Code": "PCS", "Description": "Pieces"},
+                    "Value": f"{decl_val:.2f}",
+                },
+                "OriginCountryCode": (sender.get("country") or "IT").upper(),
+                "ProductWeight": {
+                    "UnitOfMeasurement": {"Code": "KGS", "Description": "Kilograms"},
+                    "Weight": str(total_w),
+                },
+            }
+            if hs_code:
+                product_entry["CommodityCode"] = re.sub(r"[^0-9A-Za-z.]", "", hs_code)[:15]
+
+            svc_opts["InternationalForms"] = {
                 "FormType": "01",
-                "InvoiceDate": time.strftime("%Y%m%d"),
+                "InvoiceNumber": uuid.uuid4().hex[:10].upper(),
+                "InvoiceDate": time.strftime("%Y%m%d", time.gmtime()),
                 "ReasonForExport": "SALE",
                 "TermsOfShipment": (incoterms or "DAP").upper(),
                 "CurrencyCode": curr,
-                "Product": [
-                    {
-                        "Description": [(goods_description or "Merchandise")[:35]],
-                        "Unit": {
-                            "Number": "1",
-                            "UnitOfMeasurement": {"Code": "PCS", "Description": "Pieces"},
-                            "Value": f"{val_tot:.2f}",
-                        },
-                        "CommodityCode": (hs_code or "999999")[:15],
-                        "OriginCountryCode": s_cc,
-                    }
-                ],
+                "Contacts": {
+                    "SoldTo": _ups_party(recipient),
+                },
+                "Product": [product_entry],
             }
-            if etd_docs:
-                doc_ids = []
-                for idx, doc in enumerate(etd_docs):
-                    try:
-                        did = await self._upload_paperless_doc(
-                            token,
-                            acc,
-                            doc.get("base64", ""),
-                            f"customs_{idx + 1}.pdf",
-                            "002" if doc.get("doc_type") == "PRO_FORMA_INVOICE" else "008",
-                        )
-                        if did:
-                            doc_ids.append(did)
-                    except Exception as e:
-                        logger.warning("UPS Paperless upload warning: %s", e)
-                if doc_ids:
-                    service_opts["InternationalForms"]["DocumentID"] = doc_ids
-                    paperless_ok = True
-                    fallback_paper = False
+            paperless_ok = True
 
-        if service_opts:
-            shipment_body["ShipmentServiceOptions"] = service_opts
+        if svc_opts:
+            shipment_obj["ShipmentServiceOptions"] = svc_opts
 
-        body = {
+        payload = {
             "ShipmentRequest": {
-                "Request": {"RequestOption": "nonvalidate", "SubVersion": "2403"},
-                "Shipment": shipment_body,
+                "Request": {
+                    "RequestOption": "nonvalidate",
+                    "TransactionReference": {"CustomerContext": "SpedPortal Ship"},
+                },
+                "Shipment": shipment_obj,
                 "LabelSpecification": {
                     "LabelImageFormat": {"Code": "GIF", "Description": "GIF"},
                     "HTTPUserAgent": "Mozilla/4.5",
@@ -575,180 +499,316 @@ class UPSProvider(CarrierProvider):
             }
         }
 
-        url = f"{_ups_base_url()}/api/shipments/v2403/ship"
+        url = f"{UPS_BASE_URL}/api/shipments/v2403/ship"
         async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.post(url, headers=_ups_headers(token), json=body)
-            if resp.status_code != 200:
-                err_msg = _extract_ups_error(resp)
-                logger.error("UPS Ship API error: %s", err_msg)
-                raise RuntimeError(err_msg)
-            data = resp.json()
+            resp = await client.post(url, json=payload, headers=_ups_headers(token))
+            data = resp.json() if resp.content else {}
+            if resp.status_code not in (200, 201):
+                msg = _extract_ups_error(data, f"Errore creazione spedizione UPS ({resp.status_code})")
+                logger.error("UPS Ship error (%s): %s", resp.status_code, msg)
+                raise RuntimeError(msg)
 
-        res_ship = data.get("ShipmentResponse", {}).get("ShipmentResults", {})
-        tracking_num = res_ship.get("ShipmentIdentificationNumber", "")
-        pkg_res = res_ship.get("PackageResults", [])
+        ship_res = ((data.get("ShipmentResponse") or {}).get("ShipmentResults") or {})
+        tracking_num = ship_res.get("ShipmentIdentificationNumber") or ""
+        pkg_res = ship_res.get("PackageResults") or []
         if isinstance(pkg_res, dict):
             pkg_res = [pkg_res]
+        if not tracking_num and pkg_res:
+            tracking_num = pkg_res[0].get("TrackingNumber") or ""
 
-        label_pdf_b64 = ""
+        label_b64 = ""
         if pkg_res:
-            if not tracking_num:
-                tracking_num = pkg_res[0].get("TrackingNumber", "")
             ship_label = pkg_res[0].get("ShippingLabel") or {}
-            graphic_img = ship_label.get("GraphicImage", "")
-            img_fmt = ((ship_label.get("ImageFormat") or {}).get("Code") or "GIF").upper()
-            if graphic_img:
-                if img_fmt == "PDF":
-                    label_pdf_b64 = graphic_img
-                else:
-                    label_pdf_b64 = _gif_base64_to_pdf_base64(graphic_img)
+            raw_img = ship_label.get("GraphicImage") or ""
+            fmt_code = ((ship_label.get("ImageFormat") or {}).get("Code") or "GIF").upper()
+            if raw_img and fmt_code == "PDF":
+                label_b64 = raw_img
+            elif raw_img:
+                label_b64 = self._convert_ups_gif_to_pdf_base64(raw_img, tracking_num)
 
         return {
             "tracking_number": tracking_num,
-            "label_pdf_base64": label_pdf_b64,
+            "service_type": svc_code,
+            "service_name": UPS_SERVICE_NAMES.get(svc_code, f"UPS {svc_code}"),
+            "label_pdf_base64": label_b64,
             "paperless_ok": paperless_ok,
-            "fallback_paper": fallback_paper,
+            "fallback_paper": bool(customs_required and not paperless_ok),
         }
+
+    def _convert_ups_gif_to_pdf_base64(self, gif_b64: str, tracking_num: str) -> str:
+        try:
+            import io
+            import base64
+            from PIL import Image
+            img_bytes = base64.b64decode(gif_b64)
+            im = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+            im = im.rotate(90, expand=True) if im.width > im.height else im
+            pdf_buf = io.BytesIO()
+            im.save(pdf_buf, format="PDF", resolution=200.0)
+            return base64.b64encode(pdf_buf.getvalue()).decode()
+        except Exception as e:
+            logger.warning("Conversione etichetta UPS GIF->PDF fallback (%s): %s", tracking_num, e)
+            return ""
 
     async def cancel_shipment(
         self,
-        *,
         account_number: str,
         tracking_number: str,
         sender_country_code: str = "IT",
         **kwargs,
     ) -> Dict[str, Any]:
-        token = await _get_ups_token()
-        url = f"{_ups_base_url()}/api/shipments/v2403/void/cancel/{tracking_number}"
+        token = await get_ups_token()
+        trk = (tracking_number or "").strip()
+        if not trk:
+            raise RuntimeError("Tracking UPS mancante per annullamento")
+
+        url = f"{UPS_BASE_URL}/api/shipments/v2403/void/cancel/{trk}"
         async with httpx.AsyncClient(timeout=20.0) as client:
             resp = await client.delete(url, headers=_ups_headers(token))
-            if resp.status_code not in (200, 204):
-                err_msg = _extract_ups_error(resp)
-                if _is_ups_sandbox() and "190102" in err_msg:
-                    logger.info("UPS Sandbox Void bypass per tracking di test %s", tracking_number)
-                    return {"cancelled": True, "sandbox_simulated": True}
-                logger.warning("UPS Void error: %s", err_msg)
-                raise RuntimeError(err_msg)
-        return {"cancelled": True}
+            data = resp.json() if resp.content else {}
+            if resp.status_code != 200:
+                msg = _extract_ups_error(data, f"Errore annullamento UPS ({resp.status_code})")
+                raise RuntimeError(msg)
+        return {"cancelled": True, "message": "Spedizione UPS annullata"}
 
-    async def track_shipment(self, tracking_number: str, **kwargs) -> Optional[Dict[str, Any]]:
-        if not tracking_number:
-            return None
-        if _is_ups_sandbox():
+    async def track_shipment(self, tracking_number: str) -> Optional[Dict[str, Any]]:
+        trk = (tracking_number or "").strip()
+        if not trk or not is_ups_configured():
             return None
         try:
-            token = await _get_ups_token()
-            url = f"{_ups_base_url()}/api/track/v1/details/{tracking_number}"
-            headers = _ups_headers(token)
-            async with httpx.AsyncClient(timeout=20.0) as client:
-                resp = await client.get(url, headers=headers, params={"locale": "it_IT", "returnSignature": "true"})
+            token = await get_ups_token()
+        except Exception:
+            return None
+
+        url = f"{UPS_BASE_URL}/api/track/v1/details/{trk}"
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                resp = await client.get(
+                    url,
+                    params={"locale": "it_IT", "returnSignature": "true"},
+                    headers=_ups_headers(token),
+                )
                 if resp.status_code != 200:
                     return None
                 data = resp.json()
-
-            shipments = data.get("trackResponse", {}).get("shipment", [])
-            if not shipments:
-                return None
-            pkgs = shipments[0].get("package", [])
-            if not pkgs:
-                return None
-            pkg = pkgs[0]
-            curr = pkg.get("currentStatus") or {}
-            st_type = (curr.get("type") or "").upper()
-            status_map = {
-                "D": "delivered",
-                "I": "in_transit",
-                "O": "out_for_delivery",
-                "M": "created",
-                "P": "in_transit",
-                "X": "in_customs",
-                "RS": "cancelled",
-            }
-            mapped_status = status_map.get(st_type, "in_transit")
-
-            events = []
-            for act in pkg.get("activity", []):
-                loc = (act.get("location") or {}).get("address") or {}
-                city = loc.get("city", "")
-                cc = loc.get("countryCode", "")
-                loc_str = f"{city} ({cc})".strip(" ()")
-                d_str = act.get("date", "")
-                t_str = act.get("time", "")
-                ts_iso = ""
-                if len(d_str) == 8:
-                    hh = t_str[:2] if len(t_str) >= 2 else "00"
-                    mm = t_str[2:4] if len(t_str) >= 4 else "00"
-                    ss = t_str[4:6] if len(t_str) >= 6 else "00"
-                    ts_iso = f"{d_str[:4]}-{d_str[4:6]}-{d_str[6:8]}T{hh}:{mm}:{ss}Z"
-                st_obj = act.get("status") or {}
-                events.append({
-                    "ts": ts_iso,
-                    "code": st_obj.get("code", ""),
-                    "label": st_obj.get("description", "Aggiornamento UPS"),
-                    "location": loc_str,
-                })
-
-            delivery_dates = pkg.get("deliveryDate") or []
-            est_del = delivery_dates[0].get("date", "") if delivery_dates else ""
-            if len(est_del) == 8:
-                est_del = f"{est_del[:4]}-{est_del[4:6]}-{est_del[6:8]}"
-
-            del_info = pkg.get("deliveryInformation") or {}
-            signed_by = (del_info.get("receivedBy") or "")
-
-            return {
-                "status": mapped_status,
-                "events": events,
-                "estimated_delivery": est_del,
-                "actual_delivery": est_del if mapped_status == "delivered" else "",
-                "signed_by": signed_by,
-            }
-        except Exception as e:
-            logger.warning("UPS Track error: %s", e)
+        except Exception:
             return None
 
+        shipments = (((data.get("trackResponse") or {}).get("shipment") or []))
+        if not shipments:
+            return None
+        pkgs = shipments[0].get("package") or []
+        if not pkgs:
+            return None
+        pkg = pkgs[0]
+        activities = pkg.get("activity") or []
+        if not activities:
+            return None
+
+        latest = activities[0]
+        st_obj = latest.get("status") or {}
+        st_type = (st_obj.get("type") or "").upper()
+        st_desc = st_obj.get("description") or ""
+
+        if st_type == "D":
+            status = "delivered"
+        elif st_type == "O":
+            status = "out_for_delivery"
+        elif st_type == "X":
+            status = "exception"
+        elif "CUSTOMS" in st_desc.upper() or "DOGAN" in st_desc.upper():
+            status = "in_customs"
+        elif st_type == "M" and len(activities) <= 1:
+            status = "created"
+        else:
+            status = "in_transit"
+
+        events = []
+        for act in activities:
+            act_st = act.get("status") or {}
+            loc_addr = ((act.get("location") or {}).get("address") or {})
+            city = loc_addr.get("city") or ""
+            cc = loc_addr.get("countryCode") or ""
+            d_str = act.get("date") or ""
+            t_str = act.get("time") or ""
+            ts_fmt = f"{d_str[:4]}-{d_str[4:6]}-{d_str[6:8]}T{t_str[:2]}:{t_str[2:4]}:{t_str[4:6]}" if len(d_str) == 8 and len(t_str) >= 4 else d_str
+            events.append({
+                "ts": ts_fmt,
+                "code": (act_st.get("type") or "").lower(),
+                "label": act_st.get("description") or "Aggiornamento UPS",
+                "location": f"{city} {cc}".strip(),
+            })
+
+        return {
+            "status": status,
+            "events": events,
+            "estimated_delivery": "",
+            "actual_delivery": events[0]["ts"] if status == "delivered" and events else "",
+            "signed_by": "",
+        }
+
     async def validate_address(self, address: Dict[str, Any]) -> Dict[str, Any]:
-        cc = (address.get("country") or "IT").strip().upper()[:2]
-        if cc not in ("US", "PR", "IT", "CA", "DE", "FR", "ES", "GB"):
+        if not is_ups_configured():
             return {"supported": False}
         try:
-            token = await _get_ups_token()
-            url = f"{_ups_base_url()}/api/addressvalidation/v2/3"
-            body = {
-                "XAVRequest": {
-                    "Request": {"RequestOption": "3"},
-                    "AddressKeyFormat": {
-                        "AddressLine": [address.get("address", "")],
-                        "PoliticalDivision2": address.get("city", ""),
-                        "PoliticalDivision1": (address.get("province") or "").upper(),
-                        "PostcodePrimaryLow": address.get("postal_code", ""),
-                        "CountryCode": cc,
-                    },
-                }
-            }
-            async with httpx.AsyncClient(timeout=15.0) as client:
-                resp = await client.post(url, headers=_ups_headers(token), json=body)
-                if resp.status_code != 200:
-                    return {"supported": False}
-                xav = resp.json().get("XAVResponse", {})
-            cands = xav.get("Candidate", [])
-            if isinstance(cands, dict):
-                cands = [cands]
-            cls_code = (xav.get("AddressClassification") or {}).get("Code", "0")
-            is_res = cls_code == "2"
-            return {
-                "supported": True,
-                "resolved": len(cands) > 0,
-                "classification": "RESIDENTIAL" if is_res else ("BUSINESS" if cls_code == "1" else "UNKNOWN"),
-                "is_residential": is_res,
-                "messages": [],
-            }
+            token = await get_ups_token()
         except Exception:
             return {"supported": False}
 
+        url = f"{UPS_BASE_URL}/api/addressvalidation/v2/3"
+        payload = {
+            "XAVRequest": {
+                "Request": {"RequestOption": "3"},
+                "AddressKeyFormat": {
+                    "AddressLine": [(address.get("address") or "")[:35]],
+                    "PoliticalDivision2": (address.get("city") or "")[:30],
+                    "PostcodePrimaryLow": (address.get("postal_code") or "")[:10],
+                    "CountryCode": (address.get("country") or "IT").upper(),
+                },
+            }
+        }
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                resp = await client.post(url, json=payload, headers=_ups_headers(token))
+                if resp.status_code != 200:
+                    return {"supported": False}
+                data = resp.json()
+        except Exception:
+            return {"supported": False}
+
+        xav = data.get("XAVResponse") or {}
+        if xav.get("NoCandidatesIndicator") is not None:
+            return {
+                "supported": True,
+                "resolved": False,
+                "classification": "UNKNOWN",
+                "is_residential": False,
+                "messages": ["Indirizzo non trovato nello stradario UPS."],
+            }
+        candidates = xav.get("Candidate") or []
+        if isinstance(candidates, dict):
+            candidates = [candidates]
+        if not candidates:
+            return {"supported": False}
+
+        cls_code = ((candidates[0].get("AddressClassification") or {}).get("Code") or "0")
+        classification = "RESIDENTIAL" if cls_code == "2" else ("BUSINESS" if cls_code == "1" else "UNKNOWN")
+        return {
+            "supported": True,
+            "resolved": True,
+            "classification": classification,
+            "is_residential": classification == "RESIDENTIAL",
+            "messages": [],
+        }
+
+    async def search_locations(
+        self,
+        address: Dict[str, Any],
+        radius_km: int = 15,
+    ) -> List[Dict[str, Any]]:
+        """Cerca punti UPS Access Point vicini all'indirizzo destinatario."""
+        if not is_ups_configured():
+            return []
+        try:
+            token = await get_ups_token()
+        except Exception:
+            return []
+
+        cc = (address.get("country") or "IT").strip().upper()
+        if cc == "UK":
+            cc = "GB"
+        cap = _normalize_postal_code(address.get("postal_code", ""), cc)
+        city = (address.get("city") or "").strip()
+        street = (address.get("address") or "").strip()
+
+        url = f"{UPS_BASE_URL}/api/locations/v1/search/availabilities/1"
+        payload = {
+            "LocatorRequest": {
+                "Request": {
+                    "RequestAction": "Locator",
+                    "RequestOption": "1",
+                },
+                "OriginAddress": {
+                    "AddressKeyFormat": {
+                        "AddressLine": street[:35] if street else city,
+                        "PoliticalDivision2": city[:30],
+                        "PostcodePrimaryLow": cap,
+                        "CountryCode": cc,
+                    }
+                },
+                "Translate": {
+                    "Locale": "it_IT",
+                },
+                "UnitOfMeasurement": {
+                    "Code": "KM",
+                },
+                "LocationSearchCriteria": {
+                    "SearchOption": [
+                        {
+                            "OptionType": {"Code": "01"},
+                            "OptionCode": {"Code": "018"},
+                        }
+                    ],
+                    "MaximumListSize": "12",
+                    "SearchRadius": str(max(1, min(50, int(radius_km)))),
+                },
+            }
+        }
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                resp = await client.post(url, json=payload, headers=_ups_headers(token))
+                if resp.status_code != 200:
+                    logger.info("UPS Locations API (%s): %s", resp.status_code, resp.text[:250])
+                    return []
+                data = resp.json()
+        except Exception as e:
+            logger.warning("UPS Locations exception: %s", e)
+            return []
+
+        drop_locs = (((data.get("LocatorResponse") or {}).get("SearchResults") or {}).get("DropLocation") or [])
+        if isinstance(drop_locs, dict):
+            drop_locs = [drop_locs]
+
+        out: List[Dict[str, Any]] = []
+        for idx, loc in enumerate(drop_locs):
+            ap_info = loc.get("AccessPointInformation") or {}
+            ap_id = (ap_info.get("PublicAccessPointID") or loc.get("LocationID") or "").strip()
+            addr_fmt = loc.get("AddressKeyFormat") or {}
+            dist_obj = loc.get("Distance") or {}
+            dist_val = dist_obj.get("Value")
+            geo = loc.get("Geocode") or {}
+            name = (addr_fmt.get("ConsigneeName") or f"UPS Access Point {ap_id or idx + 1}").strip()
+            hours = (loc.get("StandardHoursOfOperation") or "Verifica orari UPS Access Point").strip()
+            lat_v = None
+            lng_v = None
+            try:
+                if geo.get("Latitude") is not None:
+                    lat_v = float(geo["Latitude"])
+                if geo.get("Longitude") is not None:
+                    lng_v = float(geo["Longitude"])
+            except Exception:
+                pass
+
+            out.append({
+                "id": ap_id or f"UPS-{idx+1}",
+                "carrier_id": "ups",
+                "carrier_name": "UPS",
+                "type": "UPS Access Point",
+                "name": name,
+                "address": (addr_fmt.get("AddressLine") or "").strip(),
+                "postal_code": (addr_fmt.get("PostcodePrimaryLow") or cap).strip(),
+                "city": (addr_fmt.get("PoliticalDivision2") or city).strip(),
+                "province": (addr_fmt.get("PoliticalDivision1") or address.get("province", "")).strip(),
+                "country": (addr_fmt.get("CountryCode") or cc).strip(),
+                "distance_km": round(float(dist_val), 2) if dist_val is not None else None,
+                "hours": hours,
+                "lat": lat_v,
+                "lng": lng_v,
+            })
+        return out
+
     async def schedule_pickup(
         self,
-        *,
         account_number: str,
         sender: Dict[str, Any],
         recipient_country: str,
@@ -759,85 +819,96 @@ class UPSProvider(CarrierProvider):
         ready_time: str = "10:00",
         close_time: str = "18:00",
         remarks: str = "",
-        **kwargs,
     ) -> Dict[str, Any]:
-        token = await _get_ups_token()
-        acc = _clean_account(account_number)
-        clean_date = pickup_date.replace("-", "")
-        clean_ready = ready_time.replace(":", "")[:4]
-        clean_close = close_time.replace(":", "")[:4]
-        cc = (sender.get("country") or "IT").strip().upper()[:2]
+        token = await get_ups_token()
+        acct = (account_number or "").strip()
+        if not acct:
+            raise RuntimeError("Account UPS mancante per prenotazione ritiro")
 
-        body = {
+        p_date = pickup_date.replace("-", "")
+        r_time = ready_time.replace(":", "")[:4]
+        c_time = close_time.replace(":", "")[:4]
+        s_cc = (sender.get("country") or "IT").upper()
+        r_cc = (recipient_country or "IT").upper()
+
+        payload = {
             "PickupCreationRequest": {
                 "RatePickupIndicator": "N",
                 "Shipper": {
-                    "Account": {"AccountNumber": acc, "AccountCountryCode": cc},
+                    "Account": {
+                        "AccountNumber": acct,
+                        "AccountCountryCode": s_cc,
+                    }
                 },
                 "PickupDateInfo": {
-                    "CloseTime": clean_close,
-                    "ReadyTime": clean_ready,
-                    "PickupDate": clean_date,
+                    "CloseTime": c_time,
+                    "ReadyTime": r_time,
+                    "PickupDate": p_date,
                 },
                 "PickupAddress": {
                     "CompanyName": (sender.get("company_name") or "Mittente")[:27],
                     "ContactName": (sender.get("reference") or sender.get("company_name") or "Referente")[:22],
-                    "AddressLine": (sender.get("address") or "")[:35],
-                    "City": (sender.get("city") or "")[:30],
-                    "PostalCode": (sender.get("postal_code") or "")[:15],
-                    "CountryCode": cc,
+                    "AddressLine": (sender.get("address") or "Via Roma 1")[:35],
+                    "City": (sender.get("city") or "Milano")[:30],
+                    "PostalCode": _normalize_postal_code(sender.get("postal_code", ""), s_cc),
+                    "CountryCode": s_cc,
                     "ResidentialIndicator": "N",
-                    "Phone": {"Number": (sender.get("phone") or "0000000000")[:15]},
+                    "Phone": {"Number": _clean_phone(sender.get("phone", ""))},
                 },
                 "AlternateAddressIndicator": "N",
                 "PickupPiece": [
                     {
                         "ServiceCode": "011",
-                        "Quantity": str(max(1, package_count)),
-                        "DestinationCountryCode": (recipient_country or cc).upper()[:2],
+                        "Quantity": str(max(1, int(package_count))),
+                        "DestinationCountryCode": r_cc,
                         "ContainerCode": "01",
                     }
                 ],
                 "TotalWeight": {
-                    "Weight": _fmt_weight(total_weight),
+                    "Weight": str(max(1, int(round(float(total_weight))))),
                     "UnitOfMeasurement": "KGS",
                 },
-                "OverweightIndicator": "Y" if total_weight > 32 else "N",
+                "OverweightIndicator": "N",
                 "PaymentMethod": "01",
-                "SpecialInstruction": (remarks or "Ritiro SpedPortal")[:57],
+                "SpecialInstruction": (remarks or "")[:57],
             }
         }
 
-        url = f"{_ups_base_url()}/api/pickupcreation/v2403/pickup"
-        async with httpx.AsyncClient(timeout=20.0) as client:
-            resp = await client.post(url, headers=_ups_headers(token), json=body)
-            if resp.status_code != 200:
-                err_msg = _extract_ups_error(resp)
-                raise RuntimeError(err_msg)
-            data = resp.json()
+        url = f"{UPS_BASE_URL}/api/pickupcreation/v2403/pickup"
+        async with httpx.AsyncClient(timeout=25.0) as client:
+            resp = await client.post(url, json=payload, headers=_ups_headers(token))
+            data = resp.json() if resp.content else {}
+            if resp.status_code not in (200, 201):
+                msg = _extract_ups_error(data, f"Errore prenotazione ritiro UPS ({resp.status_code})")
+                raise RuntimeError(msg)
 
-        prn = data.get("PickupCreationResponse", {}).get("PRN", "")
-        return {"confirmation_code": prn, "location": ""}
+        prn = ((data.get("PickupCreationResponse") or {}).get("PRN") or "")
+        if not prn:
+            raise RuntimeError("Codice conferma ritiro (PRN) non restituito da UPS")
+        return {
+            "confirmation_code": str(prn),
+            "location": "",
+        }
 
     async def cancel_pickup(
         self,
-        *,
         account_number: str,
         confirmation_code: str,
-        scheduled_date: str,
+        scheduled_date: str = "",
         location: str = "",
-        **kwargs,
     ) -> Dict[str, Any]:
-        token = await _get_ups_token()
-        url = f"{_ups_base_url()}/api/shipments/v2403/pickup/02"
+        token = await get_ups_token()
+        prn = (confirmation_code or "").strip()
+        url = f"{UPS_BASE_URL}/api/shipments/v2403/pickup/02"
         headers = _ups_headers(token)
-        headers["Prn"] = confirmation_code
+        headers["Prn"] = prn
         async with httpx.AsyncClient(timeout=20.0) as client:
             resp = await client.delete(url, headers=headers)
-            if resp.status_code not in (200, 204):
-                err_msg = _extract_ups_error(resp)
-                raise RuntimeError(err_msg)
-        return {"cancelled": True}
+            data = resp.json() if resp.content else {}
+            if resp.status_code != 200:
+                msg = _extract_ups_error(data, f"Errore annullamento ritiro UPS ({resp.status_code})")
+                raise RuntimeError(msg)
+        return {"cancelled": True, "message": "Ritiro UPS annullato"}
 
 
 ups_provider = register_provider(UPSProvider())
