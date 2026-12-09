@@ -10,7 +10,6 @@ from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional, Tuple
 import httpx
 import openpyxl
-from pypdf import PdfReader, PdfWriter
 
 from carriers.base import CarrierProvider, register_provider
 
@@ -387,31 +386,14 @@ def _fmt_gls_decimal(val: float, decimals: int = 1) -> str:
     return f"{float(val):.{decimals}f}".replace(".", ",")
 
 
-def _merge_pdfs_base64(pdf_b64_list: List[str]) -> str:
-    clean = [b for b in pdf_b64_list if b]
+def _select_primary_pdf_base64(pdf_b64_list: List[str]) -> str:
+    clean = [b.strip() for b in pdf_b64_list if b and b.strip()]
     if not clean:
         return ""
-    if len(clean) == 1:
-        return clean[0]
-    writer = PdfWriter()
-    for b64_str in clean:
-        try:
-            reader = PdfReader(io.BytesIO(base64.b64decode(b64_str)))
-            for page in reader.pages:
-                writer.add_page(page)
-        except Exception as e:
-            logger.warning("Merge PDF GLS warning: %s", e)
-    buf = io.BytesIO()
-    writer.write(buf)
-    return base64.b64encode(buf.getvalue()).decode()
+    return clean[0]
 
 
 def _extract_soap_inner_xml(soap_text: str, result_tag_suffix: str) -> Optional[ET.Element]:
-    """
-    Estrae il payload XML restituito da un WebService .asmx di GLS Italy,
-    gestendo sia il caso in cui <AddParcelResult> contenga testo XML escaped
-    sia il caso in cui contenga direttamente i nodi XML figli.
-    """
     root = ET.fromstring(soap_text)
     for elem in root.iter():
         if elem.tag.endswith(result_tag_suffix):
@@ -869,14 +851,14 @@ class GLSProvider(CarrierProvider):
             if not num_sped:
                 raise RuntimeError("GLS non ha restituito il numero spedizione. Verifica credenziali e codice contratto.")
 
-            merged_pdf = _merge_pdfs_base64(pdf_b64_list)
+            primary_pdf = _select_primary_pdf_base64(pdf_b64_list)
             tracking_full = f"{sigla_mitt}{num_sped}" if not num_sped.startswith(sigla_mitt) else num_sped
 
             return {
                 "tracking_number": tracking_full,
                 "service_type": service_type,
                 "service_name": "GLS Italy Express",
-                "label_pdf_base64": merged_pdf,
+                "label_pdf_base64": primary_pdf,
                 "paperless_ok": False,
                 "fallback_paper": False,
             }
