@@ -29,6 +29,7 @@ export default function PickupPointModal({
 }) {
   const [postalCode, setPostalCode] = useState(initialAddress?.postal_code || "");
   const [city, setCity] = useState(initialAddress?.city || "");
+  const [cityOptions, setCityOptions] = useState([]);
   const [street, setStreet] = useState(initialAddress?.address || "");
   const [province, setProvince] = useState(initialAddress?.province || "");
   const [country, setCountry] = useState(initialAddress?.country || "IT");
@@ -47,6 +48,7 @@ export default function PickupPointModal({
     const cc = initialAddress?.country || "IT";
     setPostalCode(cap);
     setCity(cty);
+    setCityOptions([]);
     setStreet(str);
     setProvince(prv);
     setCountry(cc);
@@ -54,6 +56,27 @@ export default function PickupPointModal({
       runSearch({ postal_code: cap, city: cty, address: str, province: prv, country: cc });
     }
   }, [open]);
+
+  const lookupCap = async (rawCap) => {
+    const cleanCap = (rawCap || "").trim();
+    const cc = (country || "IT").toUpperCase();
+    if (!cleanCap) return;
+    try {
+      const r = await api.get(`/geo/lookup?country=${cc}&cap=${encodeURIComponent(cleanCap)}`);
+      if (r.data?.valid === false) {
+        toast.error(`Il CAP "${cleanCap}" non è valido per ${cc}`);
+        setCityOptions([]);
+        return;
+      }
+      const list = r.data?.cities || (r.data?.city ? [r.data.city] : []);
+      setCityOptions(list);
+      if (r.data?.cap) setPostalCode(r.data.cap);
+      if (r.data?.city) setCity(r.data.city);
+      if (r.data?.province) setProvince(r.data.province);
+    } catch {
+      // ignora errori di rete silenziosamente
+    }
+  };
 
   const runSearch = async (overrideAddr = null) => {
     const target = overrideAddr || {
@@ -85,7 +108,12 @@ export default function PickupPointModal({
       setLocations(list);
       setActiveLoc(list[0] || null);
     } catch (err) {
-      toast.error(err?.response?.data?.detail || "Errore durante la ricerca dei punti di ritiro");
+      const status = err?.response?.status;
+      if (status === 405 || status === 404) {
+        toast.error("Endpoint Locator non ancora attivo sul backend (verifica il deploy su Render).");
+      } else {
+        toast.error(err?.response?.data?.detail || "Errore durante la ricerca dei punti di ritiro");
+      }
       setLocations([]);
     } finally {
       setLoading(false);
@@ -128,7 +156,14 @@ export default function PickupPointModal({
               <Label className="label-caps">CAP</Label>
               <Input
                 value={postalCode}
-                onChange={(e) => setPostalCode(e.target.value)}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setPostalCode(v);
+                  if ((country || "IT").toUpperCase() === "IT" && v.replace(/\D/g, "").length === 5) {
+                    lookupCap(v);
+                  }
+                }}
+                onBlur={(e) => lookupCap(e.target.value)}
                 placeholder="es. 20121"
                 className="mt-1 h-9 rounded-sm bg-white"
               />
@@ -141,6 +176,24 @@ export default function PickupPointModal({
                 placeholder="es. Milano"
                 className="mt-1 h-9 rounded-sm bg-white"
               />
+              {cityOptions.length > 1 && (
+                <div className="mt-1 flex flex-wrap gap-1">
+                  {cityOptions.map((cName) => (
+                    <button
+                      type="button"
+                      key={cName}
+                      onClick={() => setCity(cName)}
+                      className={`text-[10px] px-1.5 py-0.5 rounded-sm border font-semibold ${
+                        city.toLowerCase() === cName.toLowerCase()
+                          ? "bg-orange-600 text-white border-orange-600"
+                          : "bg-white text-slate-700 border-slate-200 hover:bg-orange-50"
+                      }`}
+                    >
+                      {cName}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
             <div className="sm:col-span-3">
               <Label className="label-caps">Via / Zona (opz.)</Label>
