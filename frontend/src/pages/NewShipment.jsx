@@ -2,6 +2,7 @@ import React, { useState, useEffect, useMemo } from "react";
 import { useNavigate, useLocation } from "react-router-dom";
 import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import PickupPointModal from "@/components/PickupPointModal";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -14,7 +15,7 @@ import { toast } from "sonner";
 import {
   ArrowLeft, ArrowRight, Package, Plus, X, Printer, CheckCircle,
   User, AddressBook, Question, UploadSimple, Warning, FloppyDisk, Eraser,
-  MagnifyingGlass, FileText, Cube, ShieldWarning, CreditCard,
+  MagnifyingGlass, FileText, Cube, ShieldWarning, CreditCard, MapPin, Truck,
 } from "@phosphor-icons/react";
 
 export const COUNTRIES = [
@@ -261,6 +262,24 @@ function createIdempotencyKey() {
   return `idem-${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
 }
 
+function getNextBusinessDay() {
+  const d = new Date();
+  d.setDate(d.getDate() + 1);
+  while (d.getDay() === 0 || d.getDay() === 6) {
+    d.setDate(d.getDate() + 1);
+  }
+  return d.toISOString().slice(0, 10);
+}
+
+function isSameAddress(a, b) {
+  if (!a || !b) return false;
+  const capA = (a.postal_code || "").trim().toUpperCase();
+  const capB = (b.postal_code || "").trim().toUpperCase();
+  const strA = (a.address || "").trim().toLowerCase().replace(/[^a-z0-9]/g, "");
+  const strB = (b.address || "").trim().toLowerCase().replace(/[^a-z0-9]/g, "");
+  return Boolean(capA && capA === capB && strA && strA === strB);
+}
+
 function fileToBase64(file) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -289,6 +308,10 @@ export default function NewShipment() {
   const [senderAutoLoaded, setSenderAutoLoaded] = useState(!!quickState?.sender);
   const [recipient, setRecipient] = useState(quickState?.recipient ? { ...emptyAddr, ...quickState.recipient } : { ...emptyAddr });
 
+  const [deliveryMode, setDeliveryMode] = useState("address");
+  const [pickupPoint, setPickupPoint] = useState(null);
+  const [locatorOpen, setLocatorOpen] = useState(false);
+
   const [shipmentCategory, setShipmentCategory] = useState(quickState?.shipment_category || "goods");
   const [docSubType, setDocSubType] = useState(DOCUMENT_TYPES[0]);
   const [parcelType, setParcelType] = useState(quickState?.parcel_type || "pacco");
@@ -314,15 +337,23 @@ export default function NewShipment() {
     customs_value: "",
     customs_currency: "EUR",
   });
-  const [services, setServices] = useState(
-    quickState?.services || {
-      insurance: false, insurance_value: 0,
-      neutral_delivery: false,
-      cod: false, cod_amount: 0,
-      saturday_delivery: false,
-      residential_delivery: false,
-    }
-  );
+  const [services, setServices] = useState(() => ({
+    insurance: false,
+    insurance_value: 0,
+    neutral_delivery: false,
+    cod: false,
+    cod_amount: 0,
+    saturday_delivery: false,
+    residential_delivery: false,
+    pickup_requested: false,
+    pickup_date: getNextBusinessDay(),
+    pickup_ready_time: "10:00",
+    pickup_close_time: "18:00",
+    pickup_remarks: "",
+    ...(quickState?.services || {}),
+  }));
+  const [pickupTouchedByUser, setPickupTouchedByUser] = useState(false);
+
   const [quotes, setQuotes] = useState(null);
   const [chosen, setChosen] = useState(quickState?.preselectedQuote || null);
   const [idempotencyKey, setIdempotencyKey] = useState(() => createIdempotencyKey());
@@ -361,6 +392,31 @@ export default function NewShipment() {
       setSenderAutoLoaded(true);
     }
   }, [user, senderAutoLoaded]);
+
+  useEffect(() => {
+    if (pickupTouchedByUser || !user) return;
+    const mode = user.auto_pickup_mode || "manual";
+    const readyDef = user.default_pickup_ready || "10:00";
+    const closeDef = user.default_pickup_close || "18:00";
+
+    let shouldAutoPickup = false;
+    if (mode === "always") {
+      shouldAutoPickup = true;
+    } else if (mode === "external_sender") {
+      const refAddr = user.agency_address || user.reseller_address;
+      if (refAddr && (refAddr.address || refAddr.postal_code) && (sender.address || sender.postal_code)) {
+        shouldAutoPickup = !isSameAddress(sender, refAddr);
+      }
+    }
+
+    setServices((prev) => ({
+      ...prev,
+      pickup_requested: shouldAutoPickup,
+      pickup_date: prev.pickup_date || getNextBusinessDay(),
+      pickup_ready_time: readyDef,
+      pickup_close_time: closeDef,
+    }));
+  }, [user, sender, pickupTouchedByUser]);
 
   const reloadBook = () => {
     if (features.address_book !== false) {
@@ -473,7 +529,7 @@ export default function NewShipment() {
             ? "GLS Italy"
             : q.carrier_name;
     setAddrCheck(null);
-    if (q.carrier_id === "tnt" || q.carrier_id === "ups" || q.carrier_id === "gls") {
+    if (!pickupPoint && (q.carrier_id === "tnt" || q.carrier_id === "ups" || q.carrier_id === "gls")) {
       setCheckingAddr(true);
       try {
         const r = await api.post("/shipments/validate-address", {
@@ -517,6 +573,7 @@ export default function NewShipment() {
       customs_value: isExtraEu ? (parseFloat(customs.customs_value) || 0) : 0,
     },
     services,
+    pickup_point: deliveryMode === "pickup_point" ? pickupPoint : null,
   });
 
   const fetchQuotes = async () => {
@@ -592,7 +649,12 @@ export default function NewShipment() {
 
   const canNext = () => {
     if (step === 0) return sender.company_name && sender.address && sender.postal_code && sender.city;
-    if (step === 1) return recipient.company_name && recipient.address && recipient.postal_code && recipient.city;
+    if (step === 1) {
+      if (deliveryMode === "pickup_point") {
+        return recipient.company_name && pickupPoint;
+      }
+      return recipient.company_name && recipient.address && recipient.postal_code && recipient.city;
+    }
     if (step === 2) {
       const validParcels = parcels.length > 0 && parcels.every(p => p.length > 0 && p.width > 0 && p.height > 0 && p.weight > 0);
       if (!validParcels) return false;
@@ -603,6 +665,15 @@ export default function NewShipment() {
   };
 
   const handleNextStep = async () => {
+    if (step === 1 && deliveryMode === "pickup_point") {
+      if (!pickupPoint) {
+        toast.error("Seleziona un punto di ritiro / Fermo Deposito dal Locator prima di proseguire.");
+        return;
+      }
+      setStep(2);
+      return;
+    }
+
     const targetAddr = step === 0 ? sender : (step === 1 ? recipient : null);
     if (!targetAddr) {
       setStep(step + 1);
@@ -656,6 +727,32 @@ export default function NewShipment() {
     ...(PROHIBITED_EXTRA_BY_COUNTRY[destCountry] || []),
   ];
 
+  const renderRateSourceBadge = (q) => {
+    if (!isResellerOrAdmin) return null;
+    if (q.rate_source === "rate_card") {
+      return (
+        <span className="text-[10px] font-bold bg-indigo-100 text-indigo-800 px-1.5 py-0.5 rounded-sm">
+          LISTINO CONTRATTUALE
+        </span>
+      );
+    }
+    if (q.rate_source === "demo") {
+      return (
+        <span className="text-[10px] font-bold bg-slate-200 text-slate-700 px-1.5 py-0.5 rounded-sm">
+          SIMULAZIONE DEMO
+        </span>
+      );
+    }
+    if (q.is_live || q.rate_source === "api") {
+      return (
+        <span className="text-[10px] font-bold bg-green-100 text-green-800 px-1.5 py-0.5 rounded-sm">
+          TARIFFA API REALE
+        </span>
+      );
+    }
+    return null;
+  };
+
   const renderQuoteCard = (q, i, isAlt = false) => {
     const key = getOptKey(q);
     const isSelected = chosen && getOptKey(chosen) === key;
@@ -688,9 +785,7 @@ export default function NewShipment() {
                   Senza: {q.missing_surcharges.join(", ")}
                 </span>
               )}
-              {isResellerOrAdmin && q.is_live && (
-                <span className="text-[10px] font-bold bg-green-100 text-green-800 px-1.5 py-0.5 rounded-sm">TARIFFA API REALE</span>
-              )}
+              {renderRateSourceBadge(q)}
               {isResellerOrAdmin && q.contract_owner && (
                 <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded-sm ${q.contract_owner === "admin" ? "bg-orange-100 text-orange-800" : "bg-blue-100 text-blue-800"}`}>
                   {q.contract_owner === "admin" ? "Codice Piattaforma" : "Tuo Codice"}
@@ -703,7 +798,7 @@ export default function NewShipment() {
             </div>
             {!isAlt && i === 0 && <div className="mt-1 label-caps text-orange-600">Miglior prezzo</div>}
           </div>
-          <div className="text-right">
+          <div className="text-right shrink-0">
             <div className="text-2xl font-black text-slate-900" style={{ fontFamily: "Chivo" }}>€ {q.price.toFixed(2)}</div>
             <div className="text-[10px] text-slate-400">IVA esclusa</div>
           </div>
@@ -721,6 +816,66 @@ export default function NewShipment() {
                 </span>
               ))}
             </div>
+          </div>
+        )}
+
+        {isSelected && (
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="mt-3 pt-3 border-t border-orange-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+          >
+            <div className="flex-1 text-xs">
+              {pickupPoint ? (
+                <div className="border rounded-sm px-3 py-2 bg-blue-50/70 border-blue-200 text-blue-900">
+                  <b>Consegna presso Punto di Ritiro:</b> {pickupPoint.name} ({pickupPoint.address}, {pickupPoint.city})
+                </div>
+              ) : checkingAddr ? (
+                <div className="text-slate-500 bg-white border border-slate-200 rounded-sm px-3 py-2">
+                  Verifica indirizzo destinatario su database corriere in corso…
+                </div>
+              ) : addrCheck ? (
+                addrCheck.supported ? (
+                  <div className={`border rounded-sm px-3 py-2 space-y-1 ${addrCheck.resolved ? "bg-blue-50/70 border-blue-200 text-blue-900" : "bg-amber-50 border-amber-300 text-amber-900"}`}>
+                    <div className="font-bold flex items-center gap-1.5">
+                      <Warning size={14} weight="fill" />
+                      Verifica Indirizzo {addrCheck.carrier_label || q.carrier_name}: {addrCheck.resolved ? "Indirizzo Riconosciuto" : "Indirizzo da verificare"}
+                    </div>
+                    {addrCheck.classification && addrCheck.classification !== "UNKNOWN" && (
+                      <div>
+                        Tipologia rilevata: <b>{addrCheck.classification === "RESIDENTIAL" ? "RESIDENZIALE (Privato)" : "AZIENDA / COMMERCIALE"}</b>
+                        {addrCheck.is_residential && !services.residential_delivery && (
+                          <span className="text-amber-800 font-semibold"> — Nota: civico classificato come residenziale dal corriere.</span>
+                        )}
+                      </div>
+                    )}
+                    {addrCheck.messages?.map((m, idx) => <div key={idx}>• {m}</div>)}
+                  </div>
+                ) : (
+                  <div className="border rounded-sm px-3 py-2 bg-white border-slate-200 text-slate-700">
+                    <b>Verifica Indirizzo {addrCheck.carrier_label || q.carrier_name}:</b> CAP e località validati (<b>{recipient.postal_code} {recipient.city}</b>). Classificazione civico non disponibile su questa tratta/ambiente.
+                  </div>
+                )
+              ) : null}
+            </div>
+
+            <Button
+              type="button"
+              disabled={loading}
+              onClick={confirm}
+              className="bg-orange-600 hover:bg-orange-700 rounded-sm h-10 px-5 shrink-0 font-bold shadow-sm"
+            >
+              {isInstantBilling ? (
+                <>
+                  <CreditCard size={16} className="mr-2" weight="fill" />
+                  {loading ? "Apertura pagamento…" : `Procedi al Pagamento (€ ${q.price.toFixed(2)})`}
+                </>
+              ) : (
+                <>
+                  <Package size={16} className="mr-2" weight="fill" />
+                  {loading ? "Creazione…" : "Conferma & Crea"}
+                </>
+              )}
+            </Button>
           </div>
         )}
       </div>
@@ -755,16 +910,92 @@ export default function NewShipment() {
           />
         )}
         {step === 1 && (
-          <div className="space-y-4">
+          <div className="space-y-5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pb-4 border-b border-slate-200">
+              <button
+                type="button"
+                onClick={() => { setDeliveryMode("address"); setPickupPoint(null); }}
+                className={`text-left border-2 rounded-sm p-3.5 transition-all ${
+                  deliveryMode === "address"
+                    ? "border-orange-600 bg-orange-50/40"
+                    : "border-slate-200 bg-white hover:border-slate-400"
+                }`}
+              >
+                <div className="font-bold text-sm text-slate-900 flex items-center gap-2">
+                  <User size={16} weight="fill" className={deliveryMode === "address" ? "text-orange-600" : "text-slate-500"} />
+                  Consegna all'indirizzo del destinatario
+                </div>
+                <div className="text-xs text-slate-500 mt-0.5">Consegna standard a domicilio o in azienda</div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setDeliveryMode("pickup_point");
+                  setLocatorOpen(true);
+                }}
+                className={`text-left border-2 rounded-sm p-3.5 transition-all ${
+                  deliveryMode === "pickup_point"
+                    ? "border-orange-600 bg-orange-50/40"
+                    : "border-slate-200 bg-white hover:border-slate-400"
+                }`}
+              >
+                <div className="font-bold text-sm text-slate-900 flex items-center gap-2">
+                  <MapPin size={16} weight="fill" className={deliveryMode === "pickup_point" ? "text-orange-600" : "text-slate-500"} />
+                  Punto di Ritiro / Locker / Fermo Deposito
+                </div>
+                <div className="text-xs text-slate-500 mt-0.5">Ritiro presso UPS Access Point, FedEx Point o Sede GLS</div>
+              </button>
+            </div>
+
+            {deliveryMode === "pickup_point" && (
+              <div className="bg-blue-50/70 border border-blue-200 rounded-sm p-4 space-y-3">
+                <div className="flex items-center justify-between flex-wrap gap-2">
+                  <div className="text-xs font-bold text-blue-950 uppercase tracking-wider flex items-center gap-1.5">
+                    <MapPin size={15} weight="fill" className="text-orange-600" />
+                    Punto di Ritiro Selezionato
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={() => setLocatorOpen(true)}
+                    className="bg-orange-600 hover:bg-orange-700 h-8 rounded-sm text-xs font-bold"
+                  >
+                    <MagnifyingGlass size={13} className="mr-1.5" />
+                    {pickupPoint ? "Cambia Punto di Ritiro" : "Apri Mappa & Cerca Punto"}
+                  </Button>
+                </div>
+
+                {pickupPoint ? (
+                  <div className="bg-white border border-blue-200 rounded-sm p-3 text-xs space-y-1">
+                    <div className="flex items-center gap-2">
+                      <span className="font-black uppercase text-[10px] bg-slate-900 text-white px-2 py-0.5 rounded-sm">
+                        {pickupPoint.carrier_name}
+                      </span>
+                      <span className="font-bold text-sm text-slate-900">{pickupPoint.name}</span>
+                    </div>
+                    <div className="text-slate-600">
+                      {pickupPoint.address} · {pickupPoint.postal_code} {pickupPoint.city} {pickupPoint.province} ({pickupPoint.country})
+                    </div>
+                    {pickupPoint.hours && <div className="text-slate-500">{pickupPoint.hours}</div>}
+                  </div>
+                ) : (
+                  <div className="text-xs text-blue-900">
+                    Compila almeno il nome/ragione sociale e il CAP/Città del destinatario qui sotto, poi clicca su <b>Apri Mappa & Cerca Punto</b>.
+                  </div>
+                )}
+              </div>
+            )}
+
             <AddressForm
-              title="Dati Destinatario"
+              title={deliveryMode === "pickup_point" ? "Dati Anagrafici Destinatario (per avviso ritiro)" : "Dati Destinatario"}
               data={recipient}
               setData={(d) => { setStreetWarning(null); setRecipient(d); }}
               addressbook={addressbook}
               onSavedToBook={reloadBook}
               canSaveToBook={features.address_book !== false}
             />
-            {streetWarning && (
+            {streetWarning && deliveryMode === "address" && (
               <div className="bg-amber-50 border-2 border-amber-300 rounded-sm p-4 text-xs text-amber-950 space-y-2.5">
                 <div className="font-bold flex items-center gap-1.5 text-sm text-amber-900">
                   <Warning size={18} weight="fill" className="text-amber-600" />
@@ -1039,7 +1270,96 @@ export default function NewShipment() {
 
         {step === 3 && (
           <div className="space-y-6">
-            <h2 className="text-2xl font-bold tracking-tight" style={{ fontFamily: "Chivo" }}>Servizi Accessori & Documentazione</h2>
+            <h2 className="text-2xl font-bold tracking-tight" style={{ fontFamily: "Chivo" }}>Servizi Accessori & Ritiro</h2>
+
+            {/* Prenotazione Ritiro Corriere già in preventivo */}
+            <div className="border-2 border-slate-200 rounded-sm p-5 space-y-4 bg-slate-50/50">
+              <div className="flex items-center justify-between flex-wrap gap-2">
+                <div className="label-caps text-slate-800 flex items-center gap-1.5">
+                  <Truck size={16} weight="fill" className="text-orange-600" />
+                  Ritiro Corriere presso il Mittente
+                </div>
+                {user?.auto_pickup_mode && user.auto_pickup_mode !== "manual" && (
+                  <span className="text-[10px] font-bold bg-orange-100 text-orange-800 px-2 py-0.5 rounded-sm">
+                    Regola Agenzia: {user.auto_pickup_mode === "always" ? "Ritiro automatico attivo" : "Ritiro automatico per mittente esterno"}
+                  </span>
+                )}
+              </div>
+
+              <label className="flex items-start gap-3 cursor-pointer">
+                <Checkbox
+                  checked={!!services.pickup_requested}
+                  onCheckedChange={(v) => {
+                    setPickupTouchedByUser(true);
+                    setServices({
+                      ...services,
+                      pickup_requested: !!v,
+                      pickup_date: services.pickup_date || getNextBusinessDay(),
+                    });
+                  }}
+                  className="mt-1"
+                />
+                <div className="flex-1">
+                  <div className="font-semibold text-sm">Richiedi ritiro a domicilio del corriere</div>
+                  <div className="text-xs text-slate-500">
+                    Include l'eventuale costo di presa nel preventivo e prenota automaticamente il passaggio del corriere all'emissione dell'etichetta.
+                  </div>
+                </div>
+              </label>
+
+              {services.pickup_requested && (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-slate-200">
+                  <div>
+                    <Label className="label-caps">Data Ritiro*</Label>
+                    <Input
+                      type="date"
+                      value={services.pickup_date || getNextBusinessDay()}
+                      onChange={(e) => {
+                        setPickupTouchedByUser(true);
+                        setServices({ ...services, pickup_date: e.target.value });
+                      }}
+                      className="mt-1 rounded-sm h-10 bg-white"
+                    />
+                  </div>
+                  <div>
+                    <Label className="label-caps">Dalle ore</Label>
+                    <Input
+                      type="time"
+                      value={services.pickup_ready_time || "10:00"}
+                      onChange={(e) => {
+                        setPickupTouchedByUser(true);
+                        setServices({ ...services, pickup_ready_time: e.target.value });
+                      }}
+                      className="mt-1 rounded-sm h-10 bg-white"
+                    />
+                  </div>
+                  <div>
+                    <Label className="label-caps">Alle ore</Label>
+                    <Input
+                      type="time"
+                      value={services.pickup_close_time || "18:00"}
+                      onChange={(e) => {
+                        setPickupTouchedByUser(true);
+                        setServices({ ...services, pickup_close_time: e.target.value });
+                      }}
+                      className="mt-1 rounded-sm h-10 bg-white"
+                    />
+                  </div>
+                  <div className="sm:col-span-3">
+                    <Label className="label-caps">Note per l'autista (opzionale)</Label>
+                    <Input
+                      value={services.pickup_remarks || ""}
+                      onChange={(e) => {
+                        setPickupTouchedByUser(true);
+                        setServices({ ...services, pickup_remarks: e.target.value });
+                      }}
+                      placeholder="es. Citofonare magazzino / Piano terra"
+                      className="mt-1 rounded-sm h-10 bg-white"
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
 
             <div className="border border-slate-200 rounded-sm p-5 space-y-4">
               <div className="label-caps text-orange-600">Servizi Accessori & Supplementi</div>
@@ -1086,7 +1406,7 @@ export default function NewShipment() {
                 </label>
               )}
 
-              {enabledSurcharges.residential_delivery !== false && (
+              {enabledSurcharges.residential_delivery !== false && !pickupPoint && (
                 <label className="flex items-start gap-3 cursor-pointer">
                   <Checkbox checked={services.residential_delivery} onCheckedChange={(v) => setServices({ ...services, residential_delivery: !!v })} className="mt-1" />
                   <div>
@@ -1227,6 +1547,7 @@ export default function NewShipment() {
                 <h2 className="text-2xl font-bold tracking-tight" style={{ fontFamily: "Chivo" }}>Preventivo</h2>
                 <div className="text-sm text-slate-600">
                   Tipologia: <b>{isDocs ? "Documenti" : "Merce"}</b> · Macro-Zona: <b>{quotes.zone}</b> · Peso tassato: <b>{quotes.billed_weight} kg</b>
+                  {services.pickup_requested && <span className="text-orange-700 font-semibold"> · Ritiro incluso ({services.pickup_date})</span>}
                 </div>
               </div>
               <div className="text-xs text-slate-500">Clicca sul servizio desiderato per selezionarlo</div>
@@ -1275,37 +1596,6 @@ export default function NewShipment() {
                 <b>Modalità Pagamento Istantaneo:</b> cliccando su <b>Procedi al Pagamento</b> verrai reindirizzato al checkout sicuro (Carta / PayPal). La lettera di vettura e la fattura saranno emesse immediatamente alla conferma del pagamento.
               </div>
             )}
-
-            {checkingAddr && (
-              <div className="text-xs text-slate-500 bg-slate-50 border border-slate-200 rounded-sm p-3">
-                Verifica indirizzo destinatario su database corriere in corso…
-              </div>
-            )}
-            {addrCheck && (
-              addrCheck.supported ? (
-                <div className={`border rounded-sm p-3.5 text-xs space-y-1 ${addrCheck.resolved ? "bg-blue-50/60 border-blue-200 text-blue-900" : "bg-amber-50 border-amber-300 text-amber-900"}`}>
-                  <div className="font-bold flex items-center gap-1.5">
-                    <Warning size={15} weight="fill" />
-                    Verifica Indirizzo {addrCheck.carrier_label || "Corriere"}: {addrCheck.resolved ? "Indirizzo Riconosciuto" : "Indirizzo da verificare"}
-                  </div>
-                  {addrCheck.classification && addrCheck.classification !== "UNKNOWN" && (
-                    <div>
-                      Tipologia rilevata: <b>{addrCheck.classification === "RESIDENTIAL" ? "RESIDENZIALE (Privato)" : "AZIENDA / COMMERCIALE"}</b>
-                      {addrCheck.is_residential && !services.residential_delivery && (
-                        <span className="text-amber-800 font-semibold"> — Nota: il corriere classifica questo civico come residenziale e potrebbe applicare il supplemento consegna privato.</span>
-                      )}
-                    </div>
-                  )}
-                  {addrCheck.messages?.map((m, idx) => <div key={idx}>• {m}</div>)}
-                </div>
-              ) : (
-                <div className="border rounded-sm p-3.5 text-xs bg-slate-50 border-slate-200 text-slate-700 flex items-center justify-between flex-wrap gap-2">
-                  <div>
-                    <b>Verifica Indirizzo {addrCheck.carrier_label || "Corriere"}:</b> CAP e località destinatario validati (<b>{recipient.postal_code} {recipient.city}</b>). La verifica dettagliata del civico non è restituita dal database {addrCheck.carrier_label || "corriere"} su questa tratta.
-                  </div>
-                </div>
-              )
-            )}
           </div>
         )}
 
@@ -1316,6 +1606,11 @@ export default function NewShipment() {
               <h2 className="text-3xl font-black tracking-tight" style={{ fontFamily: "Chivo" }}>Spedizione creata!</h2>
               <p className="text-slate-600 mt-1">Tracking: <span className="font-mono font-bold">{created.tracking_number}</span></p>
               <p className="text-slate-600">Corriere: <b>{created.carrier_name}</b> · <b>€ {created.price.toFixed(2)}</b></p>
+              {created.pickup?.status === "scheduled" && (
+                <p className="text-xs text-green-700 font-bold mt-1">
+                  Ritiro prenotato per il {created.pickup.scheduled_date} ({created.pickup.ready_time}–{created.pickup.close_time}) · Cod. {created.pickup.confirmation_code}
+                </p>
+              )}
             </div>
 
             {created.customs?.required && (
@@ -1366,6 +1661,27 @@ export default function NewShipment() {
           )}
         </div>
       )}
+
+      {/* Modale Locator Punti di Ritiro */}
+      <PickupPointModal
+        open={locatorOpen}
+        onOpenChange={setLocatorOpen}
+        initialAddress={recipient}
+        selectedPoint={pickupPoint}
+        onSelectPoint={(pt) => {
+          setPickupPoint(pt);
+          setDeliveryMode("pickup_point");
+          setRecipient((prev) => ({
+            ...prev,
+            postal_code: prev.postal_code || pt.postal_code,
+            city: prev.city || pt.city,
+            province: prev.province || pt.province,
+            country: prev.country || pt.country,
+            address: prev.address || pt.address,
+          }));
+          toast.success(`Punto di ritiro selezionato: ${pt.name}`);
+        }}
+      />
 
       {/* Dialog Helper: Documenti vs Merce */}
       <Dialog open={helperOpen} onOpenChange={setHelperOpen}>
