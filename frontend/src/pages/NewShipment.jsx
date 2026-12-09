@@ -464,6 +464,7 @@ export default function NewShipment() {
   const handleSelectCarrier = async (q) => {
     setChosen(q);
     setIdempotencyKey(createIdempotencyKey());
+    const carrierLabel = q.carrier_id === "ups" ? "UPS" : (q.carrier_id === "tnt" ? "FedEx" : q.carrier_name);
     setAddrCheck(null);
     if (q.carrier_id === "tnt" || q.carrier_id === "ups") {
       setCheckingAddr(true);
@@ -472,9 +473,9 @@ export default function NewShipment() {
           carrier_id: q.carrier_id,
           address: recipient,
         });
-        setAddrCheck({ ...r.data, carrier_label: q.carrier_id === "ups" ? "UPS" : "FedEx" });
+        setAddrCheck({ ...r.data, carrier_label: carrierLabel });
       } catch {
-        setAddrCheck(null);
+        setAddrCheck({ supported: false, carrier_label: carrierLabel });
       } finally {
         setCheckingAddr(false);
       }
@@ -1273,22 +1274,30 @@ export default function NewShipment() {
                 Verifica indirizzo destinatario su database corriere in corso…
               </div>
             )}
-            {addrCheck && addrCheck.supported && (
-              <div className={`border rounded-sm p-3.5 text-xs space-y-1 ${addrCheck.resolved ? "bg-blue-50/60 border-blue-200 text-blue-900" : "bg-amber-50 border-amber-300 text-amber-900"}`}>
-                <div className="font-bold flex items-center gap-1.5">
-                  <Warning size={15} weight="fill" />
-                  Verifica Indirizzo {addrCheck.carrier_label || "Corriere"}: {addrCheck.resolved ? "Indirizzo Riconosciuto" : "Indirizzo da verificare"}
-                </div>
-                {addrCheck.classification && addrCheck.classification !== "UNKNOWN" && (
-                  <div>
-                    Tipologia rilevata: <b>{addrCheck.classification === "RESIDENTIAL" ? "RESIDENZIALE (Privato)" : "AZIENDA / COMMERCIALE"}</b>
-                    {addrCheck.is_residential && !services.residential_delivery && (
-                      <span className="text-amber-800 font-semibold"> — Nota: il corriere classifica questo civico come residenziale e potrebbe applicare il supplemento consegna privato.</span>
-                    )}
+            {addrCheck && (
+              addrCheck.supported ? (
+                <div className={`border rounded-sm p-3.5 text-xs space-y-1 ${addrCheck.resolved ? "bg-blue-50/60 border-blue-200 text-blue-900" : "bg-amber-50 border-amber-300 text-amber-900"}`}>
+                  <div className="font-bold flex items-center gap-1.5">
+                    <Warning size={15} weight="fill" />
+                    Verifica Indirizzo {addrCheck.carrier_label || "Corriere"}: {addrCheck.resolved ? "Indirizzo Riconosciuto" : "Indirizzo da verificare"}
                   </div>
-                )}
-                {addrCheck.messages?.map((m, idx) => <div key={idx}>• {m}</div>)}
-              </div>
+                  {addrCheck.classification && addrCheck.classification !== "UNKNOWN" && (
+                    <div>
+                      Tipologia rilevata: <b>{addrCheck.classification === "RESIDENTIAL" ? "RESIDENZIALE (Privato)" : "AZIENDA / COMMERCIALE"}</b>
+                      {addrCheck.is_residential && !services.residential_delivery && (
+                        <span className="text-amber-800 font-semibold"> — Nota: il corriere classifica questo civico come residenziale e potrebbe applicare il supplemento consegna privato.</span>
+                      )}
+                    </div>
+                  )}
+                  {addrCheck.messages?.map((m, idx) => <div key={idx}>• {m}</div>)}
+                </div>
+              ) : (
+                <div className="border rounded-sm p-3.5 text-xs bg-slate-50 border-slate-200 text-slate-700 flex items-center justify-between flex-wrap gap-2">
+                  <div>
+                    <b>Verifica Indirizzo {addrCheck.carrier_label || "Corriere"}:</b> CAP e località destinatario validati (<b>{recipient.postal_code} {recipient.city}</b>). La classificazione automatica civico privato/azienda non è restituita dal database {addrCheck.carrier_label || "corriere"} su questa tratta.
+                  </div>
+                </div>
+              )
             )}
           </div>
         )}
