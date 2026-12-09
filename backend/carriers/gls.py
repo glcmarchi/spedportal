@@ -580,7 +580,7 @@ async def _try_gls_api_quotation(
                         "base_charge": round(nolo if nolo > 0 else imponibile - surch_tot, 2),
                         "surcharges": surch_tot,
                         "surcharge_list": surcharges,
-                        "from_api": True,
+                        "rate_source": "api",
                     }
     except Exception as e:
         logger.info("GLS API Quotation fallback al listino: %s", e)
@@ -655,6 +655,7 @@ class GLSProvider(CarrierProvider):
                         "currency": "EUR",
                         "transit_days": transit_days,
                         "commit_hint": hint,
+                        "rate_source": "api",
                     }
                 ]
 
@@ -682,6 +683,7 @@ class GLSProvider(CarrierProvider):
                 "currency": "EUR",
                 "transit_days": calc["transit_days"],
                 "commit_hint": hint,
+                "rate_source": "rate_card",
             }
         ]
 
@@ -806,7 +808,6 @@ class GLSProvider(CarrierProvider):
                 logger.error("GLS AddParcel HTTP %s: %s", resp.status_code, resp.text[:700])
                 raise RuntimeError(f"GLS WebService error (HTTP {resp.status_code})")
 
-            logger.info("GLS AddParcel raw response: %s", resp.text[:900])
             res_root = _extract_soap_inner_xml(resp.text, "AddParcelResult")
             if res_root is None:
                 raise RuntimeError(f"Risposta GLS AddParcel non riconosciuta: {resp.text[:300]}")
@@ -1062,12 +1063,18 @@ class GLSProvider(CarrierProvider):
                 )
                 if resp.status_code != 200:
                     return {"supported": False}
-                raw = resp.text
-                low = raw.lower()
-                is_ok = ("ok" in low or "instradat" in low) and ("non conforme" not in low and "non trov" not in low and "scart" not in low)
+                inner = _extract_soap_inner_xml(resp.text, "CheckAddressResult")
+                if inner is None:
+                    return {"supported": False}
+                full_txt = " ".join((el.text or "").strip() for el in inner.iter() if el.text).strip()
+                low = full_txt.lower()
+                if not full_txt or "non abilitat" in low or "login non avvenuto" in low:
+                    return {"supported": False}
+                has_error = any(k in low for k in ("non conforme", "non trov", "scart", "errore", "inesistente"))
+                is_ok = not has_error
                 msgs = []
                 if not is_ok:
-                    msgs.append("L'indirizzo potrebbe generare un'etichetta GLS CHECK in sede se via o civico non coincidono con lo stradario GLS.")
+                    msgs.append("L'indirizzo non coincide pienamente con lo stradario GLS: l'etichetta verrà emessa come GLS CHECK per verifica in sede.")
                 return {
                     "supported": True,
                     "resolved": is_ok,
