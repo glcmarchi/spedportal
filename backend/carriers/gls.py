@@ -406,6 +406,25 @@ def _merge_pdfs_base64(pdf_b64_list: List[str]) -> str:
     return base64.b64encode(buf.getvalue()).decode()
 
 
+def _extract_soap_inner_xml(soap_text: str, result_tag_suffix: str) -> Optional[ET.Element]:
+    """
+    Estrae il payload XML restituito da un WebService .asmx di GLS Italy,
+    gestendo sia il caso in cui <AddParcelResult> contenga testo XML escaped
+    sia il caso in cui contenga direttamente i nodi XML figli.
+    """
+    root = ET.fromstring(soap_text)
+    for elem in root.iter():
+        if elem.tag.endswith(result_tag_suffix):
+            if len(elem) > 0:
+                return elem
+            txt = (elem.text or "").strip()
+            if txt:
+                if txt.startswith("<"):
+                    return ET.fromstring(txt)
+                return ET.fromstring(f"<Root>{_xml_escape(txt)}</Root>")
+    return None
+
+
 def is_gls_configured() -> bool:
     return True
 
@@ -418,10 +437,6 @@ async def _try_gls_api_quotation(
     cod_amount: float = 0.0,
     saturday_delivery: bool = False,
 ) -> Optional[Dict[str, Any]]:
-    """
-    Capitolo 7 MU.162: interroga RequestQuotation -> GetQuotation su GLS Italy.
-    Restituisce None se il contratto non ha il preventivo XML abilitato o in caso di timeout.
-    """
     sede = (creds.get("sede") or "").strip().upper()
     codice_cliente = (creds.get("customer_code") or "").strip()
     password = (creds.get("password") or "").strip()
@@ -444,34 +459,36 @@ async def _try_gls_api_quotation(
     ins_tag = f"<Assicurazione>{_fmt_gls_decimal(insured_value, 2)}</Assicurazione>" if insured_value > 0 else ""
     spr_tag = f"<ServiziAccessori>{sprinter}</ServiziAccessori>" if sprinter else ""
 
-    info_xml = f"""<Info>
-  <SedeGls>{_xml_escape(sede)}</SedeGls>
-  <CodiceClienteGls>{_xml_escape(codice_cliente)}</CodiceClienteGls>
-  <PasswordClienteGls>{_xml_escape(password)}</PasswordClienteGls>
-  <Quotation>
-    <CodiceContrattoGls>{_xml_escape(codice_contratto)}</CodiceContrattoGls>
-    <RagioneSociale>{_xml_escape((recipient.get("company_name") or "DESTINATARIO")[:35])}</RagioneSociale>
-    <Indirizzo>{_xml_escape((recipient.get("address") or "")[:35])}</Indirizzo>
-    <Localita>{_xml_escape((recipient.get("city") or "")[:30])}</Localita>
-    <Zipcode>{_xml_escape((recipient.get("postal_code") or "")[:5])}</Zipcode>
-    <Provincia>{_xml_escape((recipient.get("province") or "")[:2].upper())}</Provincia>
-    <Colli>{len(parcels)}</Colli>
-    <PesoReale>{_fmt_gls_decimal(total_w, 1)}</PesoReale>
-    <MisureColli>{misure_str}</MisureColli>
-    {cod_tag}
-    <TipoPorto>F</TipoPorto>
-    {ins_tag}
-    <TipoCollo>0</TipoCollo>
-    {spr_tag}
-    <Consenso>1</Consenso>
-  </Quotation>
-</Info>"""
+    info_xml = (
+        f"<Info>"
+        f"<SedeGls>{_xml_escape(sede)}</SedeGls>"
+        f"<CodiceClienteGls>{_xml_escape(codice_cliente)}</CodiceClienteGls>"
+        f"<PasswordClienteGls>{_xml_escape(password)}</PasswordClienteGls>"
+        f"<Quotation>"
+        f"<CodiceContrattoGls>{_xml_escape(codice_contratto)}</CodiceContrattoGls>"
+        f"<RagioneSociale>{_xml_escape((recipient.get('company_name') or 'DESTINATARIO')[:35])}</RagioneSociale>"
+        f"<Indirizzo>{_xml_escape((recipient.get('address') or '')[:35])}</Indirizzo>"
+        f"<Localita>{_xml_escape((recipient.get('city') or '')[:30])}</Localita>"
+        f"<Zipcode>{_xml_escape((recipient.get('postal_code') or '')[:5])}</Zipcode>"
+        f"<Provincia>{_xml_escape((recipient.get('province') or '')[:2].upper())}</Provincia>"
+        f"<Colli>{len(parcels)}</Colli>"
+        f"<PesoReale>{_fmt_gls_decimal(total_w, 1)}</PesoReale>"
+        f"<MisureColli>{misure_str}</MisureColli>"
+        f"{cod_tag}"
+        f"<TipoPorto>F</TipoPorto>"
+        f"{ins_tag}"
+        f"<TipoCollo>0</TipoCollo>"
+        f"{spr_tag}"
+        f"<Consenso>1</Consenso>"
+        f"</Quotation>"
+        f"</Info>"
+    )
 
     req_soap = f"""<?xml version="1.0" encoding="utf-8"?>
 <soap:Envelope xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
   <soap:Body>
     <RequestQuotation xmlns="https://labelservice.gls-italy.com/">
-      <XMLInfoQuotation><![CDATA[{info_xml}]]></XMLInfoQuotation>
+      <XMLInfoQuotation>{_xml_escape(info_xml)}</XMLInfoQuotation>
     </RequestQuotation>
   </soap:Body>
 </soap:Envelope>"""
@@ -488,29 +505,33 @@ async def _try_gls_api_quotation(
             )
             if r1.status_code != 200:
                 return None
-            root1 = ET.fromstring(r1.text)
+            res1 = _extract_soap_inner_xml(r1.text, "RequestQuotationResult")
+            if res1 is None:
+                return None
             token_val = ""
-            for el in root1.iter():
+            for el in res1.iter():
                 if el.tag.endswith("Token") and el.text:
                     token_val = el.text.strip()
                     break
             if not token_val:
                 return None
 
-            get_info = f"""<Info>
-  <SedeGls>{_xml_escape(sede)}</SedeGls>
-  <CodiceClienteGls>{_xml_escape(codice_cliente)}</CodiceClienteGls>
-  <PasswordClienteGls>{_xml_escape(password)}</PasswordClienteGls>
-</Info>
-<Request>
-  <CodiceRichiesta>{_xml_escape(token_val)}</CodiceRichiesta>
-</Request>"""
+            get_info = (
+                f"<Info>"
+                f"<SedeGls>{_xml_escape(sede)}</SedeGls>"
+                f"<CodiceClienteGls>{_xml_escape(codice_cliente)}</CodiceClienteGls>"
+                f"<PasswordClienteGls>{_xml_escape(password)}</PasswordClienteGls>"
+                f"</Info>"
+                f"<Request>"
+                f"<CodiceRichiesta>{_xml_escape(token_val)}</CodiceRichiesta>"
+                f"</Request>"
+            )
 
             get_soap = f"""<?xml version="1.0" encoding="utf-8"?>
 <soap:Envelope xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
   <soap:Body>
     <GetQuotation xmlns="https://labelservice.gls-italy.com/">
-      <XMLGetQuotation><![CDATA[{get_info}]]></XMLGetQuotation>
+      <XMLGetQuotation>{_xml_escape(get_info)}</XMLGetQuotation>
     </GetQuotation>
   </soap:Body>
 </soap:Envelope>"""
@@ -527,14 +548,16 @@ async def _try_gls_api_quotation(
                 )
                 if r2.status_code != 200:
                     continue
-                root2 = ET.fromstring(r2.text)
+                res2 = _extract_soap_inner_xml(r2.text, "GetQuotationResult")
+                if res2 is None:
+                    continue
                 nolo = 0.0
                 imponibile = 0.0
                 assic = 0.0
                 assegno = 0.0
                 diritto_fisso = 0.0
                 sprinters = 0.0
-                for el in root2.iter():
+                for el in res2.iter():
                     tag = el.tag.split("}")[-1]
                     txt = (el.text or "").replace(",", ".").strip()
                     if not txt:
@@ -629,7 +652,6 @@ class GLSProvider(CarrierProvider):
             else f"Consegna isole 48/72h ({zone_label})"
         )
 
-        # 1. Tenta rating dinamico WebService GLS se credenziali presenti
         if carrier_values:
             api_quote = await _try_gls_api_quotation(
                 creds=carrier_values,
@@ -654,7 +676,6 @@ class GLSProvider(CarrierProvider):
                     }
                 ]
 
-        # 2. Fallback automatico sul Listino Costi Contrattuale salvato
         calc = calculate_gls_cost_from_rate_card(
             rate_card=rate_card,
             recipient=recipient,
@@ -721,7 +742,6 @@ class GLSProvider(CarrierProvider):
         bda_ref = uuid.uuid4().hex[:10].upper()
         base_prog = int(datetime.now(timezone.utc).strftime("%H%M%S")) * 100
 
-        # Manuale MU.162 pag. 12: per N colli ripetere N volte il tag <Parcel> con <Colli>1</Colli>
         parcel_xml_blocks = []
         for idx, p in enumerate(parcels, start=1):
             w_kg = max(0.1, float(p.get("weight", 0.5)))
@@ -741,37 +761,37 @@ class GLSProvider(CarrierProvider):
             note_str = (goods_description or "")[:40]
             prog_num = base_prog + idx
 
-            parcel_xml_blocks.append(f"""
-            <Parcel>
-              <CodiceContrattoGls>{_xml_escape(codice_contratto)}</CodiceContrattoGls>
-              <RagioneSociale>{_xml_escape((recipient.get("company_name") or "")[:35])}</RagioneSociale>
-              <Indirizzo>{_xml_escape((recipient.get("address") or "")[:35])}</Indirizzo>
-              <Localita>{_xml_escape((recipient.get("city") or "")[:30])}</Localita>
-              <Zipcode>{_xml_escape((recipient.get("postal_code") or "")[:5])}</Zipcode>
-              <Provincia>{_xml_escape((recipient.get("province") or "")[:2].upper())}</Provincia>
-              <Bda>{_xml_escape(bda_ref)}</Bda>
-              <Colli>1</Colli>
-              <Incoterm>0</Incoterm>
-              <PesoReale>{_fmt_gls_decimal(w_kg, 1)}</PesoReale>
-              {cod_tag}
-              <NoteSpedizione>{_xml_escape(note_str)}</NoteSpedizione>
-              <TipoPorto>F</TipoPorto>
-              {ins_tag}
-              <PesoVolume>{_fmt_gls_decimal(vol_w, 1)}</PesoVolume>
-              <RiferimentoCliente>{_xml_escape(bda_ref)}</RiferimentoCliente>
-              <TipoCollo>0</TipoCollo>
-              <Email>{_xml_escape((recipient.get("email") or "")[:70])}</Email>
-              <Cellulare1>{_xml_escape((recipient.get("phone") or "")[:20])}</Cellulare1>
-              {sprinter_tag}
-              <GeneraPdf>4</GeneraPdf>
-              <FormatoPdf>A6</FormatoPdf>
-              <ContatoreProgressivo>{prog_num}</ContatoreProgressivo>
-              <TipoSpedizione>N</TipoSpedizione>
-              <PersonaRiferimento>{_xml_escape((recipient.get("reference") or "")[:50])}</PersonaRiferimento>
-              <TelefonoDestinatario>{_xml_escape((recipient.get("phone") or "")[:16])}</TelefonoDestinatario>
-              <TelefonoMittente>{_xml_escape((sender.get("phone") or "")[:16])}</TelefonoMittente>
-            </Parcel>
-            """)
+            parcel_xml_blocks.append(
+                f"<Parcel>"
+                f"<CodiceContrattoGls>{_xml_escape(codice_contratto)}</CodiceContrattoGls>"
+                f"<RagioneSociale>{_xml_escape((recipient.get('company_name') or '')[:35])}</RagioneSociale>"
+                f"<Indirizzo>{_xml_escape((recipient.get('address') or '')[:35])}</Indirizzo>"
+                f"<Localita>{_xml_escape((recipient.get('city') or '')[:30])}</Localita>"
+                f"<Zipcode>{_xml_escape((recipient.get('postal_code') or '')[:5])}</Zipcode>"
+                f"<Provincia>{_xml_escape((recipient.get('province') or '')[:2].upper())}</Provincia>"
+                f"<Bda>{_xml_escape(bda_ref)}</Bda>"
+                f"<Colli>1</Colli>"
+                f"<Incoterm>0</Incoterm>"
+                f"<PesoReale>{_fmt_gls_decimal(w_kg, 1)}</PesoReale>"
+                f"{cod_tag}"
+                f"<NoteSpedizione>{_xml_escape(note_str)}</NoteSpedizione>"
+                f"<TipoPorto>F</TipoPorto>"
+                f"{ins_tag}"
+                f"<PesoVolume>{_fmt_gls_decimal(vol_w, 1)}</PesoVolume>"
+                f"<RiferimentoCliente>{_xml_escape(bda_ref)}</RiferimentoCliente>"
+                f"<TipoCollo>0</TipoCollo>"
+                f"<Email>{_xml_escape((recipient.get('email') or '')[:70])}</Email>"
+                f"<Cellulare1>{_xml_escape((recipient.get('phone') or '')[:20])}</Cellulare1>"
+                f"{sprinter_tag}"
+                f"<GeneraPdf>4</GeneraPdf>"
+                f"<FormatoPdf>A6</FormatoPdf>"
+                f"<ContatoreProgressivo>{prog_num}</ContatoreProgressivo>"
+                f"<TipoSpedizione>N</TipoSpedizione>"
+                f"<PersonaRiferimento>{_xml_escape((recipient.get('reference') or '')[:50])}</PersonaRiferimento>"
+                f"<TelefonoDestinatario>{_xml_escape((recipient.get('phone') or '')[:16])}</TelefonoDestinatario>"
+                f"<TelefonoMittente>{_xml_escape((sender.get('phone') or '')[:16])}</TelefonoMittente>"
+                f"</Parcel>"
+            )
 
         info_xml = (
             f"<Info>"
@@ -786,7 +806,7 @@ class GLSProvider(CarrierProvider):
 <soap:Envelope xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
   <soap:Body>
     <AddParcel xmlns="https://labelservice.gls-italy.com/">
-      <XMLInfoParcel><![CDATA[{info_xml}]]></XMLInfoParcel>
+      <XMLInfoParcel>{_xml_escape(info_xml)}</XMLInfoParcel>
     </AddParcel>
   </soap:Body>
 </soap:Envelope>"""
@@ -804,30 +824,40 @@ class GLSProvider(CarrierProvider):
                 logger.error("GLS AddParcel HTTP %s: %s", resp.status_code, resp.text[:700])
                 raise RuntimeError(f"GLS WebService error (HTTP {resp.status_code})")
 
-            root = ET.fromstring(resp.text)
-            result_xml_str = ""
-            for elem in root.iter():
-                if elem.tag.endswith("AddParcelResult") and elem.text:
-                    result_xml_str = elem.text
-                    break
+            logger.info("GLS AddParcel raw response: %s", resp.text[:900])
+            res_root = _extract_soap_inner_xml(resp.text, "AddParcelResult")
+            if res_root is None:
+                raise RuntimeError(f"Risposta GLS AddParcel non riconosciuta: {resp.text[:300]}")
 
-            if not result_xml_str:
-                raise RuntimeError("Risposta GLS AddParcel vuota")
-
-            res_root = ET.fromstring(result_xml_str)
-            err_node = res_root.find(".//DescrizioneErrore")
-            if err_node is not None and err_node.text and err_node.text.strip().upper() not in ("OK", "NESSUN ERRORE"):
-                raise RuntimeError(f"GLS: {err_node.text.strip()}")
+            for err_node in res_root.iter():
+                if err_node.tag.endswith("DescrizioneErrore") and err_node.text:
+                    err_txt = err_node.text.strip()
+                    if err_txt and err_txt.upper() not in ("OK", "NESSUN ERRORE"):
+                        raise RuntimeError(f"GLS: {err_txt}")
 
             num_sped = ""
             sigla_mitt = sede
             pdf_b64_list: List[str] = []
-            for parcel_node in res_root.findall(".//Parcel"):
-                ns = (parcel_node.findtext("NumeroSpedizione") or "").strip()
-                sm = (parcel_node.findtext("SiglaMittente") or "").strip().upper()
-                pl = (parcel_node.findtext("PdfLabel") or "").strip()
-                note_err = (parcel_node.findtext("NoteSpedizione") or "").strip()
-                if not ns and "Dati non accettabili" in note_err:
+            for parcel_node in res_root.iter():
+                if not parcel_node.tag.endswith("Parcel"):
+                    continue
+                ns = ""
+                sm = ""
+                pl = ""
+                note_err = ""
+                for child in parcel_node:
+                    ctag = child.tag.split("}")[-1]
+                    cval = (child.text or "").strip()
+                    if ctag == "NumeroSpedizione":
+                        ns = cval
+                    elif ctag == "SiglaMittente":
+                        sm = cval.upper()
+                    elif ctag == "PdfLabel":
+                        pl = cval
+                    elif ctag == "NoteSpedizione":
+                        note_err = cval
+
+                if not ns and note_err:
                     raise RuntimeError(f"GLS: {note_err}")
                 if ns and not num_sped:
                     num_sped = ns
@@ -856,7 +886,6 @@ class GLSProvider(CarrierProvider):
         tracking_numbers: List[str],
         carrier_values: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Manuale MU.162 par. 4.3: consolida le spedizioni GLS tramite CloseWorkDayByShipmentNumber."""
         creds = carrier_values or {}
         sede = (creds.get("sede") or "").strip().upper()
         codice_cliente = (creds.get("customer_code") or "").strip()
@@ -886,7 +915,7 @@ class GLSProvider(CarrierProvider):
 <soap:Envelope xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
   <soap:Body>
     <CloseWorkDayByShipmentNumber xmlns="https://labelservice.gls-italy.com/">
-      <XMLCloseWorkDay><![CDATA[{info_xml}]]></XMLCloseWorkDay>
+      <XMLCloseWorkDay>{_xml_escape(info_xml)}</XMLCloseWorkDay>
     </CloseWorkDayByShipmentNumber>
   </soap:Body>
 </soap:Envelope>"""
@@ -1013,7 +1042,6 @@ class GLSProvider(CarrierProvider):
         address: Dict[str, Any],
         carrier_values: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Verifica indirizzo su stradario ufficiale GLS Italy (wscheckaddress.asmx)."""
         cc = (address.get("country") or "IT").strip().upper()
         if cc != "IT":
             return {"supported": False}
