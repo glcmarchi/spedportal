@@ -9,7 +9,7 @@ import { Button } from "@/components/ui/button";
 import { toast } from "sonner";
 import {
   Package, Truck, AddressBook, Cube, ClipboardText, Receipt,
-  Lifebuoy, Users, CurrencyEur, Megaphone, SignOut, List, X, House, Key, Lightning, LockKey,
+  Lifebuoy, Users, CurrencyEur, Megaphone, SignOut, List, X, House, Key, Lightning, LockKey, Sliders,
 } from "@phosphor-icons/react";
 
 const NavItem = ({ to, icon: Icon, label, end, onClick }) => (
@@ -71,6 +71,7 @@ export default function Layout({ children }) {
     { to: "/admin/users", icon: Users, label: "Sub-Clienti & Contabilità", ok: show("sub_clients") },
     { to: "/admin/rates", icon: CurrencyEur, label: "Margini Clienti", ok: show("rate_tables") },
     { to: "/admin/carriers", icon: Key, label: "I Miei Corrieri", ok: !!user?.can_manage_own_carriers },
+    { to: "/admin/preferences", icon: Sliders, label: "Le Mie Preferenze", ok: isReseller },
     { to: "/admin/broadcasts", icon: Megaphone, label: "Comunicazioni", ok: show("broadcasts") },
   ].filter((x) => x.ok);
 
