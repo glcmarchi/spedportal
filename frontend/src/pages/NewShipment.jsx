@@ -465,14 +465,14 @@ export default function NewShipment() {
     setChosen(q);
     setIdempotencyKey(createIdempotencyKey());
     setAddrCheck(null);
-    if (q.carrier_id === "tnt") {
+    if (q.carrier_id === "tnt" || q.carrier_id === "ups") {
       setCheckingAddr(true);
       try {
         const r = await api.post("/shipments/validate-address", {
           carrier_id: q.carrier_id,
           address: recipient,
         });
-        setAddrCheck(r.data);
+        setAddrCheck({ ...r.data, carrier_label: q.carrier_id === "ups" ? "UPS" : "FedEx" });
       } catch {
         setAddrCheck(null);
       } finally {
@@ -567,6 +567,7 @@ export default function NewShipment() {
       setStep(5);
       toast.success("Spedizione creata!");
     } catch (err) {
+      setIdempotencyKey(createIdempotencyKey());
       toast.error(err?.response?.data?.detail || "Errore creazione");
     } finally {
       setLoading(false);
@@ -1269,20 +1270,20 @@ export default function NewShipment() {
 
             {checkingAddr && (
               <div className="text-xs text-slate-500 bg-slate-50 border border-slate-200 rounded-sm p-3">
-                Verifica indirizzo destinatario su database FedEx in corso…
+                Verifica indirizzo destinatario su database corriere in corso…
               </div>
             )}
             {addrCheck && addrCheck.supported && (
               <div className={`border rounded-sm p-3.5 text-xs space-y-1 ${addrCheck.resolved ? "bg-blue-50/60 border-blue-200 text-blue-900" : "bg-amber-50 border-amber-300 text-amber-900"}`}>
                 <div className="font-bold flex items-center gap-1.5">
                   <Warning size={15} weight="fill" />
-                  Verifica Indirizzo FedEx: {addrCheck.resolved ? "Indirizzo Riconosciuto" : "Indirizzo da verificare"}
+                  Verifica Indirizzo {addrCheck.carrier_label || "Corriere"}: {addrCheck.resolved ? "Indirizzo Riconosciuto" : "Indirizzo da verificare"}
                 </div>
                 {addrCheck.classification && addrCheck.classification !== "UNKNOWN" && (
                   <div>
                     Tipologia rilevata: <b>{addrCheck.classification === "RESIDENTIAL" ? "RESIDENZIALE (Privato)" : "AZIENDA / COMMERCIALE"}</b>
                     {addrCheck.is_residential && !services.residential_delivery && (
-                      <span className="text-amber-800 font-semibold"> — Nota: FedEx classifica questo civico come residenziale e potrebbe applicare il supplemento consegna privato.</span>
+                      <span className="text-amber-800 font-semibold"> — Nota: il corriere classifica questo civico come residenziale e potrebbe applicare il supplemento consegna privato.</span>
                     )}
                   </div>
                 )}
