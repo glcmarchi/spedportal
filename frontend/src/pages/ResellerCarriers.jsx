@@ -1,11 +1,13 @@
 import React, { useEffect, useState } from "react";
 import { api } from "@/lib/api";
+import { useAuth } from "@/lib/auth";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { toast } from "sonner";
-import { Key, CheckCircle, ShieldCheck, Lock, Table, UploadSimple, Plus, Trash } from "@phosphor-icons/react";
+import { Key, CheckCircle, ShieldCheck, Lock, Table, UploadSimple, Plus, Trash, Truck, FloppyDisk } from "@phosphor-icons/react";
 
 const EMPTY_GLS_RATE_CARD = {
   volumetric_kg_per_mc: 250,
@@ -24,9 +26,11 @@ const EMPTY_GLS_RATE_CARD = {
   residential_fixed: 0,
   saturday_fixed: 0,
   neutral_fixed: 0,
+  pickup_fixed: 0,
 };
 
 export default function ResellerCarriers() {
+  const { refresh } = useAuth();
   const [carriers, setCarriers] = useState([]);
   const [fee, setFee] = useState(0);
   const [drafts, setDrafts] = useState({});
@@ -34,6 +38,16 @@ export default function ResellerCarriers() {
   const [glsCardOpen, setGlsCardOpen] = useState(false);
   const [glsCardDraft, setGlsCardDraft] = useState(EMPTY_GLS_RATE_CARD);
   const [savingGlsCard, setSavingGlsCard] = useState(false);
+
+  const [pickupRule, setPickupRule] = useState({
+    auto_pickup_mode: "manual",
+    default_pickup_ready: "10:00",
+    default_pickup_close: "18:00",
+    address: "",
+    postal_code: "",
+    city: "",
+  });
+  const [savingPickupRule, setSavingPickupRule] = useState(false);
 
   const load = () => {
     api.get("/reseller/carriers").then(r => {
@@ -53,9 +67,41 @@ export default function ResellerCarriers() {
       });
       setDrafts(d);
     }).catch(() => toast.error("Errore caricamento corrieri"));
+
+    api.get("/reseller/profile").then(r => {
+      const d = r.data || {};
+      setPickupRule({
+        auto_pickup_mode: d.auto_pickup_mode || "manual",
+        default_pickup_ready: d.default_pickup_ready || "10:00",
+        default_pickup_close: d.default_pickup_close || "18:00",
+        address: d.address || "",
+        postal_code: d.postal_code || "",
+        city: d.city || "",
+      });
+    }).catch(() => {});
   };
 
   useEffect(() => { load(); }, []);
+
+  const savePickupSettings = async () => {
+    setSavingPickupRule(true);
+    try {
+      await api.patch("/reseller/profile", {
+        auto_pickup_mode: pickupRule.auto_pickup_mode,
+        default_pickup_ready: pickupRule.default_pickup_ready,
+        default_pickup_close: pickupRule.default_pickup_close,
+        address: pickupRule.address,
+        postal_code: pickupRule.postal_code,
+        city: pickupRule.city,
+      });
+      await refresh();
+      toast.success("Regola ritiro automatico salvata!");
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || "Errore salvataggio regola ritiro");
+    } finally {
+      setSavingPickupRule(false);
+    }
+  };
 
   const save = async (c) => {
     try {
@@ -159,6 +205,108 @@ export default function ResellerCarriers() {
         </p>
       </div>
 
+      {/* AUTOMAZIONE RITIRO CORRIERE (PICKUP) IN PREVENTIVO */}
+      <div className="bg-white border-2 border-slate-200 rounded-sm p-5 space-y-4">
+        <div className="flex items-start justify-between gap-2 flex-wrap border-b border-slate-100 pb-3">
+          <div className="flex items-center gap-2">
+            <Truck size={20} weight="fill" className="text-orange-600 shrink-0" />
+            <div>
+              <div className="font-black text-base text-slate-900" style={{ fontFamily: "Chivo" }}>
+                Automazione Ritiro Corriere (Pickup) in Preventivo
+              </div>
+              <div className="text-xs text-slate-500">
+                Scegli se attivare automaticamente la richiesta di ritiro già nel preventivatore per includerne l&apos;eventuale costo e prenotarlo alla creazione dell&apos;etichetta.
+              </div>
+            </div>
+          </div>
+          <Button
+            type="button"
+            disabled={savingPickupRule}
+            onClick={savePickupSettings}
+            className="bg-orange-600 hover:bg-orange-700 rounded-sm h-9 text-xs font-bold shrink-0"
+          >
+            <FloppyDisk size={14} weight="fill" className="mr-1.5" />
+            {savingPickupRule ? "Salvataggio…" : "Salva Regola Ritiro"}
+          </Button>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-12 gap-4">
+          <div className="md:col-span-6">
+            <Label className="label-caps">Modalità Prenotazione Ritiro</Label>
+            <Select
+              value={pickupRule.auto_pickup_mode}
+              onValueChange={(v) => setPickupRule((p) => ({ ...p, auto_pickup_mode: v }))}
+            >
+              <SelectTrigger className="mt-1 rounded-sm h-9 text-xs bg-white">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="manual">Manuale (prenota solo dopo aver creato l&apos;etichetta)</SelectItem>
+                <SelectItem value="external_sender">Automatico solo per mittenti diversi dalla sede agenzia</SelectItem>
+                <SelectItem value="always">Automatico per tutte le spedizioni</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+
+          <div className="md:col-span-3">
+            <Label className="label-caps">Fascia Ritiro Dalle</Label>
+            <Input
+              type="time"
+              value={pickupRule.default_pickup_ready}
+              onChange={(e) => setPickupRule((p) => ({ ...p, default_pickup_ready: e.target.value }))}
+              className="mt-1 rounded-sm h-9 text-xs"
+            />
+          </div>
+
+          <div className="md:col-span-3">
+            <Label className="label-caps">Fascia Ritiro Alle</Label>
+            <Input
+              type="time"
+              value={pickupRule.default_pickup_close}
+              onChange={(e) => setPickupRule((p) => ({ ...p, default_pickup_close: e.target.value }))}
+              className="mt-1 rounded-sm h-9 text-xs"
+            />
+          </div>
+
+          {pickupRule.auto_pickup_mode === "external_sender" && (
+            <div className="md:col-span-12 bg-amber-50/70 border border-amber-200 rounded-sm p-3 space-y-2.5">
+              <div className="text-xs text-amber-950 font-semibold">
+                Indirizzo Sede Agenzia di Riferimento (se il mittente della spedizione differisce da questo indirizzo, il ritiro viene attivato automaticamente):
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+                <div className="sm:col-span-6">
+                  <Label className="label-caps text-[10px]">Via e Civico Sede</Label>
+                  <Input
+                    value={pickupRule.address}
+                    onChange={(e) => setPickupRule((p) => ({ ...p, address: e.target.value }))}
+                    placeholder="es. Via Dante 10"
+                    className="mt-1 rounded-sm h-8 text-xs bg-white"
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <Label className="label-caps text-[10px]">CAP Sede</Label>
+                  <Input
+                    value={pickupRule.postal_code}
+                    onChange={(e) => setPickupRule((p) => ({ ...p, postal_code: e.target.value }))}
+                    placeholder="20121"
+                    className="mt-1 rounded-sm h-8 text-xs bg-white"
+                  />
+                </div>
+                <div className="sm:col-span-4">
+                  <Label className="label-caps text-[10px]">Città Sede</Label>
+                  <Input
+                    value={pickupRule.city}
+                    onChange={(e) => setPickupRule((p) => ({ ...p, city: e.target.value }))}
+                    placeholder="Milano"
+                    className="mt-1 rounded-sm h-8 text-xs bg-white"
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         {carriers.map(c => {
           const own = c.own_config || {};
@@ -246,7 +394,7 @@ export default function ResellerCarriers() {
                 </>
               ) : (
                 <div className="text-xs text-slate-500">
-                  Questo corriere utilizza automaticamente il contratto centrale fornito dall'amministratore.
+                  Questo corriere utilizza automaticamente il contratto centrale fornito dall&apos;amministratore.
                 </div>
               )}
             </div>
@@ -444,6 +592,17 @@ export default function ResellerCarriers() {
                       min="0"
                       value={glsCardDraft.saturday_fixed ?? 0}
                       onChange={(e) => setGlsCardDraft({ ...glsCardDraft, saturday_fixed: parseFloat(e.target.value) || 0 })}
+                      className="mt-1 h-8 rounded-sm bg-white font-mono text-xs"
+                    />
+                  </div>
+                  <div className="col-span-2">
+                    <Label className="label-caps text-[10px]">Costo Ritiro a Domicilio (€, 0 se incluso)</Label>
+                    <Input
+                      type="number"
+                      step="0.5"
+                      min="0"
+                      value={glsCardDraft.pickup_fixed ?? 0}
+                      onChange={(e) => setGlsCardDraft({ ...glsCardDraft, pickup_fixed: parseFloat(e.target.value) || 0 })}
                       className="mt-1 h-8 rounded-sm bg-white font-mono text-xs"
                     />
                   </div>
