@@ -9,8 +9,7 @@ import { toast } from "sonner";
 import { Sliders, Truck, Buildings, FloppyDisk } from "@phosphor-icons/react";
 
 export default function ResellerPreferences() {
-  const { refresh } = useAuth();
-  const [loading, setLoading] = useState(true);
+  const { user, refresh } = useAuth();
   const [saving, setSaving] = useState(false);
 
   const [form, setForm] = useState({
@@ -28,6 +27,22 @@ export default function ResellerPreferences() {
   });
 
   useEffect(() => {
+    if (!user) return;
+    const ag = user.agency_address || user.reseller_address || {};
+    setForm((prev) => ({
+      ...prev,
+      company_name: ag.company_name || user.reseller_name || user.company_name || "",
+      phone: ag.phone || user.phone || "",
+      address: ag.address || "",
+      postal_code: ag.postal_code || "",
+      city: ag.city || "",
+      province: ag.province || "",
+      country: ag.country || "IT",
+      auto_pickup_mode: user.auto_pickup_mode || "manual",
+      default_pickup_ready: user.default_pickup_ready || "10:00",
+      default_pickup_close: user.default_pickup_close || "18:00",
+    }));
+
     api.get("/reseller/profile")
       .then((r) => {
         const d = r.data || {};
@@ -45,9 +60,8 @@ export default function ResellerPreferences() {
           default_pickup_close: d.default_pickup_close || "18:00",
         });
       })
-      .catch(() => toast.error("Errore caricamento preferenze agenzia"))
-      .finally(() => setLoading(false));
-  }, []);
+      .catch(() => {});
+  }, [user]);
 
   const setField = (k) => (e) => setForm((prev) => ({ ...prev, [k]: e.target.value }));
 
@@ -64,10 +78,6 @@ export default function ResellerPreferences() {
       setSaving(false);
     }
   };
-
-  if (loading) {
-    return <div className="p-8 text-sm text-slate-500">Caricamento preferenze…</div>;
-  }
 
   return (
     <div className="space-y-6">
