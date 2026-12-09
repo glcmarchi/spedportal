@@ -4,7 +4,7 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
-import os, io, uuid, logging, random, string, hashlib, base64
+import os, io, uuid, logging, random, string, hashlib, base64, asyncio
 from pathlib import Path
 from pydantic import BaseModel, EmailStr, Field
 from typing import List, Optional, Dict, Any
@@ -298,6 +298,27 @@ class OptionalServices(BaseModel):
     cod_amount: float = 0
     saturday_delivery: bool = False
     residential_delivery: bool = False
+    pickup_requested: bool = False
+    pickup_date: Optional[str] = ""
+    pickup_ready_time: Optional[str] = "10:00"
+    pickup_close_time: Optional[str] = "18:00"
+    pickup_remarks: Optional[str] = ""
+
+class PickupPointInfo(BaseModel):
+    id: str
+    carrier_id: str
+    carrier_name: str
+    type: Optional[str] = ""
+    name: str
+    address: str
+    postal_code: str
+    city: str
+    province: Optional[str] = ""
+    country: str = "IT"
+    hours: Optional[str] = ""
+    distance_km: Optional[float] = None
+    lat: Optional[float] = None
+    lng: Optional[float] = None
 
 class CustomsDocs(BaseModel):
     required: bool = False
@@ -320,6 +341,7 @@ class QuoteRequest(BaseModel):
     goods_description: str = ""
     customs: CustomsDocs = CustomsDocs()
     services: OptionalServices = OptionalServices()
+    pickup_point: Optional[PickupPointInfo] = None
 
 class CreateShipmentInput(BaseModel):
     quote: QuoteRequest
@@ -333,6 +355,11 @@ class CreateShipmentInput(BaseModel):
 class ValidateAddressInput(BaseModel):
     carrier_id: str
     address: Address
+
+class SearchLocationsInput(BaseModel):
+    address: Address
+    carrier_id: Optional[str] = None
+    radius_km: int = 15
 
 class PickupRequestInput(BaseModel):
     pickup_date: str
@@ -473,6 +500,9 @@ async def me(user=Depends(get_current_user)):
         }
         user["allow_ddp"] = True
         user["can_manage_own_carriers"] = True
+        user["auto_pickup_mode"] = "manual"
+        user["default_pickup_ready"] = "10:00"
+        user["default_pickup_close"] = "18:00"
     elif rid:
         res = await db.resellers.find_one({"id": rid}, {"_id": 0})
         res_billing = (res or {}).get("billing_type", "prepaid")
@@ -489,6 +519,17 @@ async def me(user=Depends(get_current_user)):
         user["reseller_slug"] = (res or {}).get("slug", "")
         user["reseller_plan"] = (res or {}).get("plan", "basic")
         user["reseller_billing_type"] = res_billing
+        user["auto_pickup_mode"] = (res or {}).get("auto_pickup_mode", "manual")
+        user["default_pickup_ready"] = (res or {}).get("default_pickup_ready", "10:00")
+        user["default_pickup_close"] = (res or {}).get("default_pickup_close", "18:00")
+        user["agency_address"] = {
+            "company_name": (res or {}).get("company_name", ""),
+            "address": (res or {}).get("address", ""),
+            "postal_code": (res or {}).get("postal_code", ""),
+            "city": (res or {}).get("city", ""),
+            "province": (res or {}).get("province", ""),
+            "country": (res or {}).get("country", "IT"),
+        }
 
         if user.get("role") == "user":
             reseller_carriers = await _get_reseller_enabled_carrier_ids(rid)
@@ -839,6 +880,8 @@ def _mock_carrier_breakdown(
         surcharge_items.append({"type": "RESIDENTIAL", "label": "Consegna Indirizzo Privato", "amount": 2.80})
     if services.neutral_delivery:
         surcharge_items.append({"type": "NEUTRAL", "label": "Consegna Neutra", "amount": 2.00})
+    if services.pickup_requested:
+        surcharge_items.append({"type": "PICKUP", "label": "Ritiro a Domicilio", "amount": 3.50})
     if is_extra_eu:
         surcharge_items.append({"type": "CUSTOMS", "label": "Oneri Sdoganamento Export", "amount": 8.00})
         if (customs.incoterms or "DAP").upper() == "DDP":
@@ -1065,6 +1108,14 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
     customs_needed = zone_info["is_extra_eu"] and not is_docs
     options = await _resolve_tenant_carrier_options(user, zone_info["macro"])
 
+    effective_recipient = q.recipient.model_dump()
+    if q.pickup_point:
+        effective_recipient["address"] = q.pickup_point.address
+        effective_recipient["postal_code"] = q.pickup_point.postal_code
+        effective_recipient["city"] = q.pickup_point.city
+        effective_recipient["province"] = q.pickup_point.province or effective_recipient.get("province", "")
+        effective_recipient["country"] = q.pickup_point.country or effective_recipient.get("country", "IT")
+
     quotes: List[Dict[str, Any]] = []
     alternative_quotes: List[Dict[str, Any]] = []
     warnings: List[str] = []
@@ -1073,6 +1124,8 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
 
     for c in MOCK_CARRIERS:
         cid = c["id"]
+        if q.pickup_point and q.pickup_point.carrier_id and cid != q.pickup_point.carrier_id:
+            continue
         opt = options.get(cid)
         if not opt:
             continue
@@ -1089,14 +1142,15 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
                     rates = await provider.get_rates(
                         account_number=opt["code"],
                         sender=q.sender.model_dump(),
-                        recipient=q.recipient.model_dump(),
+                        recipient=effective_recipient,
                         parcels=[p.model_dump() for p in q.parcels],
                         parcel_type=q.parcel_type,
                         insured_value=q.services.insurance_value if q.services.insurance else 0.0,
                         saturday_delivery=q.services.saturday_delivery,
-                        residential_delivery=q.services.residential_delivery,
+                        residential_delivery=False if q.pickup_point else q.services.residential_delivery,
                         cod_amount=q.services.cod_amount if q.services.cod else 0.0,
                         neutral_delivery=q.services.neutral_delivery,
+                        pickup_requested=q.services.pickup_requested,
                         carrier_values=opt.get("carrier_values"),
                         rate_card=opt.get("rate_card"),
                     )
@@ -1131,7 +1185,7 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
                     "parcel_type": q.parcel_type,
                     "insured_value": q.services.insurance_value if q.services.insurance else 0.0,
                     "saturday_delivery": q.services.saturday_delivery,
-                    "residential_delivery": q.services.residential_delivery,
+                    "residential_delivery": False if q.pickup_point else q.services.residential_delivery,
                     "cod_amount": q.services.cod_amount if q.services.cod else 0.0,
                     "neutral_delivery": q.services.neutral_delivery,
                     "missing": [],
@@ -1148,14 +1202,14 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
                     "parcel_type": q.parcel_type,
                     "insured_value": q.services.insurance_value if q.services.insurance else 0.0,
                     "saturday_delivery": False,
-                    "residential_delivery": q.services.residential_delivery,
+                    "residential_delivery": False if q.pickup_point else q.services.residential_delivery,
                     "cod_amount": q.services.cod_amount if q.services.cod else 0.0,
                     "neutral_delivery": False,
                     "missing": step2_missing,
                 })
 
             all_missing = list(optional_labels)
-            if q.services.residential_delivery:
+            if q.services.residential_delivery and not q.pickup_point:
                 all_missing.append("Consegna Residenziale")
             if all_missing or q.parcel_type != "pacco":
                 attempts.append({
@@ -1177,7 +1231,7 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
                     rates = await provider.get_rates(
                         account_number=opt["code"],
                         sender=q.sender.model_dump(),
-                        recipient=q.recipient.model_dump(),
+                        recipient=effective_recipient,
                         parcels=[p.model_dump() for p in q.parcels],
                         parcel_type=cfg["parcel_type"],
                         customs_required=customs_needed,
@@ -1190,6 +1244,7 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
                         saturday_delivery=cfg["saturday_delivery"],
                         residential_delivery=cfg["residential_delivery"],
                         cod_amount=cfg["cod_amount"],
+                        pickup_requested=q.services.pickup_requested,
                     )
                     if rates:
                         matched_rates = rates
@@ -1307,6 +1362,40 @@ async def quote_shipment(q: QuoteRequest, user=Depends(require_approved)):
             "is_extra_eu": full["is_extra_eu"],
         }
     return full
+
+
+@api_router.post("/shipments/locations")
+async def search_pickup_locations(inp: SearchLocationsInput, user=Depends(require_approved)):
+    """Cerca punti di ritiro / locker / fermo deposito per tutti i corrieri attivi sulla tratta."""
+    cc = (inp.address.country or "IT").strip().upper()
+    zone_macro = "NAZ" if cc == "IT" else ("UE" if cc in EU_COUNTRIES else "WORLD")
+    options = await _resolve_tenant_carrier_options(user, zone_macro)
+
+    target_cids = [inp.carrier_id] if inp.carrier_id else list(options.keys())
+    tasks = []
+    for cid in target_cids:
+        if cid not in options:
+            continue
+        provider = get_provider(cid)
+        if not provider or not hasattr(provider, "search_locations"):
+            continue
+        if cid == "gls":
+            gls_vals = (options.get("gls") or {}).get("carrier_values") or {}
+            tasks.append(provider.search_locations(inp.address.model_dump(), carrier_values=gls_vals))
+        else:
+            tasks.append(provider.search_locations(inp.address.model_dump(), radius_km=inp.radius_km))
+
+    if not tasks:
+        return {"locations": []}
+
+    batches = await asyncio.gather(*tasks, return_exceptions=True)
+    merged: List[Dict[str, Any]] = []
+    for b in batches:
+        if isinstance(b, list):
+            merged.extend(b)
+
+    merged.sort(key=lambda x: (x.get("distance_km") is None, x.get("distance_km") or 999.0))
+    return {"locations": merged}
 
 
 @api_router.post("/shipments/transit-times")
@@ -1476,6 +1565,13 @@ async def _rollback_reserved_prepaid_funds(shipment: dict, reservation: Dict[str
         })
 
 
+def _next_business_day_str() -> str:
+    dt = datetime.now(timezone.utc) + timedelta(days=1)
+    while dt.weekday() >= 5:
+        dt += timedelta(days=1)
+    return dt.strftime("%Y-%m-%d")
+
+
 async def _dispatch_shipment_to_carrier(shipment: dict, already_paid_instant: bool = False) -> dict:
     if shipment.get("tracking_number") and shipment.get("status") == "created":
         return shipment
@@ -1492,6 +1588,8 @@ async def _dispatch_shipment_to_carrier(shipment: dict, already_paid_instant: bo
 
     etd_docs = shipment.pop("_pending_etd_docs", None) or []
     provider = get_provider(cid)
+    s_info = shipment.get("services") or {}
+    pickup_pt = shipment.get("pickup_point")
 
     if provider and not DEMO_MODE:
         if not provider.is_configured() or not code_used:
@@ -1504,7 +1602,6 @@ async def _dispatch_shipment_to_carrier(shipment: dict, already_paid_instant: bo
             raise HTTPException(400, err_txt)
         try:
             c_info = shipment.get("customs") or {}
-            s_info = shipment.get("services") or {}
             c_vals = await _get_shipment_carrier_values(shipment)
             ship_res = await provider.create_shipment(
                 account_number=code_used,
@@ -1524,6 +1621,7 @@ async def _dispatch_shipment_to_carrier(shipment: dict, already_paid_instant: bo
                 saturday_delivery=bool(s_info.get("saturday_delivery", False)),
                 residential_delivery=bool(s_info.get("residential_delivery", False)),
                 cod_amount=float(s_info.get("cod_amount") or 0.0) if s_info.get("cod") else 0.0,
+                pickup_point=pickup_pt,
                 carrier_values=c_vals,
             )
             if ship_res.get("tracking_number"):
@@ -1546,22 +1644,92 @@ async def _dispatch_shipment_to_carrier(shipment: dict, already_paid_instant: bo
     customs_saved["paperless_ok"] = paperless_ok
     customs_saved["fallback_paper"] = fallback_paper
 
-    updates = {
+    events = [
+        {
+            "ts": now_iso(),
+            "code": "created",
+            "label": "Spedizione creata / Etichetta generata" + (f" · Punto ritiro: {pickup_pt.get('name')}" if pickup_pt else ""),
+            "location": (shipment.get("sender") or {}).get("city", ""),
+        }
+    ]
+
+    pickup_doc = None
+    if s_info.get("pickup_requested"):
+        pk_date = (s_info.get("pickup_date") or "").strip() or _next_business_day_str()
+        pk_ready = (s_info.get("pickup_ready_time") or "10:00").strip()
+        pk_close = (s_info.get("pickup_close_time") or "18:00").strip()
+        pk_remarks = (s_info.get("pickup_remarks") or "").strip()
+        total_weight = sum(float(p.get("weight", 1)) for p in (shipment.get("parcels") or []))
+        pkg_count = len(shipment.get("parcels") or []) or 1
+
+        if not DEMO_MODE and provider and is_live_shipment and provider.is_configured():
+            try:
+                pk_res = await provider.schedule_pickup(
+                    account_number=code_used,
+                    sender=shipment["sender"],
+                    recipient_country=(shipment.get("recipient") or {}).get("country", "IT"),
+                    tracking_number=tracking_num,
+                    package_count=pkg_count,
+                    total_weight=total_weight,
+                    pickup_date=pk_date,
+                    ready_time=pk_ready,
+                    close_time=pk_close,
+                    remarks=pk_remarks,
+                )
+                pickup_doc = {
+                    "status": "scheduled",
+                    "confirmation_code": pk_res["confirmation_code"],
+                    "location": pk_res.get("location", ""),
+                    "scheduled_date": pk_date,
+                    "ready_time": pk_ready,
+                    "close_time": pk_close,
+                    "remarks": pk_remarks,
+                    "created_at": now_iso(),
+                }
+                events.append({
+                    "ts": now_iso(),
+                    "code": "pickup_scheduled",
+                    "label": f"Ritiro automatico prenotato per il {pk_date} ({pk_ready}-{pk_close}) · Cod. {pickup_doc['confirmation_code']}",
+                    "location": (shipment.get("sender") or {}).get("city", ""),
+                })
+            except Exception as pk_err:
+                logger.warning("Prenotazione ritiro automatico non riuscita (%s): %s", tracking_num, pk_err)
+                events.append({
+                    "ts": now_iso(),
+                    "code": "pickup_warning",
+                    "label": f"Etichetta creata, ma prenotazione ritiro automatico non riuscita: {pk_err}",
+                    "location": (shipment.get("sender") or {}).get("city", ""),
+                })
+        else:
+            pickup_doc = {
+                "status": "scheduled",
+                "confirmation_code": f"PK{random.randint(100000, 999999)}",
+                "location": "",
+                "scheduled_date": pk_date,
+                "ready_time": pk_ready,
+                "close_time": pk_close,
+                "remarks": pk_remarks,
+                "created_at": now_iso(),
+            }
+            events.append({
+                "ts": now_iso(),
+                "code": "pickup_scheduled",
+                "label": f"Ritiro prenotato per il {pk_date} ({pk_ready}-{pk_close}) · Cod. {pickup_doc['confirmation_code']}",
+                "location": (shipment.get("sender") or {}).get("city", ""),
+            })
+
+    updates: Dict[str, Any] = {
         "tracking_number": tracking_num,
         "label_pdf_base64": label_b64,
         "is_live": is_live_shipment,
         "customs": customs_saved,
         "status": "created",
         "dispatch_error": "",
-        "tracking_events": [
-            {
-                "ts": now_iso(),
-                "code": "created",
-                "label": "Spedizione creata / Etichetta generata",
-                "location": (shipment.get("sender") or {}).get("city", ""),
-            }
-        ],
+        "tracking_events": events,
     }
+    if pickup_doc:
+        updates["pickup"] = pickup_doc
+
     await db.shipments.update_one(
         {"id": shipment["id"]},
         {"$set": updates, "$unset": {"_pending_etd_docs": ""}},
@@ -1676,6 +1844,7 @@ async def create_shipment(inp: CreateShipmentInput, user=Depends(require_approve
         "label_pdf_base64": "",
         "sender": effective_quote.sender.model_dump(),
         "recipient": effective_quote.recipient.model_dump(),
+        "pickup_point": effective_quote.pickup_point.model_dump() if effective_quote.pickup_point else None,
         "shipment_category": effective_quote.shipment_category,
         "parcel_type": effective_quote.parcel_type,
         "parcels": [p.model_dump() for p in effective_quote.parcels],
