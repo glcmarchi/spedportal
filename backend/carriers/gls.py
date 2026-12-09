@@ -43,6 +43,38 @@ MINOR_ISLANDS_PREFIXES = (
     "90010", "91017", "91023", "92010", "98050", "98052", "98055",
 )
 
+DEFAULT_REMOTE_AREA_CAPS = [
+    # Zone extradoganali / alpine remote
+    "22060",  # Campione d'Italia
+    "23030",  # Livigno / Valdidentro / Valfurva
+    "23020", "23024", "23032", "23038",
+    "32020", "32040", "32041", "32043", "32045", "32046",  # Dolomiti Bellunesi
+    "38020", "38024", "38026", "38029", "38030", "38032", "38036", "38039", "38080", "38086",  # Trentino montano
+    "39010", "39013", "39015", "39016", "39020", "39024", "39026", "39027", "39028", "39030", "39040", "39050",  # Alto Adige montano
+    "11010", "11012", "11013", "11014", "11016", "11017", "11020", "11021", "11022", "11025", "11028",  # Valle d'Aosta montana
+    "10050", "10052", "10054", "10056", "10058", "10060", "10080",  # Alta Val di Susa / Chisone
+    "12010", "12013", "12015", "12020", "12021", "12023", "12070",  # Valli Cuneesi
+    "18020", "18025", "18030",  # Entroterra Imperiese
+    # Appennino centrale / Abruzzo / Molise / Lazio / Marche / Umbria
+    "67010", "67012", "67014", "67015", "67017", "67020", "67021", "67022", "67023", "67024",
+    "67025", "67026", "67027", "67028", "67030", "67032", "67033", "67034", "67035", "67036",
+    "67037", "67038", "67039", "67040", "67042", "67045", "67046", "67047", "67048", "67049",
+    "67050", "67052", "67053", "67054", "67055", "67056", "67058", "67059", "67060", "67061",
+    "67062", "67063", "67064", "67066", "67067", "67068", "67069",
+    "64010", "64030", "64040", "64045", "64047", "64049",  # Gran Sasso / Monti della Laga
+    "66010", "66011", "66014", "66015", "66018", "66030", "66040", "66045", "66046", "66047", "66050",
+    "86010", "86020", "86030", "86040", "86070", "86080", "86081", "86082", "86086", "86088", "86090",
+    "02010", "02012", "02013", "02014", "02016", "02017", "02018", "02020", "02021", "02022", "02023",
+    "06043", "06046", "06047", "61040", "62030", "62036", "62039", "63096",
+    # Appennino meridionale / Basilicata / Calabria / Campania interna
+    "85010", "85012", "85013", "85017", "85020", "85030", "85031", "85032", "85033", "85034",
+    "85035", "85036", "85037", "85038", "85040", "85042", "85043", "85044", "85045", "85046",
+    "85047", "85048", "85049", "85050", "85052", "85055", "85056", "85057", "85058", "85059",
+    "87010", "87012", "87013", "87014", "87016", "87020", "87040", "87050", "87052", "87054",
+    "87055", "87056", "87058", "87060", "87070", "88040", "88050", "88060", "89010", "89020", "89030", "89040", "89050",
+    "83010", "83040", "83050", "84020", "84030", "84040", "84050", "84060", "84070", "71010", "71020", "71030",
+]
+
 
 def default_gls_rate_card() -> Dict[str, Any]:
     """Listino precompilato per il Super Admin (codice Master)."""
@@ -65,6 +97,7 @@ def default_gls_rate_card() -> Dict[str, Any]:
         "islands_surcharge": 17.00,
         "sardinia_first_tier_override": 3.50,
         "remote_area_fixed": 0.0,
+        "remote_area_caps": list(DEFAULT_REMOTE_AREA_CAPS),
         "insurance_min": 0.0,
         "insurance_percent": 0.0,
         "residential_fixed": 0.0,
@@ -88,6 +121,7 @@ def empty_gls_rate_card() -> Dict[str, Any]:
         "islands_surcharge": 0.0,
         "sardinia_first_tier_override": None,
         "remote_area_fixed": 0.0,
+        "remote_area_caps": list(DEFAULT_REMOTE_AREA_CAPS),
         "insurance_min": 0.0,
         "insurance_percent": 0.0,
         "residential_fixed": 0.0,
@@ -95,6 +129,25 @@ def empty_gls_rate_card() -> Dict[str, Any]:
         "neutral_fixed": 0.0,
         "pickup_fixed": 0.0,
     }
+
+
+def _normalize_caps_list(raw_caps: Any) -> List[str]:
+    if not raw_caps:
+        return list(DEFAULT_REMOTE_AREA_CAPS)
+    if isinstance(raw_caps, str):
+        parts = re.split(r"[,;\s\n]+", raw_caps)
+    elif isinstance(raw_caps, list):
+        parts = [str(x) for x in raw_caps]
+    else:
+        return list(DEFAULT_REMOTE_AREA_CAPS)
+    cleaned = []
+    seen = set()
+    for p in parts:
+        digits = re.sub(r"\D", "", p.strip())
+        if len(digits) == 5 and digits not in seen:
+            seen.add(digits)
+            cleaned.append(digits)
+    return cleaned if cleaned else list(DEFAULT_REMOTE_AREA_CAPS)
 
 
 def normalize_gls_rate_card(raw: Optional[Dict[str, Any]], use_empty_fallback: bool = False) -> Dict[str, Any]:
@@ -137,6 +190,7 @@ def normalize_gls_rate_card(raw: Optional[Dict[str, Any]], use_empty_fallback: b
         "islands_surcharge": round(max(0.0, float(raw.get("islands_surcharge", base["islands_surcharge"]) or 0.0)), 2),
         "sardinia_first_tier_override": sard_val,
         "remote_area_fixed": round(max(0.0, float(raw.get("remote_area_fixed", 0.0) or 0.0)), 2),
+        "remote_area_caps": _normalize_caps_list(raw.get("remote_area_caps")),
         "insurance_min": round(max(0.0, float(raw.get("insurance_min", 0.0) or 0.0)), 2),
         "insurance_percent": round(max(0.0, float(raw.get("insurance_percent", 0.0) or 0.0)), 2),
         "residential_fixed": round(max(0.0, float(raw.get("residential_fixed", 0.0) or 0.0)), 2),
@@ -198,6 +252,11 @@ def parse_gls_excel_rate_card(file_bytes: bytes) -> Dict[str, Any]:
                         card["islands_surcharge"] = round(float(str(next_val).replace("€", "").replace(",", ".").strip()), 2)
                     except Exception:
                         pass
+            elif ("disagiat" in s_low or "remota" in s_low or "remote" in s_low) and next_val is not None:
+                try:
+                    card["remote_area_fixed"] = round(float(str(next_val).replace("€", "").replace(",", ".").strip()), 2)
+                except Exception:
+                    pass
             elif "carburante" in s_low or "fuel" in s_low:
                 if next_val is not None:
                     try:
@@ -282,8 +341,9 @@ def calculate_gls_cost_from_rate_card(
         over_weight_cost = round(excess_kg * card["over_max_per_kg"], 2)
         base_freight = round(tier_obj["base_cost"] + tier_obj.get("extra_cost", 0.0) + over_weight_cost, 2)
 
+    rec_cap = re.sub(r"\D", "", str(recipient.get("postal_code") or ""))[:5].zfill(5) if recipient.get("postal_code") else ""
     island_zone, zone_label = _detect_italian_island_zone(
-        recipient.get("postal_code", ""),
+        rec_cap,
         recipient.get("province", ""),
     )
 
@@ -305,10 +365,12 @@ def calculate_gls_cost_from_rate_card(
             "amount": round(card["islands_surcharge"], 2),
         })
 
-    if card["remote_area_fixed"] > 0 and island_zone != "TERRAFERMA":
+    remote_caps_set = set(card.get("remote_area_caps") or DEFAULT_REMOTE_AREA_CAPS)
+    is_remote_cap = bool(rec_cap and rec_cap in remote_caps_set)
+    if card["remote_area_fixed"] > 0 and (is_remote_cap or island_zone != "TERRAFERMA"):
         surcharge_items.append({
             "type": "REMOTE_AREA",
-            "label": "Supplemento Località Disagiata",
+            "label": f"Supplemento Località Disagiata ({rec_cap})" if is_remote_cap else "Supplemento Località Disagiata",
             "amount": round(card["remote_area_fixed"], 2),
         })
 
@@ -377,7 +439,7 @@ def calculate_gls_cost_from_rate_card(
         "surcharge_list": surcharge_items,
         "carrier_cost": total_cost,
         "zone_label": zone_label,
-        "transit_days": 2 if island_zone != "TERRAFERMA" else 1,
+        "transit_days": 2 if (island_zone != "TERRAFERMA" or is_remote_cap) else 1,
     }
 
 
