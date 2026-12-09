@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from "react";
+import React, { useState, useEffect, useMemo, useRef } from "react";
 import { api } from "@/lib/api";
 import { COUNTRIES, CountryFlag } from "@/pages/NewShipment";
 import { Button } from "@/components/ui/button";
@@ -22,6 +22,182 @@ const CARRIER_BADGE_COLORS = {
   ups: "bg-amber-900 text-white",
 };
 
+const CARRIER_PIN_HEX = {
+  gls: "#1e3a8a",
+  tnt: "#581c87",
+  ups: "#92400e",
+};
+
+function ensureLeafletLoaded() {
+  if (typeof window === "undefined") return Promise.resolve(null);
+  if (window.L) return Promise.resolve(window.L);
+
+  if (!document.getElementById("leaflet-css")) {
+    const link = document.createElement("link");
+    link.id = "leaflet-css";
+    link.rel = "stylesheet";
+    link.href = "https://unpkg.com/leaflet@1.9.4/dist/leaflet.css";
+    document.head.appendChild(link);
+  }
+
+  return new Promise((resolve) => {
+    const existing = document.getElementById("leaflet-js");
+    if (existing) {
+      existing.addEventListener("load", () => resolve(window.L));
+      return;
+    }
+    const script = document.createElement("script");
+    script.id = "leaflet-js";
+    script.src = "https://unpkg.com/leaflet@1.9.4/dist/leaflet.js";
+    script.async = true;
+    script.onload = () => resolve(window.L);
+    script.onerror = () => resolve(null);
+    document.body.appendChild(script);
+  });
+}
+
+function InteractiveLocationsMap({ locations, activeLoc, onSelectActive }) {
+  const containerRef = useRef(null);
+  const mapRef = useRef(null);
+  const markersRef = useRef({});
+  const [leafletReady, setLeafletReady] = useState(typeof window !== "undefined" && !!window.L);
+
+  const geoPoints = useMemo(
+    () => locations.filter((l) => l.lat != null && l.lng != null && !Number.isNaN(Number(l.lat)) && !Number.isNaN(Number(l.lng))),
+    [locations]
+  );
+
+  useEffect(() => {
+    let mounted = true;
+    ensureLeafletLoaded().then((L) => {
+      if (mounted && L) setLeafletReady(true);
+    });
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!leafletReady || !containerRef.current || geoPoints.length === 0) return;
+    const L = window.L;
+
+    if (!mapRef.current) {
+      const first = geoPoints[0];
+      const map = L.map(containerRef.current, { zoomControl: true }).setView([Number(first.lat), Number(first.lng)], 13);
+      L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+        attribution: "&copy; OpenStreetMap",
+        maxZoom: 19,
+      }).addTo(map);
+      mapRef.current = map;
+    }
+
+    const map = mapRef.current;
+    Object.values(markersRef.current).forEach((m) => m.remove());
+    markersRef.current = {};
+
+    const bounds = [];
+    geoPoints.forEach((loc, idx) => {
+      const lat = Number(loc.lat);
+      const lng = Number(loc.lng);
+      bounds.push([lat, lng]);
+      const key = `${loc.carrier_id}:${loc.id}`;
+      const isSelected = activeLoc && activeLoc.id === loc.id && activeLoc.carrier_id === loc.carrier_id;
+      const bg = isSelected ? "#ea580c" : (CARRIER_PIN_HEX[loc.carrier_id] || "#0f172a");
+
+      const icon = L.divIcon({
+        className: "sp-custom-pin",
+        html: `<div style="background:${bg};color:#fff;width:${isSelected ? 30 : 24}px;height:${isSelected ? 30 : 24}px;border-radius:9999px;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:${isSelected ? 12 : 11}px;border:2px solid #fff;box-shadow:0 2px 6px rgba(0,0,0,0.35);cursor:pointer;">${idx + 1}</div>`,
+        iconSize: [isSelected ? 30 : 24, isSelected ? 30 : 24],
+        iconAnchor: [isSelected ? 15 : 12, isSelected ? 15 : 12],
+      });
+
+      const marker = L.marker([lat, lng], { icon, zIndexOffset: isSelected ? 1000 : idx }).addTo(map);
+      marker.bindPopup(
+        `<div style="font-size:12px;line-height:1.35;"><strong>${loc.carrier_name} · ${loc.name}</strong><br/>${loc.address}, ${loc.city}</div>`
+      );
+      marker.on("click", () => {
+        onSelectActive(loc);
+      });
+      markersRef.current[key] = marker;
+    });
+
+    if (bounds.length > 1) {
+      map.fitBounds(bounds, { padding: [30, 30], maxZoom: 14 });
+    } else if (bounds.length === 1) {
+      map.setView(bounds[0], 14);
+    }
+    setTimeout(() => map.invalidateSize(), 120);
+  }, [leafletReady, geoPoints]);
+
+  useEffect(() => {
+    if (!leafletReady || !mapRef.current || !activeLoc) return;
+    const L = window.L;
+    const activeKey = `${activeLoc.carrier_id}:${activeLoc.id}`;
+
+    geoPoints.forEach((loc, idx) => {
+      const key = `${loc.carrier_id}:${loc.id}`;
+      const marker = markersRef.current[key];
+      if (!marker) return;
+      const isSelected = key === activeKey;
+      const bg = isSelected ? "#ea580c" : (CARRIER_PIN_HEX[loc.carrier_id] || "#0f172a");
+      marker.setIcon(
+        L.divIcon({
+          className: "sp-custom-pin",
+          html: `<div style="background:${bg};color:#fff;width:${isSelected ? 32 : 24}px;height:${isSelected ? 32 : 24}px;border-radius:9999px;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:${isSelected ? 13 : 11}px;border:2.5px solid #fff;box-shadow:0 3px 8px rgba(0,0,0,0.45);cursor:pointer;">${idx + 1}</div>`,
+          iconSize: [isSelected ? 32 : 24, isSelected ? 32 : 24],
+          iconAnchor: [isSelected ? 16 : 12, isSelected ? 16 : 12],
+        })
+      );
+      marker.setZIndexOffset(isSelected ? 1000 : idx);
+      if (isSelected) {
+        marker.openPopup();
+        mapRef.current.panTo([Number(loc.lat), Number(loc.lng)], { animate: true });
+      }
+    });
+  }, [activeLoc, leafletReady, geoPoints]);
+
+  useEffect(() => {
+    return () => {
+      if (mapRef.current) {
+        mapRef.current.remove();
+        mapRef.current = null;
+      }
+    };
+  }, []);
+
+  if (geoPoints.length === 0) {
+    return (
+      <div className="border border-slate-200 rounded-sm bg-slate-50 h-[400px] flex flex-col items-center justify-center p-6 text-center text-xs text-slate-500 space-y-2">
+        <MapPin size={28} className="text-slate-400" />
+        <div className="font-bold text-slate-700">{activeLoc?.name || "Dettaglio Punto"}</div>
+        <div>
+          {activeLoc?.address} · {activeLoc?.postal_code} {activeLoc?.city}
+        </div>
+        <div className="text-[11px] text-slate-400">
+          Coordinate GPS non fornite dal corriere per questi punti.
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="border border-slate-200 rounded-sm overflow-hidden bg-slate-100 h-[400px] flex flex-col">
+      <div ref={containerRef} className="w-full flex-1 z-0" />
+      {activeLoc && (
+        <div className="p-2.5 bg-white border-t border-slate-200 text-xs flex items-center justify-between gap-2">
+          <div className="min-w-0">
+            <div className="font-bold text-slate-900 truncate">{activeLoc.name}</div>
+            <div className="text-slate-500 truncate">{activeLoc.address}, {activeLoc.city}</div>
+          </div>
+          <span className="text-[10px] font-bold text-orange-600 shrink-0">
+            {geoPoints.length} punti su mappa
+          </span>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function PickupPointModal({
   open,
   onOpenChange,
@@ -40,6 +216,7 @@ export default function PickupPointModal({
   const [locations, setLocations] = useState([]);
   const [loading, setLoading] = useState(false);
   const [activeLoc, setActiveLoc] = useState(null);
+  const itemRefs = useRef({});
 
   useEffect(() => {
     if (!open) return;
@@ -63,6 +240,7 @@ export default function PickupPointModal({
     const cleanCap = (rawCap || "").trim();
     const cc = (overrideCountry || country || "IT").toUpperCase();
     if (!cleanCap) return null;
+
     try {
       const r = await api.get(`/geo/lookup?country=${cc}&cap=${encodeURIComponent(cleanCap)}`);
       if (r.data?.valid === false) {
@@ -71,18 +249,44 @@ export default function PickupPointModal({
         return null;
       }
       const list = r.data?.cities || (r.data?.city ? [r.data.city] : []);
-      setCityOptions(list);
-      if (r.data?.cap) setPostalCode(r.data.cap);
-      if (r.data?.city) setCity(r.data.city);
-      if (r.data?.province) setProvince(r.data.province);
-      return {
-        cap: r.data?.cap || cleanCap,
-        city: r.data?.city || "",
-        province: r.data?.province || "",
-      };
+      if (list.length > 0 || r.data?.city) {
+        setCityOptions(list);
+        if (r.data?.cap) setPostalCode(r.data.cap);
+        if (r.data?.city) setCity(r.data.city);
+        if (r.data?.province) setProvince(r.data.province);
+        return {
+          cap: r.data?.cap || cleanCap,
+          city: r.data?.city || list[0] || "",
+          province: r.data?.province || "",
+        };
+      }
     } catch {
-      return null;
+      // fallback diretto Zippopotam per CAP esteri/italiani
     }
+
+    try {
+      const zipCodeQuery = cc === "US" ? cleanCap.slice(0, 5) : cleanCap;
+      const resp = await fetch(`https://api.zippopotam.us/${cc.toLowerCase()}/${encodeURIComponent(zipCodeQuery)}`);
+      if (resp.ok) {
+        const data = await resp.json();
+        const places = data.places || [];
+        if (places.length > 0) {
+          const names = [...new Set(places.map((p) => p["place name"]).filter(Boolean))];
+          const stCode = places[0]["state abbreviation"] || "";
+          setCityOptions(names);
+          setCity(names[0] || "");
+          if (stCode) setProvince(stCode.toUpperCase());
+          return {
+            cap: cleanCap,
+            city: names[0] || "",
+            province: stCode.toUpperCase(),
+          };
+        }
+      }
+    } catch {
+      // ignora
+    }
+    return null;
   };
 
   const runSearch = async (overrideAddr = null) => {
@@ -146,14 +350,14 @@ export default function PickupPointModal({
     }
   }, [filteredLocations]);
 
-  const mapEmbedUrl = useMemo(() => {
-    if (!activeLoc || activeLoc.lat == null || activeLoc.lng == null) return null;
-    const lat = Number(activeLoc.lat);
-    const lng = Number(activeLoc.lng);
-    const d = 0.012;
-    const bbox = `${(lng - d).toFixed(5)},${(lat - d).toFixed(5)},${(lng + d).toFixed(5)},${(lat + d).toFixed(5)}`;
-    return `https://www.openstreetmap.org/export/embed.html?bbox=${bbox}&layer=mapnik&marker=${lat.toFixed(5)},${lng.toFixed(5)}`;
-  }, [activeLoc]);
+  const handleMapPinClick = (loc) => {
+    setActiveLoc(loc);
+    const key = `${loc.carrier_id}:${loc.id}`;
+    const el = itemRefs.current[key];
+    if (el && typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  };
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -290,8 +494,9 @@ export default function PickupPointModal({
             </div>
           ) : (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-              <div className="lg:col-span-7 space-y-2.5 max-h-[380px] overflow-y-auto pr-1">
-                {filteredLocations.map((loc) => {
+              <div className="lg:col-span-7 space-y-2.5 max-h-[400px] overflow-y-auto pr-1">
+                {filteredLocations.map((loc, idx) => {
+                  const key = `${loc.carrier_id}:${loc.id}`;
                   const isChosen =
                     selectedPoint &&
                     selectedPoint.id === loc.id &&
@@ -303,19 +508,25 @@ export default function PickupPointModal({
 
                   return (
                     <div
-                      key={`${loc.carrier_id}:${loc.id}`}
+                      key={key}
+                      ref={(el) => {
+                        itemRefs.current[key] = el;
+                      }}
                       onClick={() => setActiveLoc(loc)}
                       className={`border rounded-sm p-3.5 cursor-pointer transition-all ${
                         isChosen
                           ? "border-2 border-orange-600 bg-orange-50/40"
                           : isFocused
-                            ? "border-slate-400 bg-slate-50"
+                            ? "border-2 border-slate-900 bg-slate-50"
                             : "border-slate-200 bg-white hover:border-slate-300"
                       }`}
                     >
                       <div className="flex items-start justify-between gap-2">
                         <div className="space-y-1 min-w-0">
                           <div className="flex items-center gap-2 flex-wrap">
+                            <span className="inline-flex items-center justify-center w-5 h-5 rounded-full bg-slate-800 text-white text-[10px] font-bold">
+                              {idx + 1}
+                            </span>
                             <span
                               className={`text-[10px] font-black uppercase px-2 py-0.5 rounded-sm ${
                                 CARRIER_BADGE_COLORS[loc.carrier_id] || "bg-slate-800 text-white"
@@ -325,7 +536,7 @@ export default function PickupPointModal({
                             </span>
                             <span className="text-[11px] font-semibold text-slate-500">{loc.type}</span>
                             {loc.distance_km != null && (
-                              <span className="inline-flex items-center gap-1 text-[11px] font-bold text-orange-700">
+                              <span className="inline-flex items-center gap-1 text-[11px] font-bold text-orange-700" title="Distanza dal centro del CAP/indirizzo cercato">
                                 <NavigationArrow size={11} weight="fill" /> {loc.distance_km} km
                               </span>
                             )}
@@ -370,32 +581,11 @@ export default function PickupPointModal({
               </div>
 
               <div className="lg:col-span-5">
-                {mapEmbedUrl ? (
-                  <div className="border border-slate-200 rounded-sm overflow-hidden bg-slate-100 h-[380px] flex flex-col">
-                    <iframe
-                      title="Mappa Punto di Ritiro"
-                      src={mapEmbedUrl}
-                      className="w-full flex-1 border-0"
-                    />
-                    {activeLoc && (
-                      <div className="p-2.5 bg-white border-t border-slate-200 text-xs">
-                        <div className="font-bold text-slate-900">{activeLoc.name}</div>
-                        <div className="text-slate-500">{activeLoc.address}, {activeLoc.city}</div>
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  <div className="border border-slate-200 rounded-sm bg-slate-50 h-[380px] flex flex-col items-center justify-center p-6 text-center text-xs text-slate-500 space-y-2">
-                    <MapPin size={28} className="text-slate-400" />
-                    <div className="font-bold text-slate-700">{activeLoc?.name || "Dettaglio Punto"}</div>
-                    <div>
-                      {activeLoc?.address} · {activeLoc?.postal_code} {activeLoc?.city}
-                    </div>
-                    <div className="text-[11px] text-slate-400">
-                      Coordinate GPS non fornite dal corriere per questa sede.
-                    </div>
-                  </div>
-                )}
+                <InteractiveLocationsMap
+                  locations={filteredLocations}
+                  activeLoc={activeLoc}
+                  onSelectActive={handleMapPinClick}
+                />
               </div>
             </div>
           )}
