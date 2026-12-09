@@ -1,10 +1,12 @@
 from fastapi import APIRouter, HTTPException, Depends, UploadFile, File
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, EmailStr, Field
 from typing import Optional, Dict, Any, List
-import os, re, uuid, random
+import os, re, uuid, random, io
 from datetime import datetime, timezone
 import bcrypt
 from motor.motor_asyncio import AsyncIOMotorClient
+from openpyxl import Workbook
 
 from carriers.base import get_live_carrier_ids
 from carriers.gls import (
@@ -32,6 +34,74 @@ ALL_CARRIERS = [
     {"id": "poste", "name": "Poste Italiane", "fields": ["client_id", "secret_key", "cdc"]},
 ]
 VALID_CARRIER_IDS = {c["id"] for c in ALL_CARRIERS}
+
+CARRIER_SCHEMAS: Dict[str, Dict[str, Any]] = {
+    "brt": {
+        "id": "brt",
+        "name": "BRT",
+        "domestic_only": True,
+        "auth_type": "credentials",
+        "fields": [
+            {"key": "customer_code", "label": "Codice Cliente", "type": "text", "required": True},
+            {"key": "password", "label": "Password WebService", "type": "password", "required": True},
+            {"key": "departure_depot", "label": "Filiale Partenza", "type": "text", "required": True},
+        ],
+    },
+    "gls": {
+        "id": "gls",
+        "name": "GLS Italy",
+        "domestic_only": True,
+        "auth_type": "credentials",
+        "fields": [
+            {"key": "sede", "label": "Sede GLS (2 lettere)", "type": "text", "required": True},
+            {"key": "customer_code", "label": "Codice Cliente", "type": "text", "required": True},
+            {"key": "password", "label": "Password WebService", "type": "password", "required": True},
+            {"key": "contract_code", "label": "Codice Contratto", "type": "text", "required": True},
+        ],
+    },
+    "dhl": {
+        "id": "dhl",
+        "name": "DHL Express",
+        "domestic_only": False,
+        "auth_type": "credentials",
+        "fields": [
+            {"key": "account_number", "label": "Account Number", "type": "text", "required": True},
+            {"key": "site_id", "label": "API Key / Site ID", "type": "text", "required": True},
+            {"key": "password", "label": "API Secret / Password", "type": "password", "required": True},
+        ],
+    },
+    "ups": {
+        "id": "ups",
+        "name": "UPS",
+        "domestic_only": False,
+        "auth_type": "account_link",
+        "auth_note": "Inserisci il codice cliente UPS (6 caratteri) associato al tuo profilo UPS Developer.",
+        "fields": [
+            {"key": "account_number", "label": "Codice Cliente UPS (6 car.)", "type": "text", "required": True},
+        ],
+    },
+    "tnt": {
+        "id": "tnt",
+        "name": "FedEx",
+        "domestic_only": False,
+        "auth_type": "account_link",
+        "auth_note": "Inserisci il numero conto FedEx (9 cifre) collegato alle credenziali OAuth su Render.",
+        "fields": [
+            {"key": "account_number", "label": "Numero Conto FedEx (9 cifre)", "type": "text", "required": True},
+        ],
+    },
+    "poste": {
+        "id": "poste",
+        "name": "Poste Italiane",
+        "domestic_only": True,
+        "auth_type": "credentials",
+        "fields": [
+            {"key": "client_id", "label": "Client ID", "type": "text", "required": True},
+            {"key": "secret_key", "label": "Secret Key", "type": "password", "required": True},
+            {"key": "cdc", "label": "Centro di Costo (CDC)", "type": "text", "required": True},
+        ],
+    },
+}
 
 PLANS = {
     "basic": {"name": "Basic", "monthly_fee": 29.0, "default_per_shipment_fee": 0.35, "max_users": 25},
@@ -71,8 +141,10 @@ def visible_carriers_catalog() -> List[Dict[str, Any]]:
 def now_iso():
     return datetime.now(timezone.utc).isoformat()
 
+
 def new_id():
     return str(uuid.uuid4())
+
 
 def hash_pw(pw: str) -> str:
     return bcrypt.hashpw(pw.encode(), bcrypt.gensalt()).decode()
@@ -130,8 +202,9 @@ async def require_super(user=Depends(get_current_user)):
 
 class CreateResellerInput(BaseModel):
     company_name: str
-    slug: str
+    slug: Optional[str] = None
     admin_email: EmailStr
+    notification_email: Optional[str] = None
     admin_password: str = Field(min_length=8, max_length=128)
     vat_number: Optional[str] = ""
     phone: Optional[str] = ""
@@ -153,6 +226,7 @@ class CreateResellerInput(BaseModel):
 
 class UpdateResellerInput(BaseModel):
     company_name: Optional[str] = None
+    notification_email: Optional[str] = None
     vat_number: Optional[str] = None
     phone: Optional[str] = None
     address: Optional[str] = None
@@ -174,6 +248,7 @@ class UpdateResellerInput(BaseModel):
 
 class ResellerProfileInput(BaseModel):
     company_name: Optional[str] = None
+    notification_email: Optional[str] = None
     vat_number: Optional[str] = None
     phone: Optional[str] = None
     address: Optional[str] = None
@@ -187,10 +262,14 @@ class ResellerProfileInput(BaseModel):
 
 
 class CarrierCredInput(BaseModel):
-    values: Dict[str, str]
+    values: Dict[str, str] = {}
     default_markup_percent: Optional[float] = None
     default_markup_rule: Optional[Dict[str, Any]] = None
     rate_card: Optional[Dict[str, Any]] = None
+
+
+class GlsRateCardInput(BaseModel):
+    rate_card: Dict[str, Any]
 
 
 class AdminTopUpInput(BaseModel):
@@ -272,13 +351,17 @@ async def _ensure_master_carriers_doc() -> Dict[str, Any]:
 async def get_master_carriers(_=Depends(require_super)):
     doc = await _ensure_master_carriers_doc()
     carriers_out = {}
-    for c in visible_carriers_catalog():
+    for c in ALL_CARRIERS:
         cid = c["id"]
         entry = dict((doc["carriers"] or {}).get(cid) or {})
         if cid == "gls":
             entry["rate_card"] = normalize_gls_rate_card(entry.get("rate_card"), use_empty_fallback=False)
         carriers_out[cid] = entry
-    return {"catalog": visible_carriers_catalog(), "carriers": carriers_out}
+    return {
+        "schemas": CARRIER_SCHEMAS,
+        "catalog": visible_carriers_catalog(),
+        "carriers": carriers_out,
+    }
 
 
 @super_router.put("/master-carriers/{carrier_id}")
@@ -286,13 +369,13 @@ async def save_master_carrier(carrier_id: str, inp: CarrierCredInput, _=Depends(
     if carrier_id not in VALID_CARRIER_IDS:
         raise HTTPException(404, "Corriere non supportato")
     await _ensure_master_carriers_doc()
-    vals = {k: v.strip() for k, v in inp.values.items() if v and v.strip()}
-    if not vals and inp.rate_card is None:
-        raise HTTPException(400, "Inserisci almeno un codice contratto / credenziale")
+    vals = {k: v.strip() for k, v in (inp.values or {}).items() if v and v.strip()}
 
     cur_doc = await db.system_settings.find_one({"id": "master_carriers"}, {"_id": 0})
     prev_entry = ((cur_doc or {}).get("carriers") or {}).get(carrier_id) or {}
     merged_vals = vals if vals else (prev_entry.get("values") or {})
+    if not merged_vals and inp.rate_card is None:
+        raise HTTPException(400, "Inserisci almeno un codice contratto / credenziale")
 
     if inp.default_markup_rule is not None:
         rule = normalize_markup_rule(inp.default_markup_rule, 15.0, 0.0)
@@ -329,6 +412,40 @@ async def save_master_carrier(carrier_id: str, inp: CarrierCredInput, _=Depends(
     return {"ok": True, "status": status_val, "primary_code": primary, "rate_card": payload.get("rate_card")}
 
 
+@super_router.post("/master-carriers/{carrier_id}/authenticate")
+async def authenticate_master_carrier(carrier_id: str, _=Depends(require_super)):
+    if carrier_id not in VALID_CARRIER_IDS:
+        raise HTTPException(404, "Corriere non supportato")
+    await _ensure_master_carriers_doc()
+    cur_doc = await db.system_settings.find_one({"id": "master_carriers"}, {"_id": 0})
+    entry = ((cur_doc or {}).get("carriers") or {}).get(carrier_id) or {}
+    vals = entry.get("values") or {}
+    if not vals:
+        raise HTTPException(400, "Inserisci prima il codice cliente/conto del corriere")
+    primary = next(iter(vals.values()), "")
+    await db.system_settings.update_one(
+        {"id": "master_carriers"},
+        {"$set": {
+            f"carriers.{carrier_id}.status": "verified",
+            f"carriers.{carrier_id}.primary_code": primary,
+            f"carriers.{carrier_id}.verified_at": now_iso(),
+        }},
+    )
+    return {"ok": True, "status": "verified", "primary_code": primary}
+
+
+@super_router.put("/master-carriers/gls/rate-card")
+async def save_master_gls_rate_card_endpoint(inp: GlsRateCardInput, _=Depends(require_super)):
+    await _ensure_master_carriers_doc()
+    norm_rc = normalize_gls_rate_card(inp.rate_card, use_empty_fallback=False)
+    await db.system_settings.update_one(
+        {"id": "master_carriers"},
+        {"$set": {"carriers.gls.rate_card": norm_rc}},
+    )
+    return {"ok": True, "rate_card": norm_rc}
+
+
+@super_router.post("/master-carriers/gls/import-xlsx")
 @super_router.post("/master-carriers/gls/upload-rate-card")
 async def upload_master_gls_rate_card(file: UploadFile = File(...), _=Depends(require_super)):
     content = await file.read()
@@ -374,7 +491,9 @@ async def list_resellers(_=Depends(require_super)):
     resellers = await db.resellers.find({}, {"_id": 0}).sort("created_at", -1).to_list(500)
     for r in resellers:
         _enrich_reseller_doc(r)
-        r["users_count"] = await db.users.count_documents({"reseller_id": r["id"], "role": "user"})
+        uc = await db.users.count_documents({"reseller_id": r["id"], "role": "user"})
+        r["users_count"] = uc
+        r["user_count"] = uc
         r["shipments_count"] = await db.shipments.count_documents({"reseller_id": r["id"]})
         ships = await db.shipments.find({"reseller_id": r["id"]}, {"_id": 0, "applied_fee": 1, "price": 1}).to_list(10000)
         r["fees_earned"] = round(sum(float(s.get("applied_fee") or 0) for s in ships), 2)
@@ -384,11 +503,11 @@ async def list_resellers(_=Depends(require_super)):
 
 @super_router.post("/resellers")
 async def create_reseller(inp: CreateResellerInput, _=Depends(require_super)):
-    slug = re.sub(r"[^a-z0-9-]", "", inp.slug.lower().strip())
-    if not slug:
-        raise HTTPException(400, "Slug non valido")
+    raw_slug = inp.slug or inp.company_name
+    slug = re.sub(r"[^a-z0-9-]", "-", raw_slug.lower().strip()).strip("-")
+    slug = re.sub(r"-+", "-", slug) or f"reseller-{new_id()[:6]}"
     if await db.resellers.find_one({"slug": slug}):
-        raise HTTPException(400, "Slug già utilizzato da un altro reseller")
+        slug = f"{slug}-{new_id()[:4]}"
     admin_email_norm = inp.admin_email.lower().strip()
     if await db.users.find_one({"email": admin_email_norm}) or await db.resellers.find_one({"admin_email": admin_email_norm}):
         raise HTTPException(400, "Questa email amministratore è già registrata in questo ambiente")
@@ -399,7 +518,7 @@ async def create_reseller(inp: CreateResellerInput, _=Depends(require_super)):
         for k, v in (inp.admin_carrier_markups or {}).items()
         if v is not None
     }
-    b_type = inp.billing_type if inp.billing_type in ("prepaid", "postpaid") else "prepaid"
+    b_type = inp.billing_type if inp.billing_type in ("prepaid", "postpaid", "instant") else "prepaid"
     features = {**DEFAULT_FEATURES, **inp.features}
     if b_type != "postpaid":
         features["client_prepaid"] = False
@@ -410,6 +529,7 @@ async def create_reseller(inp: CreateResellerInput, _=Depends(require_super)):
         "company_name": inp.company_name,
         "slug": slug,
         "admin_email": admin_email_norm,
+        "notification_email": (inp.notification_email or admin_email_norm).strip().lower(),
         "vat_number": inp.vat_number or "",
         "phone": inp.phone or "",
         "address": inp.address or "",
@@ -459,6 +579,7 @@ async def create_reseller(inp: CreateResellerInput, _=Depends(require_super)):
         "created_at": now_iso(),
     })
     reseller.pop("_id", None)
+    reseller["admin_credentials"] = {"email": admin_email_norm, "password": inp.admin_password}
     return reseller
 
 
@@ -546,6 +667,236 @@ async def super_topup_reseller(rid: str, inp: AdminTopUpInput, _=Depends(require
     })
     updated = await db.resellers.find_one({"id": rid}, {"_id": 0})
     return {"ok": True, "credit_balance": round(float(updated.get("credit_balance") or 0.0), 2)}
+
+
+async def _compute_reseller_billing_data(rid: str, date_from: str = "", date_to: str = "") -> Dict[str, Any]:
+    res = await db.resellers.find_one({"id": rid}, {"_id": 0})
+    if not res:
+        raise HTTPException(404, "Reseller non trovato")
+
+    q: Dict[str, Any] = {
+        "reseller_id": rid,
+        "status": {"$nin": ["cancelled", "awaiting_payment", "failed", "dispatch_failed"]},
+    }
+    if date_from or date_to:
+        dt_q: Dict[str, Any] = {}
+        if date_from:
+            dt_q["$gte"] = f"{date_from.strip()}T00:00:00"
+        if date_to:
+            dt_q["$lte"] = f"{date_to.strip()}T23:59:59"
+        q["created_at"] = dt_q
+
+    ships = await db.shipments.find(q, {"_id": 0}).sort("created_at", -1).to_list(10000)
+    users_list = await db.users.find({"reseller_id": rid}, {"_id": 0}).to_list(2000)
+    users_by_id = {u["id"]: u for u in users_list}
+
+    amount_due_standard = 0.0
+    admin_margin_earned = 0.0
+    fees_due_master = 0.0
+    amount_due_premium = 0.0
+    origin_groups: Dict[str, Dict[str, Any]] = {}
+
+    for s in ships:
+        owner = s.get("contract_owner") or ("admin" if s.get("on_master_codes", True) else "reseller")
+        fee_val = round(float(s.get("applied_fee") or 0.0), 2)
+        if owner == "admin":
+            trans_val = round(float(s.get("reseller_transport_cost") or s.get("reseller_cost") or 0.0), 2)
+            base_c = round(float(s.get("carrier_cost") or trans_val), 2)
+            adm_margin = round(max(0.0, trans_val - base_c), 2)
+            amount_due_standard += trans_val
+            admin_margin_earned += adm_margin
+            fees_due_master += fee_val
+        else:
+            trans_val = 0.0
+            amount_due_premium += fee_val
+
+        tot_line = round(trans_val + fee_val, 2)
+        s["_calc_transport_due"] = trans_val
+        s["_calc_fee_due"] = fee_val
+        s["_calc_admin_due"] = tot_line
+
+        uid = s.get("user_id") or rid
+        u_obj = users_by_id.get(uid)
+        is_direct = (not u_obj) or (u_obj.get("role") == "reseller_admin")
+        g_key = f"direct:{rid}" if is_direct else f"user:{uid}"
+        g_name = f"{res.get('company_name', 'Reseller')} (Dirette)" if is_direct else (u_obj.get("company_name") or s.get("user_company_name") or u_obj.get("email") or "Sub-Cliente")
+        if g_key not in origin_groups:
+            origin_groups[g_key] = {
+                "group_key": g_key,
+                "company_name": g_name,
+                "is_reseller_direct": is_direct,
+                "client_billing_type": (u_obj or {}).get("billing_type", "instant"),
+                "shipments_count": 0,
+                "transport_due": 0.0,
+                "fees_due": 0.0,
+                "total_due": 0.0,
+            }
+        grp = origin_groups[g_key]
+        grp["shipments_count"] += 1
+        grp["transport_due"] = round(grp["transport_due"] + trans_val, 2)
+        grp["fees_due"] = round(grp["fees_due"] + fee_val, 2)
+        grp["total_due"] = round(grp["total_due"] + tot_line, 2)
+
+    fees_due_total = round(fees_due_master + amount_due_premium, 2)
+    amount_due_total = round(amount_due_standard + fees_due_total, 2)
+    ledger = await db.reseller_ledger.find({"reseller_id": rid}, {"_id": 0}).sort("created_at", -1).limit(100).to_list(100)
+
+    return {
+        "reseller": res,
+        "shipments_total": len(ships),
+        "amount_due_standard": round(amount_due_standard, 2),
+        "admin_margin_earned": round(admin_margin_earned, 2),
+        "fees_due_master": round(fees_due_master, 2),
+        "amount_due_premium": round(amount_due_premium, 2),
+        "fees_due_total": fees_due_total,
+        "amount_due_total": amount_due_total,
+        "breakdown_by_origin": list(origin_groups.values()),
+        "recent_shipments": ships[:200],
+        "ledger": ledger,
+    }
+
+
+@super_router.get("/resellers/{rid}/billing")
+async def get_reseller_billing(rid: str, date_from: str = "", date_to: str = "", _=Depends(require_super)):
+    return await _compute_reseller_billing_data(rid, date_from=date_from, date_to=date_to)
+
+
+@super_router.get("/resellers/{rid}/billing/export")
+async def export_reseller_billing(rid: str, date_from: str = "", date_to: str = "", _=Depends(require_super)):
+    report = await _compute_reseller_billing_data(rid, date_from=date_from, date_to=date_to)
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Contabilita"
+    ws.append(["Data", "Tracking", "Origine", "Corriere", "Contratto", "Trasporto (€)", "Comm. Piatt. (€)", "Totale (€)"])
+    for s in report["recent_shipments"]:
+        owner = s.get("contract_owner") or ("admin" if s.get("on_master_codes", True) else "reseller")
+        ws.append([
+            (s.get("created_at") or "")[:10],
+            s.get("tracking_number", ""),
+            s.get("user_company_name") or report["reseller"].get("company_name", ""),
+            s.get("carrier_name", ""),
+            "Admin" if owner == "admin" else "Reseller",
+            float(s.get("_calc_transport_due") or 0),
+            float(s.get("_calc_fee_due") or 0),
+            float(s.get("_calc_admin_due") or 0),
+        ])
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    slug = report["reseller"].get("slug") or "reseller"
+    return StreamingResponse(
+        buf,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename=contabilita-{slug}.xlsx"},
+    )
+
+
+@reseller_router.get("/accounting")
+async def get_reseller_accounting(
+    client_id: str = "",
+    date_from: str = "",
+    date_to: str = "",
+    user=Depends(require_admin),
+):
+    rid = user.get("reseller_id")
+    if not rid:
+        raise HTTPException(400, "Reseller non associato")
+
+    sub_users = await db.users.find({"reseller_id": rid, "role": "user"}, {"_id": 0}).to_list(2000)
+    sub_map = {u["id"]: u for u in sub_users}
+    sub_ids = list(sub_map.keys())
+
+    if not sub_ids:
+        return {
+            "totals": {
+                "reseller_cost_total": 0.0,
+                "fees_total": 0.0,
+                "client_price_total": 0.0,
+                "margin_total": 0.0,
+                "shipments_count": 0,
+            },
+            "clients_summary": [],
+            "shipments": [],
+        }
+
+    target_ids = [client_id] if (client_id and client_id in sub_map) else sub_ids
+    q: Dict[str, Any] = {
+        "reseller_id": rid,
+        "user_id": {"$in": target_ids},
+        "status": {"$nin": ["cancelled", "awaiting_payment", "failed", "dispatch_failed"]},
+    }
+    if date_from or date_to:
+        dt_q: Dict[str, Any] = {}
+        if date_from:
+            dt_q["$gte"] = f"{date_from.strip()}T00:00:00"
+        if date_to:
+            dt_q["$lte"] = f"{date_to.strip()}T23:59:59"
+        q["created_at"] = dt_q
+
+    ships = await db.shipments.find(q, {"_id": 0}).sort("created_at", -1).to_list(10000)
+
+    summary_map: Dict[str, Dict[str, Any]] = {}
+    for uid in target_ids:
+        u = sub_map[uid]
+        summary_map[uid] = {
+            "user_id": uid,
+            "company_name": u.get("company_name") or u.get("email") or "Sub-Cliente",
+            "billing_type": u.get("billing_type") or "instant",
+            "shipments_count": 0,
+            "reseller_cost_total": 0.0,
+            "fees_total": 0.0,
+            "client_price_total": 0.0,
+            "unbilled_amount": 0.0,
+            "unbilled_count": 0,
+            "margin_total": 0.0,
+        }
+
+    tot_reseller_cost = 0.0
+    tot_fees = 0.0
+    tot_client_price = 0.0
+    tot_margin = 0.0
+
+    for s in ships:
+        uid = s.get("user_id")
+        if uid not in summary_map:
+            continue
+        fee_val = round(float(s.get("applied_fee") or 0.0), 2)
+        res_cost = round(float(s.get("reseller_cost") or (float(s.get("reseller_transport_cost") or 0.0) + fee_val)), 2)
+        cli_price = round(float(s.get("price") or 0.0), 2)
+        margin_val = round(cli_price - res_cost, 2)
+
+        s["_reseller_cost"] = res_cost
+        s["_applied_fee"] = fee_val
+        s["_margin"] = margin_val
+        s["user_company_name"] = summary_map[uid]["company_name"]
+
+        grp = summary_map[uid]
+        grp["shipments_count"] += 1
+        grp["reseller_cost_total"] = round(grp["reseller_cost_total"] + res_cost, 2)
+        grp["fees_total"] = round(grp["fees_total"] + fee_val, 2)
+        grp["client_price_total"] = round(grp["client_price_total"] + cli_price, 2)
+        grp["margin_total"] = round(grp["margin_total"] + margin_val, 2)
+
+        if grp["billing_type"] == "postpaid" and not s.get("invoiced"):
+            grp["unbilled_amount"] = round(grp["unbilled_amount"] + cli_price, 2)
+            grp["unbilled_count"] += 1
+
+        tot_reseller_cost += res_cost
+        tot_fees += fee_val
+        tot_client_price += cli_price
+        tot_margin += margin_val
+
+    return {
+        "totals": {
+            "reseller_cost_total": round(tot_reseller_cost, 2),
+            "fees_total": round(tot_fees, 2),
+            "client_price_total": round(tot_client_price, 2),
+            "margin_total": round(tot_margin, 2),
+            "shipments_count": len(ships),
+        },
+        "clients_summary": list(summary_map.values()),
+        "shipments": ships[:300],
+    }
 
 
 @super_router.get("/overview")
@@ -639,6 +990,7 @@ async def get_reseller_profile(user=Depends(require_admin)):
 
 
 @reseller_router.patch("/profile")
+@reseller_router.put("/profile")
 async def update_reseller_profile(inp: ResellerProfileInput, user=Depends(require_admin)):
     rid = user.get("reseller_id")
     if not rid:
@@ -667,7 +1019,7 @@ async def update_reseller_profile(inp: ResellerProfileInput, user=Depends(requir
 async def get_reseller_carriers(user=Depends(require_admin)):
     rid = user.get("reseller_id")
     if not rid:
-        return {"catalog": visible_carriers_catalog(), "policies": {}, "credentials": {}}
+        return {"schemas": CARRIER_SCHEMAS, "catalog": visible_carriers_catalog(), "policies": {}, "credentials": {}}
     res = await db.resellers.find_one({"id": rid}, {"_id": 0})
     policies = res.get("carrier_policies") or {}
     creds = dict(res.get("carrier_credentials") or {})
@@ -677,9 +1029,19 @@ async def get_reseller_carriers(user=Depends(require_admin)):
         gls_entry["rate_card"] = normalize_gls_rate_card(gls_entry.get("rate_card"), use_empty_fallback=True)
         creds["gls"] = gls_entry
 
+    catalog = visible_carriers_catalog()
+    pol_map = {c["id"]: _normalize_policy(policies.get(c["id"])) for c in catalog}
+    carriers_list = [
+        {"carrier_id": c["id"], "name": c["name"], "policy": pol_map[c["id"]]}
+        for c in catalog
+        if pol_map[c["id"]] != "disabled"
+    ]
+
     return {
-        "catalog": visible_carriers_catalog(),
-        "policies": {c["id"]: _normalize_policy(policies.get(c["id"])) for c in visible_carriers_catalog()},
+        "schemas": CARRIER_SCHEMAS,
+        "catalog": catalog,
+        "carriers": carriers_list,
+        "policies": pol_map,
         "credentials": creds,
         "fee_on_admin_codes": res.get("fee_on_admin_codes", 0.50),
         "per_shipment_fee": res.get("per_shipment_fee", 0.25),
@@ -697,7 +1059,7 @@ async def save_reseller_carrier(carrier_id: str, inp: CarrierCredInput, user=Dep
     pol = _normalize_policy((res.get("carrier_policies") or {}).get(carrier_id))
     if pol != "reseller_only":
         raise HTTPException(403, "Questo corriere non è configurato in modalità 'Codici Propri Reseller'")
-    vals = {k: v.strip() for k, v in inp.values.items() if v and v.strip()}
+    vals = {k: v.strip() for k, v in (inp.values or {}).items() if v and v.strip()}
     prev_entry = ((res.get("carrier_credentials") or {}).get(carrier_id)) or {}
     merged_vals = vals if vals else (prev_entry.get("values") or {})
     if not merged_vals and inp.rate_card is None:
