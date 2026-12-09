@@ -1,0 +1,218 @@
+import React, { useState, useEffect } from "react";
+import { api } from "@/lib/api";
+import { useAuth } from "@/lib/auth";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { toast } from "sonner";
+import { Sliders, Truck, Buildings, FloppyDisk } from "@phosphor-icons/react";
+
+export default function ResellerPreferences() {
+  const { refresh } = useAuth();
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+
+  const [form, setForm] = useState({
+    company_name: "",
+    vat_number: "",
+    phone: "",
+    address: "",
+    postal_code: "",
+    city: "",
+    province: "",
+    country: "IT",
+    auto_pickup_mode: "manual",
+    default_pickup_ready: "10:00",
+    default_pickup_close: "18:00",
+  });
+
+  useEffect(() => {
+    api.get("/reseller/profile")
+      .then((r) => {
+        const d = r.data || {};
+        setForm({
+          company_name: d.company_name || "",
+          vat_number: d.vat_number || "",
+          phone: d.phone || "",
+          address: d.address || "",
+          postal_code: d.postal_code || "",
+          city: d.city || "",
+          province: d.province || "",
+          country: d.country || "IT",
+          auto_pickup_mode: d.auto_pickup_mode || "manual",
+          default_pickup_ready: d.default_pickup_ready || "10:00",
+          default_pickup_close: d.default_pickup_close || "18:00",
+        });
+      })
+      .catch(() => toast.error("Errore caricamento preferenze agenzia"))
+      .finally(() => setLoading(false));
+  }, []);
+
+  const setField = (k) => (e) => setForm((prev) => ({ ...prev, [k]: e.target.value }));
+
+  const handleSave = async (e) => {
+    e.preventDefault();
+    setSaving(true);
+    try {
+      await api.patch("/reseller/profile", form);
+      await refresh();
+      toast.success("Preferenze agenzia salvate con successo!");
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || "Errore durante il salvataggio delle preferenze");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  if (loading) {
+    return <div className="p-8 text-sm text-slate-500">Caricamento preferenze…</div>;
+  }
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <div className="label-caps text-orange-600 mb-1 flex items-center gap-1.5">
+          <Sliders size={14} weight="fill" /> Configurazione Agenzia
+        </div>
+        <h1 className="text-4xl font-black tracking-tighter text-slate-900" style={{ fontFamily: "Chivo" }}>
+          Le Mie Preferenze
+        </h1>
+        <p className="text-sm text-slate-500 mt-1">
+          Personalizza le regole operative della tua agenzia, l&apos;indirizzo sede predefinito e le automazioni sui ritiri corriere.
+        </p>
+      </div>
+
+      <form onSubmit={handleSave} className="space-y-6">
+        {/* Preferenza 1: Automazione Ritiri Corriere */}
+        <div className="bg-white border-2 border-slate-200 rounded-sm p-6 space-y-5">
+          <div className="flex items-center gap-2.5 border-b border-slate-100 pb-3">
+            <Truck size={22} weight="fill" className="text-orange-600 shrink-0" />
+            <div>
+              <h2 className="text-lg font-bold text-slate-900" style={{ fontFamily: "Chivo" }}>
+                Prenotazione Ritiro Corriere (Pickup) in Preventivo
+              </h2>
+              <p className="text-xs text-slate-500">
+                Stabilisci se pre-selezionare automaticamente la richiesta di ritiro già nel preventivatore per includerne l&apos;eventuale costo e prenotarlo alla creazione dell&apos;etichetta.
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-4">
+            <div className="md:col-span-6">
+              <Label className="label-caps">Regola Ritiro Automatico</Label>
+              <Select
+                value={form.auto_pickup_mode}
+                onValueChange={(v) => setForm((p) => ({ ...p, auto_pickup_mode: v }))}
+              >
+                <SelectTrigger className="mt-1.5 rounded-sm h-10 bg-white">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="manual">Manuale (prenota solo dopo aver creato l&apos;etichetta)</SelectItem>
+                  <SelectItem value="external_sender">Solo triangolazioni / mittente diverso dalla sede agenzia</SelectItem>
+                  <SelectItem value="always">Automatico per tutte le spedizioni</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div className="md:col-span-3">
+              <Label className="label-caps">Fascia Ritiro Dalle</Label>
+              <Input
+                type="time"
+                value={form.default_pickup_ready}
+                onChange={setField("default_pickup_ready")}
+                className="mt-1.5 rounded-sm h-10"
+              />
+            </div>
+
+            <div className="md:col-span-3">
+              <Label className="label-caps">Fascia Ritiro Alle</Label>
+              <Input
+                type="time"
+                value={form.default_pickup_close}
+                onChange={setField("default_pickup_close")}
+                className="mt-1.5 rounded-sm h-10"
+              />
+            </div>
+          </div>
+
+          {form.auto_pickup_mode === "external_sender" && (
+            <div className="bg-amber-50 border border-amber-200 rounded-sm p-3 text-xs text-amber-950">
+              <b>Come funziona:</b> quando il mittente della spedizione coincide con l&apos;indirizzo della tua sede agenzia impostato qui sotto, il ritiro resta disattivato (ideale se hai già il passaggio giornaliero fisso del corriere); quando invece il mittente è diverso (ritiro presso cliente o fornitore), il ritiro viene attivato automaticamente nel preventivo.
+            </div>
+          )}
+        </div>
+
+        {/* Preferenza 2: Dati Sede Agenzia */}
+        <div className="bg-white border border-slate-200 rounded-sm p-6 space-y-5">
+          <div className="flex items-center gap-2.5 border-b border-slate-100 pb-3">
+            <Buildings size={22} weight="fill" className="text-orange-600 shrink-0" />
+            <div>
+              <h2 className="text-lg font-bold text-slate-900" style={{ fontFamily: "Chivo" }}>
+                Indirizzo Sede Agenzia (Mittente Predefinito)
+              </h2>
+              <p className="text-xs text-slate-500">
+                Utilizzato come indirizzo mittente predefinito nelle tue spedizioni e come indirizzo di riferimento per la regola ritiri.
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <Label className="label-caps">Ragione Sociale Agenzia*</Label>
+              <Input value={form.company_name} onChange={setField("company_name")} className="mt-1.5 rounded-sm h-10" required />
+            </div>
+            <div>
+              <Label className="label-caps">Partita IVA</Label>
+              <Input value={form.vat_number} onChange={setField("vat_number")} className="mt-1.5 rounded-sm h-10" />
+            </div>
+            <div>
+              <Label className="label-caps">Telefono Sede</Label>
+              <Input value={form.phone} onChange={setField("phone")} className="mt-1.5 rounded-sm h-10" />
+            </div>
+            <div>
+              <Label className="label-caps">Indirizzo Sede (Via e Civico)*</Label>
+              <Input value={form.address} onChange={setField("address")} placeholder="es. Via Dante 10" className="mt-1.5 rounded-sm h-10" />
+            </div>
+            <div>
+              <Label className="label-caps">CAP*</Label>
+              <Input value={form.postal_code} onChange={setField("postal_code")} placeholder="20121" className="mt-1.5 rounded-sm h-10" />
+            </div>
+            <div>
+              <Label className="label-caps">Città*</Label>
+              <Input value={form.city} onChange={setField("city")} placeholder="Milano" className="mt-1.5 rounded-sm h-10" />
+            </div>
+            <div>
+              <Label className="label-caps">Provincia (2 lettere)</Label>
+              <Input
+                value={form.province}
+                maxLength={2}
+                onChange={(e) => setForm((p) => ({ ...p, province: e.target.value.toUpperCase() }))}
+                placeholder="MI"
+                className="mt-1.5 rounded-sm h-10"
+              />
+            </div>
+            <div>
+              <Label className="label-caps">Nazione (ISO 2)</Label>
+              <Input
+                value={form.country}
+                maxLength={2}
+                onChange={(e) => setForm((p) => ({ ...p, country: e.target.value.toUpperCase() }))}
+                placeholder="IT"
+                className="mt-1.5 rounded-sm h-10"
+              />
+            </div>
+          </div>
+
+          <div className="flex justify-end pt-2">
+            <Button type="submit" disabled={saving} className="bg-orange-600 hover:bg-orange-700 rounded-sm h-10 px-6 font-bold">
+              <FloppyDisk size={16} weight="fill" className="mr-2" />
+              {saving ? "Salvataggio…" : "Salva Preferenze"}
+            </Button>
+          </div>
+        </div>
+      </form>
+    </div>
+  );
+}
