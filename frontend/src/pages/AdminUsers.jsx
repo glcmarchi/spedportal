@@ -75,6 +75,7 @@ export default function AdminUsers() {
   const [accFrom, setAccFrom] = useState("");
   const [accTo, setAccTo] = useState("");
   const [accLoading, setAccLoading] = useState(false);
+  const [accError, setAccError] = useState("");
 
   const load = async () => {
     try {
@@ -89,11 +90,15 @@ export default function AdminUsers() {
     if (user?.role === "reseller_admin") {
       try {
         const pRes = await api.get("/reseller/profile");
-        setNotifEmail(pRes.data?.notification_email || "");
+        setNotifEmail(pRes.data?.notification_email || pRes.data?.admin_email || "");
       } catch {}
       try {
         const cRes = await api.get("/reseller/carriers");
-        const list = (cRes.data?.carriers || []).map((c) => ({ id: c.carrier_id, name: c.name }));
+        const catalog = cRes.data?.catalog || [];
+        const policies = cRes.data?.policies || {};
+        const list = catalog
+          .filter((c) => policies[c.id] !== "disabled")
+          .map((c) => ({ id: c.id, name: c.name }));
         setAvailableCarriers(list);
       } catch {
         setAvailableCarriers([]);
@@ -117,6 +122,7 @@ export default function AdminUsers() {
   const loadAccounting = async (cid = accClientFilter, fromDt = accFrom, toDt = accTo) => {
     if (user?.role !== "reseller_admin") return;
     setAccLoading(true);
+    setAccError("");
     try {
       const params = new URLSearchParams();
       if (cid && cid !== "all") params.set("client_id", cid);
@@ -125,8 +131,9 @@ export default function AdminUsers() {
       const qs = params.toString() ? `?${params.toString()}` : "";
       const r = await api.get(`/reseller/accounting${qs}`);
       setAccounting(r.data);
-    } catch {
-      toast.error("Errore caricamento contabilità sub-clienti");
+    } catch (err) {
+      setAccounting(null);
+      setAccError(err?.response?.data?.detail || "Contabilità sub-clienti non ancora disponibile o errore di caricamento.");
     } finally {
       setAccLoading(false);
     }
@@ -136,9 +143,6 @@ export default function AdminUsers() {
     if (!user) return;
     load();
     loadLedger("all");
-    if (user?.role === "reseller_admin") {
-      loadAccounting("all", "", "");
-    }
   }, [user]);
 
   const defaultRateId = rates[0]?.id || "";
@@ -152,7 +156,7 @@ export default function AdminUsers() {
   const saveNotifEmail = async () => {
     setSavingProfile(true);
     try {
-      await api.put("/reseller/profile", { notification_email: notifEmail });
+      await api.patch("/reseller/profile", { notification_email: notifEmail });
       toast.success("Email ricezione notifiche aggiornata!");
     } catch (err) {
       toast.error(err?.response?.data?.detail || "Errore aggiornamento email");
@@ -323,7 +327,9 @@ export default function AdminUsers() {
     try {
       const r = await api.post(`/admin/invoices/generate/${id}`);
       toast.success(`Fattura ${r.data.invoice_number} creata`);
-      loadAccounting(accClientFilter, accFrom, accTo);
+      if (tab === "accounting") {
+        loadAccounting(accClientFilter, accFrom, accTo);
+      }
     } catch (err) {
       toast.error(err?.response?.data?.detail || "Errore");
     }
@@ -429,6 +435,12 @@ export default function AdminUsers() {
               </Button>
             )}
           </div>
+
+          {accError && (
+            <div className="bg-amber-50 border border-amber-200 text-amber-900 rounded-sm p-4 text-xs">
+              {accError}
+            </div>
+          )}
 
           {accounting && (
             <>
