@@ -1364,12 +1364,80 @@ async def quote_shipment(q: QuoteRequest, user=Depends(require_approved)):
     return full
 
 
+def _demo_pickup_locations(address: Address, options: dict) -> List[Dict[str, Any]]:
+    """Restituisce punti di ritiro dimostrativi SOLO quando DEMO_MODE=true."""
+    cc = (address.country or "IT").strip().upper()
+    cap = (address.postal_code or ("20121" if cc == "IT" else "10001")).strip()
+    city = (address.city or ("Milano" if cc == "IT" else "New York")).strip()
+    prov = (address.province or ("MI" if cc == "IT" else "")).strip().upper()
+
+    demo_list: List[Dict[str, Any]] = []
+    if cc == "IT" and "gls" in options:
+        demo_list.append({
+            "id": "MI1",
+            "carrier_id": "gls",
+            "carrier_name": "GLS Italy",
+            "type": "Fermo Deposito GLS (Demo)",
+            "name": f"GLS Fermo Deposito - Sede {city}",
+            "address": "Via delle Industrie 18",
+            "postal_code": cap,
+            "city": city,
+            "province": prov,
+            "country": "IT",
+            "distance_km": 1.4,
+            "hours": "Lun-Ven 08:30-18:30 · Sab 09:00-12:00",
+            "lat": 45.4642,
+            "lng": 9.1900,
+        })
+    if "ups" in options:
+        demo_list.append({
+            "id": "U998877",
+            "carrier_id": "ups",
+            "carrier_name": "UPS",
+            "type": "UPS Access Point (Demo)",
+            "name": f"UPS Access Point - Edicola Tabacchi {city}",
+            "address": "Corso Vittorio Emanuele 42" if cc == "IT" else "350 5th Ave",
+            "postal_code": cap,
+            "city": city,
+            "province": prov,
+            "country": cc,
+            "distance_km": 0.6,
+            "hours": "Lun-Sab 07:30-20:00",
+            "lat": 45.4654 if cc == "IT" else 40.7484,
+            "lng": 9.1859 if cc == "IT" else -73.9857,
+        })
+    if "tnt" in options:
+        demo_list.append({
+            "id": "FDX-LOCKER-01",
+            "carrier_id": "tnt",
+            "carrier_name": "FedEx",
+            "type": "FedEx Locker / Point (Demo)",
+            "name": f"FedEx Self-Service Locker {city} Centro",
+            "address": "Piazza della Repubblica 12" if cc == "IT" else "200 Park Ave",
+            "postal_code": cap,
+            "city": city,
+            "province": prov,
+            "country": cc,
+            "distance_km": 1.1,
+            "hours": "24/7 Self-Service Locker",
+            "lat": 45.4781 if cc == "IT" else 40.7536,
+            "lng": 9.1965 if cc == "IT" else -73.9766,
+        })
+    return demo_list
+
+
 @api_router.post("/shipments/locations")
 async def search_pickup_locations(inp: SearchLocationsInput, user=Depends(require_approved)):
     """Cerca punti di ritiro / locker / fermo deposito per tutti i corrieri attivi sulla tratta."""
     cc = (inp.address.country or "IT").strip().upper()
     zone_macro = "NAZ" if cc == "IT" else ("UE" if cc in EU_COUNTRIES else "WORLD")
     options = await _resolve_tenant_carrier_options(user, zone_macro)
+
+    if DEMO_MODE:
+        demo_locs = _demo_pickup_locations(inp.address, options)
+        if inp.carrier_id:
+            demo_locs = [l for l in demo_locs if l["carrier_id"] == inp.carrier_id]
+        return {"locations": demo_locs}
 
     target_cids = [inp.carrier_id] if inp.carrier_id else list(options.keys())
     tasks = []
@@ -2699,4 +2767,3 @@ app.add_middleware(
 @app.on_event("shutdown")
 async def shutdown_db_client():
     client.close()
-
