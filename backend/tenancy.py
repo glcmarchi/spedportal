@@ -764,12 +764,19 @@ async def delete_reseller_carrier(carrier_id: str, user=Depends(require_admin)):
 
 async def bootstrap_multitenant():
     await _ensure_master_carriers_doc()
+    if not DEMO_MODE:
+        return
+
+    demo_policies = {c["id"]: "admin_only" for c in ALL_CARRIERS}
+    demo_features = dict(DEFAULT_FEATURES)
+    demo_surcharges = dict(DEFAULT_SURCHARGES)
+
     existing = await db.resellers.find_one({"slug": "default"})
     if not existing:
         rid = new_id()
         await db.resellers.insert_one({
             "id": rid,
-            "company_name": "SpedPortal Italia",
+            "company_name": "SpedPortal Demo",
             "slug": "default",
             "admin_email": "agency@spedportal.it",
             "vat_number": "IT12345678901",
@@ -779,18 +786,18 @@ async def bootstrap_multitenant():
             "city": "Milano",
             "province": "MI",
             "country": "IT",
-            "plan": "pro",
-            "monthly_fee": 79.0,
-            "per_shipment_fee": 0.25,
+            "plan": "enterprise",
+            "monthly_fee": PLANS["enterprise"]["monthly_fee"],
+            "per_shipment_fee": PLANS["enterprise"]["default_per_shipment_fee"],
             "fee_on_admin_codes": 0.50,
             "billing_type": "postpaid",
             "credit_balance": 0.0,
-            "carrier_policies": {c["id"]: "admin_only" for c in ALL_CARRIERS},
+            "carrier_policies": demo_policies,
             "admin_carrier_markups": {},
             "carrier_credentials": {},
-            "features": dict(DEFAULT_FEATURES),
-            "enabled_surcharges": dict(DEFAULT_SURCHARGES),
-            "allow_ddp": False,
+            "features": demo_features,
+            "enabled_surcharges": demo_surcharges,
+            "allow_ddp": True,
             "auto_pickup_mode": "manual",
             "default_pickup_ready": "10:00",
             "default_pickup_close": "18:00",
@@ -801,7 +808,7 @@ async def bootstrap_multitenant():
             "id": new_id(),
             "email": "agency@spedportal.it",
             "password": hash_pw("Agency@2026"),
-            "company_name": "SpedPortal Italia",
+            "company_name": "SpedPortal Demo",
             "phone": "+39 02 1234567",
             "role": "reseller_admin",
             "reseller_id": rid,
@@ -819,3 +826,17 @@ async def bootstrap_multitenant():
             "carrier_markups": {c["id"]: normalize_markup_rule(20.0, 20.0, 0.0) for c in ALL_CARRIERS},
             "created_at": now_iso(),
         })
+    else:
+        await db.resellers.update_one(
+            {"id": existing["id"]},
+            {"$set": {
+                "plan": "enterprise",
+                "monthly_fee": PLANS["enterprise"]["monthly_fee"],
+                "billing_type": "postpaid",
+                "carrier_policies": demo_policies,
+                "features": demo_features,
+                "enabled_surcharges": demo_surcharges,
+                "allow_ddp": True,
+                "active": True,
+            }},
+        )
