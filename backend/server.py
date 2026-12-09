@@ -987,6 +987,7 @@ def _build_quote_option(
     opt: dict,
     reseller_mk_pair: Dict[str, float],
     missing_surcharges: Optional[List[str]] = None,
+    rate_source: str = "api",
 ) -> dict:
     admin_freight_pct = opt["admin_markup_percent"] if opt["owner"] == "admin" else 0.0
     admin_surch_pct = opt.get("admin_surcharge_markup_percent", 0.0) if opt["owner"] == "admin" else 0.0
@@ -1017,6 +1018,7 @@ def _build_quote_option(
         "color": color,
         "service_type": service_type,
         "is_live": is_live,
+        "rate_source": rate_source,
         "is_alternative": bool(missing_surcharges),
         "missing_surcharges": list(missing_surcharges or []),
         "carrier_cost": carrier_cost,
@@ -1099,13 +1101,14 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
                         rate_card=opt.get("rate_card"),
                     )
                     for lr in rates:
+                        r_src = lr.get("rate_source", "rate_card")
                         quotes.append(
                             _build_quote_option(
                                 cid=cid,
                                 carrier_label=lr["service_name"],
                                 color=c["color"],
                                 service_type=lr["service_type"],
-                                is_live=not DEMO_MODE,
+                                is_live=(not DEMO_MODE and r_src == "api"),
                                 carrier_cost=lr["carrier_cost"],
                                 raw_freight=lr["base_charge"],
                                 raw_surcharge_items=list(lr["surcharge_list"]),
@@ -1116,6 +1119,7 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
                                 opt=opt,
                                 reseller_mk_pair=reseller_mk_pair,
                                 missing_surcharges=None,
+                                rate_source=r_src,
                             )
                         )
                 except Exception as e:
@@ -1226,6 +1230,7 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
                             opt=opt,
                             reseller_mk_pair=reseller_mk_pair,
                             missing_surcharges=matched_cfg["missing"] if is_alt else None,
+                            rate_source="api",
                         )
                     )
             elif last_err:
@@ -1251,6 +1256,7 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
                     opt=opt,
                     reseller_mk_pair=reseller_mk_pair,
                     missing_surcharges=None,
+                    rate_source="demo" if DEMO_MODE else "rate_card",
                 )
             )
 
