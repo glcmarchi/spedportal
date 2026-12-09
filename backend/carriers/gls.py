@@ -70,6 +70,7 @@ def default_gls_rate_card() -> Dict[str, Any]:
         "residential_fixed": 0.0,
         "saturday_fixed": 0.0,
         "neutral_fixed": 0.0,
+        "pickup_fixed": 0.0,
     }
 
 
@@ -92,6 +93,7 @@ def empty_gls_rate_card() -> Dict[str, Any]:
         "residential_fixed": 0.0,
         "saturday_fixed": 0.0,
         "neutral_fixed": 0.0,
+        "pickup_fixed": 0.0,
     }
 
 
@@ -140,6 +142,7 @@ def normalize_gls_rate_card(raw: Optional[Dict[str, Any]], use_empty_fallback: b
         "residential_fixed": round(max(0.0, float(raw.get("residential_fixed", 0.0) or 0.0)), 2),
         "saturday_fixed": round(max(0.0, float(raw.get("saturday_fixed", 0.0) or 0.0)), 2),
         "neutral_fixed": round(max(0.0, float(raw.get("neutral_fixed", 0.0) or 0.0)), 2),
+        "pickup_fixed": round(max(0.0, float(raw.get("pickup_fixed", 0.0) or 0.0)), 2),
     }
 
 
@@ -243,6 +246,7 @@ def calculate_gls_cost_from_rate_card(
     residential_delivery: bool = False,
     cod_amount: float = 0.0,
     neutral_delivery: bool = False,
+    pickup_requested: bool = False,
 ) -> Dict[str, Any]:
     if not rate_card or not isinstance(rate_card, dict):
         return {"carrier_cost": 0.0}
@@ -354,6 +358,13 @@ def calculate_gls_cost_from_rate_card(
             "type": "NEUTRAL",
             "label": "Consegna Neutra",
             "amount": round(card["neutral_fixed"], 2),
+        })
+
+    if pickup_requested and card["pickup_fixed"] > 0:
+        surcharge_items.append({
+            "type": "PICKUP",
+            "label": "Ritiro a Domicilio GLS",
+            "amount": round(card["pickup_fixed"], 2),
         })
 
     surcharges_total = round(sum(x["amount"] for x in surcharge_items), 2)
@@ -588,7 +599,7 @@ async def _try_gls_api_quotation(
 
 
 class GLSProvider(CarrierProvider):
-    """Connettore GLS Italy (MU.162): preventivo ibrido API/Listino + WebService spedizioni, etichette, check address, chiusura manifest e tracking."""
+    """Connettore GLS Italy (MU.162): preventivo ibrido API/Listino + WebService spedizioni, etichette, check address, locator Fermo Deposito, chiusura manifest e tracking."""
 
     carrier_id = "gls"
     carrier_name = "GLS Italy"
@@ -614,6 +625,7 @@ class GLSProvider(CarrierProvider):
         residential_delivery: bool = False,
         cod_amount: float = 0.0,
         neutral_delivery: bool = False,
+        pickup_requested: bool = False,
         carrier_values: Optional[Dict[str, Any]] = None,
         rate_card: Optional[Dict[str, Any]] = None,
         **kwargs,
@@ -668,6 +680,7 @@ class GLSProvider(CarrierProvider):
             residential_delivery=residential_delivery,
             cod_amount=cod_amount,
             neutral_delivery=neutral_delivery,
+            pickup_requested=pickup_requested,
         )
         if calc["carrier_cost"] <= 0:
             return []
@@ -706,6 +719,7 @@ class GLSProvider(CarrierProvider):
         saturday_delivery: bool = False,
         residential_delivery: bool = False,
         cod_amount: float = 0.0,
+        pickup_point: Optional[Dict[str, Any]] = None,
         carrier_values: Optional[Dict[str, Any]] = None,
         **kwargs,
     ) -> Dict[str, Any]:
@@ -725,6 +739,17 @@ class GLSProvider(CarrierProvider):
 
         bda_ref = uuid.uuid4().hex[:10].upper()
         base_prog = int(datetime.now(timezone.utc).strftime("%H%M%S")) * 100
+
+        fermo_deposito_tags = ""
+        if pickup_point and pickup_point.get("carrier_id") == "gls":
+            depot_code = (pickup_point.get("id") or "").strip().upper()
+            if depot_code:
+                fermo_deposito_tags = (
+                    f"<FermoDeposito>s</FermoDeposito>"
+                    f"<SiglaSedeFermoDeposito>{_xml_escape(depot_code[:4])}</SiglaSedeFermoDeposito>"
+                )
+            else:
+                fermo_deposito_tags = "<FermoDeposito>s</FermoDeposito>"
 
         parcel_xml_blocks = []
         for idx, p in enumerate(parcels, start=1):
@@ -774,6 +799,7 @@ class GLSProvider(CarrierProvider):
                 f"<PersonaRiferimento>{_xml_escape((recipient.get('reference') or '')[:50])}</PersonaRiferimento>"
                 f"<TelefonoDestinatario>{_xml_escape((recipient.get('phone') or '')[:16])}</TelefonoDestinatario>"
                 f"<TelefonoMittente>{_xml_escape((sender.get('phone') or '')[:16])}</TelefonoMittente>"
+                f"{fermo_deposito_tags}"
                 f"</Parcel>"
             )
 
@@ -1085,6 +1111,101 @@ class GLSProvider(CarrierProvider):
         except Exception as e:
             logger.warning("GLS CheckAddress warning: %s", e)
             return {"supported": False}
+
+    async def search_locations(
+        self,
+        address: Dict[str, Any],
+        carrier_values: Optional[Dict[str, Any]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Manuale MU.162 par. 4.13: cerca le sedi GLS Fermo Deposito / Parcel Shop tramite CheckDepotPickup."""
+        cc = (address.get("country") or "IT").strip().upper()
+        if cc != "IT":
+            return []
+
+        creds = carrier_values or {}
+        sede = (creds.get("sede") or "").strip().upper()
+        codice_cliente = (creds.get("customer_code") or "").strip()
+        password = (creds.get("password") or "").strip()
+        if not (sede and codice_cliente and password):
+            return []
+
+        soap_envelope = f"""<?xml version="1.0" encoding="utf-8"?>
+<soap:Envelope xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
+  <soap:Body>
+    <CheckDepotPickup xmlns="https://checkaddress.gls-italy.com/">
+      <SedeGls>{_xml_escape(sede)}</SedeGls>
+      <CodiceClienteGls>{_xml_escape(codice_cliente)}</CodiceClienteGls>
+      <PasswordClienteGls>{_xml_escape(password)}</PasswordClienteGls>
+      <Indirizzo>{_xml_escape((address.get("address") or "")[:35])}</Indirizzo>
+      <Localita>{_xml_escape((address.get("city") or "")[:30])}</Localita>
+      <ZipCode>{_xml_escape((address.get("postal_code") or "")[:5])}</ZipCode>
+      <Provincia>{_xml_escape((address.get("province") or "")[:2].upper())}</Provincia>
+    </CheckDepotPickup>
+  </soap:Body>
+</soap:Envelope>"""
+
+        results: List[Dict[str, Any]] = []
+        try:
+            async with httpx.AsyncClient(timeout=14.0) as client:
+                resp = await client.post(
+                    GLS_CHECK_ADDRESS_URL,
+                    content=soap_envelope.encode("utf-8"),
+                    headers={
+                        "Content-Type": "text/xml; charset=utf-8",
+                        "SOAPAction": '"https://checkaddress.gls-italy.com/CheckDepotPickup"',
+                    },
+                )
+                if resp.status_code != 200:
+                    return []
+                inner = _extract_soap_inner_xml(resp.text, "CheckDepotPickupResult")
+                if inner is None:
+                    return []
+
+                seen_codes = set()
+                for node in inner.iter():
+                    tag_clean = node.tag.split("}")[-1].lower()
+                    if tag_clean in ("depot", "sede", "pickup", "parcel", "table", "row"):
+                        children_map = {c.tag.split("}")[-1].lower(): (c.text or "").strip() for c in node}
+                        sigla = (
+                            children_map.get("siglasede")
+                            or children_map.get("sigla")
+                            or children_map.get("codice")
+                            or ""
+                        ).upper()
+                        nome = (
+                            children_map.get("descrizionesede")
+                            or children_map.get("denominazione")
+                            or children_map.get("descrizione")
+                            or (f"Sede GLS {sigla}" if sigla else "")
+                        )
+                        addr = children_map.get("indirizzo") or ""
+                        city = children_map.get("localita") or children_map.get("citta") or address.get("city", "")
+                        cap = children_map.get("zipcode") or children_map.get("cap") or address.get("postal_code", "")
+                        prov = (children_map.get("provincia") or address.get("province", "")).upper()
+                        tel = children_map.get("telefono") or ""
+                        orari = children_map.get("orari") or "Lun-Ven 08:30-18:30"
+
+                        if (sigla or addr) and sigla not in seen_codes:
+                            seen_codes.add(sigla or addr)
+                            results.append({
+                                "id": sigla or f"GLS-{len(results)+1}",
+                                "carrier_id": "gls",
+                                "carrier_name": "GLS Italy",
+                                "type": "Fermo Deposito GLS",
+                                "name": f"GLS Fermo Deposito - {nome}" if nome else f"Sede GLS {sigla}",
+                                "address": addr or f"Sede GLS {city}",
+                                "postal_code": cap,
+                                "city": city,
+                                "province": prov,
+                                "country": "IT",
+                                "distance_km": None,
+                                "hours": f"{orari}{f' · Tel. {tel}' if tel else ''}",
+                                "lat": None,
+                                "lng": None,
+                            })
+        except Exception as e:
+            logger.warning("GLS CheckDepotPickup warning: %s", e)
+        return results
 
     async def schedule_pickup(self, **kwargs) -> Dict[str, Any]:
         return {
