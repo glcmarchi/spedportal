@@ -26,6 +26,7 @@ import AdminUsers from "@/pages/AdminUsers";
 import AdminRates from "@/pages/AdminRates";
 import AdminBroadcast from "@/pages/AdminBroadcast";
 import ResellerCarriers from "@/pages/ResellerCarriers";
+import ResellerPreferences from "@/pages/ResellerPreferences";
 import SuperAdmin from "@/pages/SuperAdmin";
 
 function Protected({ children }) {
@@ -80,6 +81,7 @@ export default function App() {
           <Route path="/admin/users" element={<Protected><AdminRoute><AdminUsers /></AdminRoute></Protected>} />
           <Route path="/admin/rates" element={<Protected><AdminRoute><AdminRates /></AdminRoute></Protected>} />
           <Route path="/admin/carriers" element={<Protected><AdminRoute><ResellerCarriers /></AdminRoute></Protected>} />
+          <Route path="/admin/preferences" element={<Protected><AdminRoute><ResellerPreferences /></AdminRoute></Protected>} />
           <Route path="/admin/broadcasts" element={<Protected><AdminRoute><AdminBroadcast /></AdminRoute></Protected>} />
           <Route path="/super-admin" element={<Protected><SuperRoute><SuperAdmin /></SuperRoute></Protected>} />
           <Route path="/super" element={<Protected><SuperRoute><SuperAdmin /></SuperRoute></Protected>} />
