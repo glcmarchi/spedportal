@@ -242,7 +242,6 @@ def calculate_gls_cost_from_rate_card(
         return {"carrier_cost": 0.0}
 
     card = normalize_gls_rate_card(rate_card, use_empty_fallback=True)
-    # Se il listino non ha ancora tariffe configurate (> 0), non restituire preventivo fittizio a 0 €
     if not any(float(t.get("base_cost") or 0) > 0 for t in card["tiers"]):
         return {"carrier_cost": 0.0}
 
