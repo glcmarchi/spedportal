@@ -1,8 +1,10 @@
 import React, { useState, useEffect, useMemo } from "react";
 import { api } from "@/lib/api";
+import { COUNTRIES, CountryFlag } from "@/pages/NewShipment";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { toast } from "sonner";
 import { MapPin, MagnifyingGlass, Clock, CheckCircle, NavigationArrow } from "@phosphor-icons/react";
@@ -27,12 +29,12 @@ export default function PickupPointModal({
   selectedPoint,
   onSelectPoint,
 }) {
+  const [country, setCountry] = useState((initialAddress?.country || "IT").toUpperCase());
   const [postalCode, setPostalCode] = useState(initialAddress?.postal_code || "");
   const [city, setCity] = useState(initialAddress?.city || "");
   const [cityOptions, setCityOptions] = useState([]);
   const [street, setStreet] = useState(initialAddress?.address || "");
   const [province, setProvince] = useState(initialAddress?.province || "");
-  const [country, setCountry] = useState(initialAddress?.country || "IT");
 
   const [carrierFilter, setCarrierFilter] = useState("all");
   const [locations, setLocations] = useState([]);
@@ -45,21 +47,21 @@ export default function PickupPointModal({
     const cty = initialAddress?.city || "";
     const str = initialAddress?.address || "";
     const prv = initialAddress?.province || "";
-    const cc = initialAddress?.country || "IT";
+    const cc = (initialAddress?.country || "IT").toUpperCase();
+    setCountry(cc);
     setPostalCode(cap);
     setCity(cty);
     setCityOptions([]);
     setStreet(str);
     setProvince(prv);
-    setCountry(cc);
     if (cap || cty) {
       runSearch({ postal_code: cap, city: cty, address: str, province: prv, country: cc });
     }
   }, [open]);
 
-  const lookupCap = async (rawCap) => {
+  const lookupCap = async (rawCap, overrideCountry = null) => {
     const cleanCap = (rawCap || "").trim();
-    const cc = (country || "IT").toUpperCase();
+    const cc = (overrideCountry || country || "IT").toUpperCase();
     if (!cleanCap) return;
     try {
       const r = await api.get(`/geo/lookup?country=${cc}&cap=${encodeURIComponent(cleanCap)}`);
@@ -153,27 +155,55 @@ export default function PickupPointModal({
         <div className="p-6 space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 bg-slate-50 border border-slate-200 rounded-sm p-3.5">
             <div className="sm:col-span-3">
-              <Label className="label-caps">CAP</Label>
+              <Label className="label-caps">Nazione</Label>
+              <div className="flex items-center gap-1.5 mt-1">
+                <CountryFlag code={country} />
+                <Select
+                  value={country}
+                  onValueChange={(v) => {
+                    const up = v.toUpperCase();
+                    setCountry(up);
+                    setCityOptions([]);
+                    setPostalCode("");
+                    setCity("");
+                    setProvince("");
+                  }}
+                >
+                  <SelectTrigger className="h-9 rounded-sm bg-white text-xs flex-1">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent className="max-h-64">
+                    {COUNTRIES.map((c) => (
+                      <SelectItem key={c.code} value={c.code}>
+                        {c.name} ({c.code})
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
+            <div className="sm:col-span-2">
+              <Label className="label-caps">CAP / ZIP</Label>
               <Input
                 value={postalCode}
                 onChange={(e) => {
                   const v = e.target.value;
                   setPostalCode(v);
-                  if ((country || "IT").toUpperCase() === "IT" && v.replace(/\D/g, "").length === 5) {
-                    lookupCap(v);
+                  if (country === "IT" && v.replace(/\D/g, "").length === 5) {
+                    lookupCap(v, "IT");
                   }
                 }}
                 onBlur={(e) => lookupCap(e.target.value)}
-                placeholder="es. 20121"
+                placeholder={country === "US" ? "30328" : "20121"}
                 className="mt-1 h-9 rounded-sm bg-white"
               />
             </div>
-            <div className="sm:col-span-4">
+            <div className="sm:col-span-3">
               <Label className="label-caps">Città</Label>
               <Input
                 value={city}
                 onChange={(e) => setCity(e.target.value)}
-                placeholder="es. Milano"
+                placeholder={country === "US" ? "Atlanta" : "Milano"}
                 className="mt-1 h-9 rounded-sm bg-white"
               />
               {cityOptions.length > 1 && (
@@ -195,12 +225,12 @@ export default function PickupPointModal({
                 </div>
               )}
             </div>
-            <div className="sm:col-span-3">
-              <Label className="label-caps">Via / Zona (opz.)</Label>
+            <div className="sm:col-span-2">
+              <Label className="label-caps">Via (opz.)</Label>
               <Input
                 value={street}
                 onChange={(e) => setStreet(e.target.value)}
-                placeholder="es. Via Dante"
+                placeholder="Via / Street"
                 className="mt-1 h-9 rounded-sm bg-white"
               />
             </div>
@@ -243,7 +273,7 @@ export default function PickupPointModal({
             </div>
           ) : filteredLocations.length === 0 ? (
             <div className="py-10 px-4 text-center text-sm text-slate-500 bg-slate-50 border border-slate-200 rounded-sm">
-              Nessun punto di ritiro trovato per questi parametri. Prova a modificare CAP o città.
+              Nessun punto di ritiro trovato per questi parametri. Verifica Nazione, CAP o città.
             </div>
           ) : (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
@@ -289,7 +319,7 @@ export default function PickupPointModal({
                           </div>
                           <div className="font-bold text-sm text-slate-900 truncate">{loc.name}</div>
                           <div className="text-xs text-slate-600">
-                            {loc.address} · {loc.postal_code} {loc.city} {loc.province}
+                            {loc.address} · {loc.postal_code} {loc.city} {loc.province} ({loc.country})
                           </div>
                           {loc.hours && (
                             <div className="text-[11px] text-slate-500 flex items-center gap-1">
