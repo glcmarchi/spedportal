@@ -3,6 +3,7 @@ import { useNavigate, useLocation } from "react-router-dom";
 import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import PickupPointModal from "@/components/PickupPointModal";
+import CarrierLogo from "@/components/CarrierLogo";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -527,7 +528,9 @@ export default function NewShipment() {
           ? "FedEx"
           : q.carrier_id === "gls"
             ? "GLS Italy"
-            : q.carrier_name;
+            : q.carrier_id === "dhl"
+              ? "DHL Express"
+              : q.carrier_name;
     setAddrCheck(null);
     if (!pickupPoint && (q.carrier_id === "tnt" || q.carrier_id === "ups" || q.carrier_id === "gls")) {
       setCheckingAddr(true);
@@ -778,9 +781,7 @@ export default function NewShipment() {
         }`}
       >
         <div className="flex items-center gap-4">
-          <div className="w-14 h-14 rounded-sm flex items-center justify-center font-black text-white shrink-0" style={{ backgroundColor: q.color, fontFamily: "Chivo" }}>
-            {q.carrier_name.slice(0, 3).toUpperCase()}
-          </div>
+          <CarrierLogo carrierId={q.carrier_id} carrierName={q.carrier_name} size="md" />
           <div className="flex-1 min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
               <span className="font-bold text-slate-900">{q.carrier_name}</span>
@@ -953,7 +954,7 @@ export default function NewShipment() {
                   <MapPin size={16} weight="fill" className={deliveryMode === "pickup_point" ? "text-orange-600" : "text-slate-500"} />
                   Punto di Ritiro / Locker / Fermo Deposito
                 </div>
-                <div className="text-xs text-slate-500 mt-0.5">Ritiro presso UPS Access Point, FedEx Point o Sede GLS</div>
+                <div className="text-xs text-slate-500 mt-0.5">Ritiro presso DHL ServicePoint, UPS Access Point, FedEx Point o Sede GLS</div>
               </button>
             </div>
 
@@ -976,17 +977,15 @@ export default function NewShipment() {
                 </div>
 
                 {pickupPoint ? (
-                  <div className="bg-white border border-blue-200 rounded-sm p-3 text-xs space-y-1">
-                    <div className="flex items-center gap-2">
-                      <span className="font-black uppercase text-[10px] bg-slate-900 text-white px-2 py-0.5 rounded-sm">
-                        {pickupPoint.carrier_name}
-                      </span>
-                      <span className="font-bold text-sm text-slate-900">{pickupPoint.name}</span>
+                  <div className="bg-white border border-blue-200 rounded-sm p-3 text-xs flex items-center gap-3">
+                    <CarrierLogo carrierId={pickupPoint.carrier_id} carrierName={pickupPoint.carrier_name} size="sm" />
+                    <div className="space-y-0.5 min-w-0">
+                      <div className="font-bold text-sm text-slate-900">{pickupPoint.name}</div>
+                      <div className="text-slate-600">
+                        {pickupPoint.address} · {pickupPoint.postal_code} {pickupPoint.city} {pickupPoint.province} ({pickupPoint.country})
+                      </div>
+                      {pickupPoint.hours && <div className="text-slate-500">{pickupPoint.hours}</div>}
                     </div>
-                    <div className="text-slate-600">
-                      {pickupPoint.address} · {pickupPoint.postal_code} {pickupPoint.city} {pickupPoint.province} ({pickupPoint.country})
-                    </div>
-                    {pickupPoint.hours && <div className="text-slate-500">{pickupPoint.hours}</div>}
                   </div>
                 ) : (
                   <div className="text-xs text-blue-900">
