@@ -169,7 +169,43 @@ async def deep_diagnostic_check(_=Depends(require_super_admin_health)):
                 "latency_ms": round((time.time() - t0) * 1000, 2),
             }
 
-    # 4. Lookup CAP (Zippopotam)
+    # 4. Connettore BRT / DPD REST API
+    t0 = time.time()
+    brt_base_url = os.getenv("BRT_BASE_URL", "https://api.brt.it/rest/v1").rstrip("/")
+    brt_mode = "sandbox" if ("test" in brt_base_url or "sandbox" in brt_base_url) else "production"
+    try:
+        async with httpx.AsyncClient(timeout=4.0) as client:
+            resp = await client.post(
+                f"{brt_base_url}/shipments/shipment",
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+                json={},
+            )
+            if resp.status_code in [200, 400, 401, 403, 405, 415, 422]:
+                results["brt_carrier"] = {
+                    "status": "operational",
+                    "mode": brt_mode,
+                    "latency_ms": round((time.time() - t0) * 1000, 2),
+                    "http_status": resp.status_code,
+                }
+            else:
+                is_degraded = True
+                results["brt_carrier"] = {
+                    "status": "degraded",
+                    "mode": brt_mode,
+                    "http_status": resp.status_code,
+                    "latency_ms": round((time.time() - t0) * 1000, 2),
+                }
+    except Exception as e:
+        logger.warning("Deep health BRT error: %s", e)
+        is_degraded = True
+        results["brt_carrier"] = {
+            "status": "unreachable",
+            "mode": brt_mode,
+            "error": "Endpoint BRT REST API non raggiungibile",
+            "latency_ms": round((time.time() - t0) * 1000, 2),
+        }
+
+    # 5. Lookup CAP (Zippopotam)
     t0 = time.time()
     try:
         async with httpx.AsyncClient(timeout=3.5) as client:
@@ -186,7 +222,7 @@ async def deep_diagnostic_check(_=Depends(require_super_admin_health)):
             "latency_ms": round((time.time() - t0) * 1000, 2),
         }
 
-    # 5. Validazione Vie & Civici (OpenStreetMap Nominatim)
+    # 6. Validazione Vie & Civici (OpenStreetMap Nominatim)
     t0 = time.time()
     try:
         async with httpx.AsyncClient(timeout=4.0, headers={"User-Agent": "SpedPortal-Diagnostics/1.0"}) as client:
@@ -206,7 +242,7 @@ async def deep_diagnostic_check(_=Depends(require_super_admin_health)):
             "latency_ms": round((time.time() - t0) * 1000, 2),
         }
 
-    # 6. Mappe Interattive & Tile Server (OpenStreetMap Tiles)
+    # 7. Mappe Interattive & Tile Server (OpenStreetMap Tiles)
     t0 = time.time()
     try:
         async with httpx.AsyncClient(timeout=4.0, headers={"User-Agent": "SpedPortal-Diagnostics/1.0"}) as client:
@@ -223,7 +259,7 @@ async def deep_diagnostic_check(_=Depends(require_super_admin_health)):
             "latency_ms": round((time.time() - t0) * 1000, 2),
         }
 
-    # 7. Asset Bandierine Nazioni (FlagCDN)
+    # 8. Asset Bandierine Nazioni (FlagCDN)
     t0 = time.time()
     try:
         async with httpx.AsyncClient(timeout=3.0) as client:
@@ -240,7 +276,7 @@ async def deep_diagnostic_check(_=Depends(require_super_admin_health)):
             "latency_ms": round((time.time() - t0) * 1000, 2),
         }
 
-    # 8. Servizio Email (Resend)
+    # 9. Servizio Email (Resend)
     t0 = time.time()
     resend_api_key = os.getenv("RESEND_API_KEY", "")
     if not resend_api_key:
