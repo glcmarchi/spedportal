@@ -1,38 +1,83 @@
-import React, { useEffect, useState, useRef } from "react";
+import React, { useEffect, useState, useRef, useMemo } from "react";
 import { api } from "@/lib/api";
 import CarrierLogo from "@/components/CarrierLogo";
+import { COUNTRIES, CountryFlag } from "@/pages/NewShipment";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { toast } from "sonner";
-import { MapPin, MagnifyingGlass, Clock, CheckCircle, Storefront } from "@phosphor-icons/react";
-import "leaflet/dist/leaflet.css";
-import L from "leaflet";
+import { MapPin, MagnifyingGlass, Clock, Storefront } from "@phosphor-icons/react";
 
-const CARRIER_FILTERS = [
+const CARRIER_TABS = [
   { id: "all", label: "Tutti i corrieri" },
-  { id: "brt", label: "BRT Fermopoint" },
+  { id: "brt", label: "BRT Fermopoint / PUDO" },
   { id: "dpd", label: "DPD Pickup" },
-  { id: "dhl", label: "DHL ServicePoint" },
+  { id: "dhl", label: "DHL ServicePoint / Locker" },
   { id: "ups", label: "UPS Access Point" },
   { id: "tnt", label: "FedEx Point / Locker" },
   { id: "gls", label: "GLS Fermo Deposito" },
 ];
 
-export default function PickupPointModal({ open, onOpenChange, initialAddress, onSelect }) {
-  const [country, setCountry] = useState(initialAddress?.country || "IT");
-  const [postalCode, setPostalCode] = useState(initialAddress?.postal_code || "");
-  const [city, setCity] = useState(initialAddress?.city || "");
-  const [street, setStreet] = useState(initialAddress?.address || "");
-  const [carrierFilter, setCarrierFilter] = useState("all");
+const CARRIER_PIN_COLORS = {
+  brt: "#C8102E",
+  dpd: "#DC0032",
+  dhl: "#D40511",
+  ups: "#351C15",
+  tnt: "#4D148C",
+  gls: "#061B49",
+};
+
+function ensureLeafletCdn() {
+  return new Promise((resolve, reject) => {
+    if (typeof window !== "undefined" && window.L) {
+      resolve(window.L);
+      return;
+    }
+    if (!document.getElementById("leaflet-cdn-css")) {
+      const link = document.createElement("link");
+      link.id = "leaflet-cdn-css";
+      link.rel = "stylesheet";
+      link.href = "https://unpkg.com/leaflet@1.9.4/dist/leaflet.css";
+      document.head.appendChild(link);
+    }
+    const existingScript = document.getElementById("leaflet-cdn-js");
+    if (existingScript) {
+      existingScript.addEventListener("load", () => resolve(window.L));
+      existingScript.addEventListener("error", reject);
+      return;
+    }
+    const script = document.createElement("script");
+    script.id = "leaflet-cdn-js";
+    script.src = "https://unpkg.com/leaflet@1.9.4/dist/leaflet.js";
+    script.async = true;
+    script.onload = () => resolve(window.L);
+    script.onerror = reject;
+    document.body.appendChild(script);
+  });
+}
+
+export default function PickupPointModal({
+  open,
+  onOpenChange,
+  initialAddress,
+  selectedPoint,
+  onSelect,
+  onSelectPoint,
+}) {
+  const [country, setCountry] = useState("IT");
+  const [postalCode, setPostalCode] = useState("");
+  const [city, setCity] = useState("");
+  const [street, setStreet] = useState("");
+  const [activeTab, setActiveTab] = useState("all");
   const [locations, setLocations] = useState([]);
   const [loading, setLoading] = useState(false);
-  const [selectedId, setSelectedId] = useState(null);
+  const [highlightedKey, setHighlightedKey] = useState(null);
 
   const mapContainerRef = useRef(null);
   const mapInstanceRef = useRef(null);
-  const markersLayerRef = useRef(null);
+  const markersMapRef = useRef({});
 
   useEffect(() => {
     if (open && initialAddress) {
@@ -43,7 +88,7 @@ export default function PickupPointModal({ open, onOpenChange, initialAddress, o
     }
   }, [open, initialAddress]);
 
-  const search = async (overrideFilter = carrierFilter) => {
+  const search = async () => {
     const cc = (country || "IT").toUpperCase().trim();
     const cap = (postalCode || "").trim();
     const cty = (city || "").trim();
@@ -53,7 +98,7 @@ export default function PickupPointModal({ open, onOpenChange, initialAddress, o
     }
     setLoading(true);
     try {
-      const payload = {
+      const r = await api.post("/shipments/locations", {
         address: {
           company_name: "Ricerca Punto Ritiro",
           address: street.trim(),
@@ -62,16 +107,15 @@ export default function PickupPointModal({ open, onOpenChange, initialAddress, o
           province: initialAddress?.province || "",
           country: cc,
         },
-        carrier_id: overrideFilter === "all" ? null : overrideFilter,
+        carrier_id: null,
         radius_km: 20,
-      };
-      const r = await api.post("/shipments/locations", payload);
+      });
       const list = r.data?.locations || [];
       setLocations(list);
       if (list.length > 0) {
-        setSelectedId(`${list[0].carrier_id}:${list[0].id}`);
+        setHighlightedKey(`${list[0].carrier_id}:${list[0].id}`);
       } else {
-        setSelectedId(null);
+        setHighlightedKey(null);
       }
     } catch (err) {
       toast.error(err?.response?.data?.detail || "Errore ricerca punti di ritiro");
@@ -82,72 +126,110 @@ export default function PickupPointModal({ open, onOpenChange, initialAddress, o
 
   useEffect(() => {
     if (open && (initialAddress?.postal_code || initialAddress?.city)) {
-      search("all");
+      search();
     }
   }, [open]);
 
-  // Inizializzazione e aggiornamento mappa Leaflet
+  const countsByCarrier = useMemo(() => {
+    const counts = { all: locations.length, brt: 0, dpd: 0, dhl: 0, ups: 0, tnt: 0, gls: 0 };
+    locations.forEach((loc) => {
+      const cid = (loc.carrier_id || "").toLowerCase();
+      if (counts[cid] !== undefined) counts[cid] += 1;
+    });
+    return counts;
+  }, [locations]);
+
+  const filteredLocations = useMemo(() => {
+    if (activeTab === "all") return locations;
+    return locations.filter((l) => (l.carrier_id || "").toLowerCase() === activeTab);
+  }, [locations, activeTab]);
+
+  const geoLocations = useMemo(
+    () => filteredLocations.filter((l) => typeof l.lat === "number" && typeof l.lng === "number"),
+    [filteredLocations]
+  );
+
+  // Mappa interattiva bidirezionale tramite Leaflet CDN
   useEffect(() => {
     if (!open) return;
-    const timer = setTimeout(() => {
-      if (!mapContainerRef.current) return;
-      if (!mapInstanceRef.current) {
-        const map = L.map(mapContainerRef.current, {
-          center: [45.4642, 9.19],
-          zoom: 12,
-        });
-        L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
-          attribution: "&copy; OpenStreetMap",
-        }).addTo(map);
-        markersLayerRef.current = L.layerGroup().addTo(map);
-        mapInstanceRef.current = map;
-      }
-      const map = mapInstanceRef.current;
-      const layer = markersLayerRef.current;
-      map.invalidateSize();
-      layer.clearLayers();
+    let cancelled = false;
 
-      const coords = [];
-      locations.forEach((loc) => {
-        if (typeof loc.lat === "number" && typeof loc.lng === "number") {
-          const key = `${loc.carrier_id}:${loc.id}`;
-          const isSel = key === selectedId;
-          coords.push([loc.lat, loc.lng]);
-          const marker = L.circleMarker([loc.lat, loc.lng], {
-            radius: isSel ? 10 : 7,
-            color: isSel ? "#EA580C" : "#0F172A",
-            fillColor: isSel ? "#EA580C" : "#F97316",
-            fillOpacity: 0.9,
-            weight: 2,
+    const renderMap = async () => {
+      try {
+        const L = await ensureLeafletCdn();
+        if (cancelled || !mapContainerRef.current || !L) return;
+
+        if (!mapInstanceRef.current) {
+          const map = L.map(mapContainerRef.current, {
+            center: [45.4642, 9.19],
+            zoom: 13,
           });
-          marker.bindPopup(
-            `<div style="font-size:12px;"><b>${loc.name}</b><br/>${loc.address}, ${loc.postal_code} ${loc.city}<br/><small>${loc.carrier_name}</small></div>`
-          );
-          marker.on("click", () => setSelectedId(key));
-          marker.addTo(layer);
+          L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+            attribution: "&copy; OpenStreetMap",
+          }).addTo(map);
+          mapInstanceRef.current = map;
         }
-      });
 
-      if (coords.length === 1) {
-        map.setView(coords[0], 14);
-      } else if (coords.length > 1) {
-        map.fitBounds(coords, { padding: [30, 30] });
-      }
-    }, 120);
+        const map = mapInstanceRef.current;
+        map.invalidateSize();
 
-    return () => clearTimeout(timer);
-  }, [open, locations, selectedId]);
+        Object.values(markersMapRef.current).forEach((m) => m.remove());
+        markersMapRef.current = {};
+
+        const bounds = [];
+        filteredLocations.forEach((loc, idx) => {
+          if (typeof loc.lat !== "number" || typeof loc.lng !== "number") return;
+          const key = `${loc.carrier_id}:${loc.id}`;
+          const isActive = key === highlightedKey;
+          const bg = isActive ? "#EA580C" : CARRIER_PIN_COLORS[loc.carrier_id] || "#0F172A";
+          const size = isActive ? 32 : 26;
+
+          const icon = L.divIcon({
+            className: "custom-pudo-pin",
+            html: `<div style="width:${size}px;height:${size}px;border-radius:9999px;background:${bg};color:#fff;font-weight:800;font-size:11px;display:flex;align-items:center;justify-content:center;border:2.5px solid #fff;box-shadow:0 2px 6px rgba(0,0,0,0.35);cursor:pointer;">${idx + 1}</div>`,
+            iconSize: [size, size],
+            iconAnchor: [size / 2, size / 2],
+          });
+
+          const marker = L.marker([loc.lat, loc.lng], { icon }).addTo(map);
+          marker.bindPopup(
+            `<div style="font-size:12px;line-height:1.35;"><b>${loc.carrier_name.toUpperCase()} · ${loc.name}</b><br/>${loc.address}, ${loc.city}</div>`
+          );
+          marker.on("click", () => {
+            setHighlightedKey(key);
+          });
+          if (isActive) {
+            marker.openPopup();
+          }
+          markersMapRef.current[key] = marker;
+          bounds.push([loc.lat, loc.lng]);
+        });
+
+        if (bounds.length === 1) {
+          map.setView(bounds[0], 15);
+        } else if (bounds.length > 1) {
+          map.fitBounds(bounds, { padding: [35, 35], maxZoom: 15 });
+        }
+      } catch {}
+    };
+
+    const timer = setTimeout(renderMap, 120);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [open, filteredLocations, highlightedKey]);
 
   useEffect(() => {
     if (!open && mapInstanceRef.current) {
       mapInstanceRef.current.remove();
       mapInstanceRef.current = null;
-      markersLayerRef.current = null;
+      markersMapRef.current = {};
     }
   }, [open]);
 
-  const handleConfirm = (loc) => {
-    onSelect({
+  const handleSelect = (loc) => {
+    const normalized = {
       id: loc.id,
       carrier_id: loc.carrier_id === "dpd" ? "brt" : loc.carrier_id,
       carrier_name: loc.carrier_name,
@@ -162,65 +244,79 @@ export default function PickupPointModal({ open, onOpenChange, initialAddress, o
       distance_km: loc.distance_km ?? null,
       lat: loc.lat ?? null,
       lng: loc.lng ?? null,
-    });
+    };
+    if (onSelectPoint) onSelectPoint(normalized);
+    if (onSelect) onSelect(normalized);
     onOpenChange(false);
   };
 
+  const activeLoc =
+    filteredLocations.find((l) => `${l.carrier_id}:${l.id}` === highlightedKey) || filteredLocations[0] || null;
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-4xl max-h-[92vh] overflow-y-auto rounded-sm">
+      <DialogContent className="max-w-5xl max-h-[92vh] overflow-y-auto rounded-sm">
         <DialogHeader>
-          <DialogTitle className="flex items-center gap-2" style={{ fontFamily: "Chivo" }}>
-            <Storefront size={20} weight="fill" className="text-orange-600" />
-            Seleziona Punto di Ritiro / Locker / Fermo Deposito
+          <DialogTitle className="flex items-center gap-2 text-xl" style={{ fontFamily: "Chivo" }}>
+            <MapPin size={22} weight="fill" className="text-orange-600" />
+            Locator Punti di Ritiro, Locker & Fermo Deposito
           </DialogTitle>
         </DialogHeader>
 
         <div className="space-y-4 text-xs">
-          {/* Barra ricerca */}
-          <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 bg-slate-50 border border-slate-200 p-3 rounded-sm items-end">
-            <div className="sm:col-span-2">
+          {/* Barra di ricerca */}
+          <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 bg-slate-50 border border-slate-200 p-3.5 rounded-sm items-end">
+            <div className="sm:col-span-3">
               <Label className="label-caps text-[10px]">Nazione</Label>
-              <Input
-                maxLength={2}
-                value={country}
-                onChange={(e) => setCountry(e.target.value.toUpperCase())}
-                className="mt-1 h-9 rounded-sm bg-white font-mono text-xs"
-              />
+              <div className="flex items-center gap-1.5 mt-1">
+                <CountryFlag code={country} />
+                <Select value={country} onValueChange={(v) => setCountry(v.toUpperCase())}>
+                  <SelectTrigger className="h-9 rounded-sm bg-white text-xs flex-1">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent className="max-h-64">
+                    {COUNTRIES.map((c) => (
+                      <SelectItem key={c.code} value={c.code}>
+                        {c.name} ({c.code})
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
             </div>
             <div className="sm:col-span-2">
-              <Label className="label-caps text-[10px]">CAP*</Label>
+              <Label className="label-caps text-[10px]">CAP / ZIP</Label>
               <Input
                 value={postalCode}
                 onChange={(e) => setPostalCode(e.target.value)}
-                placeholder="20121"
+                placeholder="10121"
                 className="mt-1 h-9 rounded-sm bg-white font-mono text-xs"
               />
             </div>
             <div className="sm:col-span-3">
-              <Label className="label-caps text-[10px]">Città*</Label>
+              <Label className="label-caps text-[10px]">Città</Label>
               <Input
                 value={city}
                 onChange={(e) => setCity(e.target.value)}
-                placeholder="Milano"
+                placeholder="Torino"
                 className="mt-1 h-9 rounded-sm bg-white text-xs"
               />
             </div>
-            <div className="sm:col-span-3">
-              <Label className="label-caps text-[10px]">Via (opzionale)</Label>
+            <div className="sm:col-span-2">
+              <Label className="label-caps text-[10px]">Via (opz.)</Label>
               <Input
                 value={street}
                 onChange={(e) => setStreet(e.target.value)}
-                placeholder="Via Roma 1"
+                placeholder="Via / Street"
                 className="mt-1 h-9 rounded-sm bg-white text-xs"
               />
             </div>
             <div className="sm:col-span-2">
               <Button
                 type="button"
-                onClick={() => search(carrierFilter)}
+                onClick={search}
                 disabled={loading}
-                className="w-full h-9 bg-orange-600 hover:bg-orange-700 rounded-sm text-xs"
+                className="w-full h-9 bg-orange-600 hover:bg-orange-700 rounded-sm text-xs font-bold"
               >
                 <MagnifyingGlass size={14} className="mr-1" />
                 {loading ? "Cerca…" : "Cerca"}
@@ -228,63 +324,77 @@ export default function PickupPointModal({ open, onOpenChange, initialAddress, o
             </div>
           </div>
 
-          {/* Filtri Corriere */}
-          <div className="flex flex-wrap gap-1.5">
-            {CARRIER_FILTERS.map((f) => (
-              <button
-                key={f.id}
-                type="button"
-                onClick={() => {
-                  setCarrierFilter(f.id);
-                  search(f.id);
-                }}
-                className={`px-3 py-1.5 rounded-sm text-xs font-semibold border transition-colors ${
-                  carrierFilter === f.id
-                    ? "bg-slate-900 text-white border-slate-900"
-                    : "bg-white text-slate-700 border-slate-200 hover:bg-slate-50"
-                }`}
-              >
-                {f.label}
-              </button>
-            ))}
+          {/* Tab Corrieri con contatori */}
+          <div className="flex flex-wrap gap-2">
+            {CARRIER_TABS.map((t) => {
+              const cnt = countsByCarrier[t.id] ?? 0;
+              if (t.id !== "all" && cnt === 0 && (t.id === "brt" || t.id === "dpd")) {
+                // Mostra comunque i tab principali oppure nascondi quelli a 0 se non rilevanti
+              }
+              const isAct = activeTab === t.id;
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setActiveTab(t.id)}
+                  className={`px-3 py-1.5 rounded-sm text-xs font-semibold border transition-colors ${
+                    isAct
+                      ? "bg-slate-900 text-white border-slate-900"
+                      : "bg-white text-slate-700 border-slate-200 hover:bg-slate-50"
+                  }`}
+                >
+                  {t.label} ({cnt})
+                </button>
+              );
+            })}
           </div>
 
-          {/* Lista Risultati + Mappa */}
+          {/* Lista punti a sinistra + Mappa interattiva a destra */}
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-            <div className="lg:col-span-6 space-y-2 max-h-80 overflow-y-auto pr-1">
+            <div className="lg:col-span-6 space-y-2.5 max-h-96 overflow-y-auto pr-1">
               {loading && (
-                <div className="text-center py-10 text-slate-500">Ricerca punti di ritiro in corso…</div>
+                <div className="text-center py-12 text-slate-500">Ricerca punti di ritiro in corso…</div>
               )}
-              {!loading && locations.length === 0 && (
+              {!loading && filteredLocations.length === 0 && (
                 <div className="text-center py-10 text-slate-500 border border-dashed border-slate-200 rounded-sm p-4">
-                  Nessun punto di ritiro trovato per questo CAP/filtro. Prova a rimuovere il filtro corriere o verifica il CAP.
+                  Nessun punto di ritiro disponibile per questo filtro.
                 </div>
               )}
               {!loading &&
-                locations.map((loc) => {
+                filteredLocations.map((loc, idx) => {
                   const key = `${loc.carrier_id}:${loc.id}`;
-                  const isSel = key === selectedId;
+                  const isSelected = key === highlightedKey || (selectedPoint && selectedPoint.id === loc.id);
                   return (
                     <div
                       key={key}
-                      onClick={() => setSelectedId(key)}
-                      className={`p-3 rounded-sm border cursor-pointer transition-colors ${
-                        isSel
-                          ? "border-orange-600 bg-orange-50/40"
-                          : "border-slate-200 bg-white hover:border-slate-300"
+                      onClick={() => setHighlightedKey(key)}
+                      className={`p-3.5 rounded-sm cursor-pointer transition-all ${
+                        isSelected
+                          ? "border-2 border-slate-900 bg-white shadow-sm"
+                          : "border border-slate-200 bg-white hover:border-slate-400"
                       }`}
                     >
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="space-y-1">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="space-y-1 min-w-0">
                           <div className="flex items-center gap-2 flex-wrap">
-                            <CarrierLogo carrierId={loc.carrier_id} carrierName={loc.carrier_name} size="sm" />
-                            <span className="font-bold text-slate-900 text-xs">{loc.name}</span>
-                          </div>
-                          <div className="text-slate-600 flex items-center gap-1">
-                            <MapPin size={12} className="text-slate-400 shrink-0" />
-                            <span>
-                              {loc.address}, {loc.postal_code} {loc.city} ({loc.country})
+                            <span className="w-5 h-5 rounded-full bg-slate-900 text-white text-[10px] font-bold inline-flex items-center justify-center shrink-0">
+                              {idx + 1}
                             </span>
+                            <CarrierLogo carrierId={loc.carrier_id} carrierName={loc.carrier_name} size="sm" />
+                            {loc.type && (
+                              <span className="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded-sm bg-slate-900 text-white">
+                                {loc.type}
+                              </span>
+                            )}
+                            {loc.distance_km != null && (
+                              <span className="text-[11px] font-bold text-orange-600">
+                                ▼ {loc.distance_km} km
+                              </span>
+                            )}
+                          </div>
+                          <div className="font-bold text-sm text-slate-900 pt-0.5">{loc.name}</div>
+                          <div className="text-slate-600">
+                            {loc.address} · {loc.postal_code} {loc.city} {loc.province} ({loc.country})
                           </div>
                           {loc.hours && (
                             <div className="text-[11px] text-slate-500 flex items-center gap-1">
@@ -293,35 +403,41 @@ export default function PickupPointModal({ open, onOpenChange, initialAddress, o
                             </div>
                           )}
                         </div>
-                        <div className="flex flex-col items-end gap-1.5 shrink-0">
-                          {loc.distance_km != null && (
-                            <span className="text-[11px] font-mono font-bold text-slate-600 bg-slate-100 px-1.5 py-0.5 rounded-sm">
-                              {loc.distance_km} km
-                            </span>
-                          )}
-                          <Button
-                            type="button"
-                            size="sm"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleConfirm(loc);
-                            }}
-                            className="h-7 px-2.5 bg-orange-600 hover:bg-orange-700 rounded-sm text-[11px]"
-                          >
-                            <CheckCircle size={13} className="mr-1" /> Scegli
-                          </Button>
-                        </div>
+                        <Button
+                          type="button"
+                          size="sm"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleSelect(loc);
+                          }}
+                          className="bg-orange-600 hover:bg-orange-700 rounded-sm h-8 px-3 text-xs font-bold shrink-0"
+                        >
+                          Scegli punto
+                        </Button>
                       </div>
                     </div>
                   );
                 })}
             </div>
 
-            <div className="lg:col-span-6">
+            <div className="lg:col-span-6 space-y-2">
               <div
                 ref={mapContainerRef}
                 className="w-full h-80 rounded-sm border border-slate-200 bg-slate-100 z-0"
               />
+              {activeLoc && (
+                <div className="flex items-center justify-between text-xs px-1">
+                  <div>
+                    <div className="font-bold text-slate-900">{activeLoc.name}</div>
+                    <div className="text-slate-500">
+                      {activeLoc.address}, {activeLoc.city}
+                    </div>
+                  </div>
+                  <span className="text-orange-600 font-bold">
+                    {geoLocations.length} {geoLocations.length === 1 ? "punto" : "punti"} su mappa
+                  </span>
+                </div>
+              )}
             </div>
           </div>
         </div>
