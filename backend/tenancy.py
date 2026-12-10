@@ -28,7 +28,7 @@ reseller_router = APIRouter(prefix="/api/reseller", tags=["reseller"])
 ALL_CARRIERS = [
     {"id": "brt", "name": "BRT", "fields": ["customer_code", "password", "departure_depot"]},
     {"id": "gls", "name": "GLS", "fields": ["sede", "customer_code", "password", "contract_code"]},
-    {"id": "dhl", "name": "DHL Express", "fields": ["account_number", "site_id", "password"]},
+    {"id": "dhl", "name": "DHL Express", "fields": ["account_number"]},
     {"id": "ups", "name": "UPS", "fields": ["account_number"]},
     {"id": "tnt", "name": "FedEx", "fields": ["account_number"]},
     {"id": "poste", "name": "Poste Italiane", "fields": ["client_id", "secret_key", "cdc"]},
@@ -63,11 +63,10 @@ CARRIER_SCHEMAS: Dict[str, Dict[str, Any]] = {
         "id": "dhl",
         "name": "DHL Express",
         "domestic_only": False,
-        "auth_type": "credentials",
+        "auth_type": "account_link",
+        "auth_note": "Inserisci il codice cliente DHL Express (9 cifre) collegato alle credenziali MyDHL API (DHL_API_KEY / DHL_API_SECRET) impostate su Render.",
         "fields": [
-            {"key": "account_number", "label": "Account Number", "type": "text", "required": True},
-            {"key": "site_id", "label": "API Key / Site ID", "type": "text", "required": True},
-            {"key": "password", "label": "API Secret / Password", "type": "password", "required": True},
+            {"key": "account_number", "label": "Codice Cliente DHL (9 cifre)", "type": "text", "required": True},
         ],
     },
     "ups": {
