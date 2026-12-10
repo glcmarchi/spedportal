@@ -24,6 +24,7 @@ from carriers.base import get_provider, get_live_carrier_ids
 import carriers.fedex  # noqa: F401 - registra FedExProvider nel registry
 import carriers.ups    # noqa: F401 - registra UPSProvider nel registry
 import carriers.gls    # noqa: F401 - registra GLSProvider nel registry
+import carriers.dhl    # noqa: F401 - registra DHLProvider nel registry
 from carriers.fedex import is_fedex_configured, get_fedex_transit_times
 
 ROOT_DIR = Path(__file__).parent
@@ -1244,7 +1245,9 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
                         saturday_delivery=cfg["saturday_delivery"],
                         residential_delivery=cfg["residential_delivery"],
                         cod_amount=cfg["cod_amount"],
+                        neutral_delivery=cfg["neutral_delivery"],
                         pickup_requested=q.services.pickup_requested,
+                        carrier_values=opt.get("carrier_values"),
                     )
                     if rates:
                         matched_rates = rates
@@ -1261,10 +1264,10 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
                     carrier_cost = lr["carrier_cost"]
                     raw_freight = lr["base_charge"]
                     raw_surcharge_items = list(lr["surcharge_list"])
-                    if matched_cfg["neutral_delivery"]:
+                    if matched_cfg["neutral_delivery"] and cid != "dhl":
                         raw_surcharge_items.append({"type": "NEUTRAL", "label": "Consegna Neutra", "amount": 2.00})
                         carrier_cost = round(carrier_cost + 2.00, 2)
-                    if customs_needed and (q.customs.incoterms or "DAP").upper() == "DDP":
+                    if customs_needed and (q.customs.incoterms or "DAP").upper() == "DDP" and cid != "dhl":
                         raw_surcharge_items.append({"type": "DDP", "label": "Gestione Resa DDP (Dazi Mittente)", "amount": 15.00})
                         carrier_cost = round(carrier_cost + 15.00, 2)
 
@@ -1389,6 +1392,23 @@ def _demo_pickup_locations(address: Address, options: dict) -> List[Dict[str, An
             "lat": 45.4642,
             "lng": 9.1900,
         })
+    if "dhl" in options:
+        demo_list.append({
+            "id": "DHL-SP-01",
+            "carrier_id": "dhl",
+            "carrier_name": "DHL Express",
+            "type": "DHL ServicePoint / Locker (Demo)",
+            "name": f"DHL ServicePoint Express {city}",
+            "address": "Via Torino 24" if cc == "IT" else "100 Broadway",
+            "postal_code": cap,
+            "city": city,
+            "province": prov,
+            "country": cc,
+            "distance_km": 0.8,
+            "hours": "Lun-Sab 08:00-20:00",
+            "lat": 45.4628 if cc == "IT" else 40.7081,
+            "lng": 9.1872 if cc == "IT" else -74.0112,
+        })
     if "ups" in options:
         demo_list.append({
             "id": "U998877",
@@ -1447,9 +1467,11 @@ async def search_pickup_locations(inp: SearchLocationsInput, user=Depends(requir
         provider = get_provider(cid)
         if not provider or not hasattr(provider, "search_locations"):
             continue
+        c_vals = (options.get(cid) or {}).get("carrier_values") or {}
         if cid == "gls":
-            gls_vals = (options.get("gls") or {}).get("carrier_values") or {}
-            tasks.append(provider.search_locations(inp.address.model_dump(), carrier_values=gls_vals))
+            tasks.append(provider.search_locations(inp.address.model_dump(), carrier_values=c_vals))
+        elif cid == "dhl":
+            tasks.append(provider.search_locations(inp.address.model_dump(), radius_km=inp.radius_km, carrier_values=c_vals))
         else:
             tasks.append(provider.search_locations(inp.address.model_dump(), radius_km=inp.radius_km))
 
@@ -1658,6 +1680,7 @@ async def _dispatch_shipment_to_carrier(shipment: dict, already_paid_instant: bo
     provider = get_provider(cid)
     s_info = shipment.get("services") or {}
     pickup_pt = shipment.get("pickup_point")
+    c_vals = await _get_shipment_carrier_values(shipment)
 
     if provider and not DEMO_MODE:
         if not provider.is_configured() or not code_used:
@@ -1670,7 +1693,6 @@ async def _dispatch_shipment_to_carrier(shipment: dict, already_paid_instant: bo
             raise HTTPException(400, err_txt)
         try:
             c_info = shipment.get("customs") or {}
-            c_vals = await _get_shipment_carrier_values(shipment)
             ship_res = await provider.create_shipment(
                 account_number=code_used,
                 sender=shipment["sender"],
@@ -1732,18 +1754,21 @@ async def _dispatch_shipment_to_carrier(shipment: dict, already_paid_instant: bo
 
         if not DEMO_MODE and provider and is_live_shipment and provider.is_configured():
             try:
-                pk_res = await provider.schedule_pickup(
-                    account_number=code_used,
-                    sender=shipment["sender"],
-                    recipient_country=(shipment.get("recipient") or {}).get("country", "IT"),
-                    tracking_number=tracking_num,
-                    package_count=pkg_count,
-                    total_weight=total_weight,
-                    pickup_date=pk_date,
-                    ready_time=pk_ready,
-                    close_time=pk_close,
-                    remarks=pk_remarks,
-                )
+                pk_kwargs: Dict[str, Any] = {
+                    "account_number": code_used,
+                    "sender": shipment["sender"],
+                    "recipient_country": (shipment.get("recipient") or {}).get("country", "IT"),
+                    "tracking_number": tracking_num,
+                    "package_count": pkg_count,
+                    "total_weight": total_weight,
+                    "pickup_date": pk_date,
+                    "ready_time": pk_ready,
+                    "close_time": pk_close,
+                    "remarks": pk_remarks,
+                }
+                if cid == "dhl":
+                    pk_kwargs["carrier_values"] = c_vals
+                pk_res = await provider.schedule_pickup(**pk_kwargs)
                 pickup_doc = {
                     "status": "scheduled",
                     "confirmation_code": pk_res["confirmation_code"],
@@ -2062,7 +2087,8 @@ async def _sync_live_tracking(s: dict) -> dict:
             s["status"] = _simulate_status(s)
         return s
 
-    if s.get("carrier_id") == "gls":
+    cid = s.get("carrier_id")
+    if cid in ("gls", "dhl"):
         c_vals = await _get_shipment_carrier_values(s)
         live = await provider.track_shipment(s.get("tracking_number", ""), carrier_values=c_vals)
     else:
@@ -2159,22 +2185,26 @@ async def book_shipment_pickup(sid: str, inp: PickupRequestInput, user=Depends(r
 
     total_weight = sum(float(p.get("weight", 1)) for p in (s.get("parcels") or []))
     pkg_count = len(s.get("parcels") or []) or 1
-    provider = get_provider(s.get("carrier_id", ""))
+    cid = s.get("carrier_id", "")
+    provider = get_provider(cid)
 
     if not DEMO_MODE and provider and s.get("is_live") and provider.is_configured():
         try:
-            pk = await provider.schedule_pickup(
-                account_number=s.get("carrier_code_used", ""),
-                sender=s.get("sender") or {},
-                recipient_country=(s.get("recipient") or {}).get("country", "IT"),
-                tracking_number=s.get("tracking_number", ""),
-                package_count=pkg_count,
-                total_weight=total_weight,
-                pickup_date=inp.pickup_date,
-                ready_time=inp.ready_time,
-                close_time=inp.close_time,
-                remarks=inp.remarks or "",
-            )
+            pk_kwargs: Dict[str, Any] = {
+                "account_number": s.get("carrier_code_used", ""),
+                "sender": s.get("sender") or {},
+                "recipient_country": (s.get("recipient") or {}).get("country", "IT"),
+                "tracking_number": s.get("tracking_number", ""),
+                "package_count": pkg_count,
+                "total_weight": total_weight,
+                "pickup_date": inp.pickup_date,
+                "ready_time": inp.ready_time,
+                "close_time": inp.close_time,
+                "remarks": inp.remarks or "",
+            }
+            if cid == "dhl":
+                pk_kwargs["carrier_values"] = await _get_shipment_carrier_values(s)
+            pk = await provider.schedule_pickup(**pk_kwargs)
             pickup_doc = {
                 "status": "scheduled",
                 "confirmation_code": pk["confirmation_code"],
@@ -2224,15 +2254,19 @@ async def cancel_shipment_pickup(sid: str, user=Depends(require_approved)):
     if pk.get("status") != "scheduled":
         raise HTTPException(400, "Nessun ritiro attivo da annullare")
 
-    provider = get_provider(s.get("carrier_id", ""))
+    cid = s.get("carrier_id", "")
+    provider = get_provider(cid)
     if not DEMO_MODE and provider and s.get("is_live") and provider.is_configured():
         try:
-            await provider.cancel_pickup(
-                account_number=s.get("carrier_code_used", ""),
-                confirmation_code=pk.get("confirmation_code", ""),
-                scheduled_date=pk.get("scheduled_date", ""),
-                location=pk.get("location", ""),
-            )
+            cp_kwargs: Dict[str, Any] = {
+                "account_number": s.get("carrier_code_used", ""),
+                "confirmation_code": pk.get("confirmation_code", ""),
+                "scheduled_date": pk.get("scheduled_date", ""),
+                "location": pk.get("location", ""),
+            }
+            if cid == "dhl":
+                cp_kwargs["carrier_values"] = await _get_shipment_carrier_values(s)
+            await provider.cancel_pickup(**cp_kwargs)
         except Exception as e:
             raise HTTPException(502, str(e))
 
