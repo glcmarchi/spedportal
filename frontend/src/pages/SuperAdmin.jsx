@@ -598,7 +598,14 @@ export default function SuperAdmin() {
     if (status === "degraded") {
       return (
         <span className="inline-flex items-center gap-1 text-[11px] font-bold bg-amber-100 text-amber-800 px-2 py-0.5 rounded-sm">
-          <WarningCircle size={13} weight="fill" /> Rallentato
+          <WarningCircle size={13} weight="fill" /> Rallentato / Errore
+        </span>
+      );
+    }
+    if (status === "not_configured") {
+      return (
+        <span className="inline-flex items-center gap-1 text-[11px] font-bold bg-slate-200 text-slate-700 px-2 py-0.5 rounded-sm">
+          Non Configurato
         </span>
       );
     }
@@ -735,6 +742,18 @@ export default function SuperAdmin() {
                 </div>
                 <div className="text-xs text-slate-500">
                   Modo: <b className="uppercase">{services.fedex_carrier?.mode || "sandbox"}</b> · Latenza: <b>{services.fedex_carrier?.latency_ms != null ? `${services.fedex_carrier.latency_ms} ms` : "—"}</b>
+                </div>
+              </div>
+
+              <div className="bg-slate-50 border border-slate-200 p-4 rounded-sm space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="font-bold text-sm text-slate-900 flex items-center gap-1.5">
+                    <Globe size={16} className="text-slate-600" /> DHL Express (MyDHL)
+                  </span>
+                  {renderHealthBadge(services.dhl_carrier?.status)}
+                </div>
+                <div className="text-xs text-slate-500">
+                  Modo: <b className="uppercase">{services.dhl_carrier?.mode || "sandbox"}</b> · Latenza: <b>{services.dhl_carrier?.latency_ms != null ? `${services.dhl_carrier.latency_ms} ms` : "—"}</b>
                 </div>
               </div>
 
