@@ -9,7 +9,7 @@ import { Label } from "@/components/ui/label";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { StatusBadge } from "@/pages/Dashboard";
 import { toast } from "sonner";
-import { ArrowLeft, Printer, ArrowsClockwise, MapPin, Clock, XCircle, Truck, CheckCircle } from "@phosphor-icons/react";
+import { ArrowLeft, Printer, ArrowsClockwise, MapPin, Clock, XCircle, Truck, CheckCircle, Warning } from "@phosphor-icons/react";
 
 export default function ShipmentDetail() {
   const { id } = useParams();
@@ -66,7 +66,11 @@ export default function ShipmentDetail() {
       const r = await api.post(`/shipments/${id}/cancel`);
       setS(r.data);
       await refresh();
-      toast.success("Spedizione annullata con successo");
+      if (r.data?.cancel_warning) {
+        toast.warning("Spedizione annullata su SpedPortal. Leggi l'avviso operativo BRT.", { duration: 8000 });
+      } else {
+        toast.success("Spedizione annullata con successo");
+      }
     } catch (err) {
       toast.error(err?.response?.data?.detail || "Errore durante l'annullamento");
     } finally {
@@ -121,7 +125,7 @@ export default function ShipmentDetail() {
 
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div className="flex items-start gap-3.5">
-          <CarrierLogo carrierId={s.carrier_id} carrierName={s.carrier_name} size="md" />
+          <CarrierLogo carrierId={s.carrier_id} carrierName={s.carrier_name} serviceType={s.service_type} size="md" />
           <div>
             <div className="label-caps text-orange-600 mb-1 flex items-center gap-2 flex-wrap">
               <span>{s.carrier_name}</span>
@@ -185,6 +189,17 @@ export default function ShipmentDetail() {
           )}
         </div>
       </div>
+
+      {/* Avviso Operativo Cancellazione BRT (-151 / Autoconferma lato filiale) */}
+      {s.cancel_warning && (
+        <div className="bg-amber-50 border-2 border-amber-300 rounded-sm p-4 flex items-start gap-3 text-amber-950">
+          <Warning size={22} weight="fill" className="text-amber-600 shrink-0 mt-0.5" />
+          <div className="text-xs space-y-1">
+            <div className="font-bold text-sm text-amber-900">Avviso Operativo Corriere (Annullamento BRT)</div>
+            <p className="leading-relaxed">{s.cancel_warning}</p>
+          </div>
+        </div>
+      )}
 
       {hasActivePickup && (
         <div className="bg-green-50 border border-green-200 rounded-sm p-4 flex items-center justify-between gap-4 flex-wrap">
