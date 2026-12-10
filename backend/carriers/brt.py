@@ -1,0 +1,850 @@
+import os
+import re
+import io
+import math
+import base64
+import logging
+from datetime import datetime, timezone, timedelta
+from typing import Dict, Any, List, Optional, Tuple
+import httpx
+import openpyxl
+
+from carriers.base import CarrierProvider, register_provider
+
+logger = logging.getLogger("spedportal.brt")
+
+BRT_BASE_URL = os.environ.get(
+    "BRT_BASE_URL",
+    "https://api.brt.it/rest/v1",
+).rstrip("/")
+
+ITALY_ISLAND_PREFIXES = (
+    "07", "08", "09",  # Sardegna
+    "90", "91", "92", "93", "94", "95", "96", "97", "98",  # Sicilia
+)
+ITALY_MINOR_ISLANDS_CAPS = {
+    "04020", "04027", "57030", "57031", "57032", "57033", "57034", "57036",
+    "57037", "57038", "57039", "58012", "58013", "58018", "71040",
+    "80070", "80071", "80073", "80074", "80075", "80076", "80077",
+    "80079", "80081", "90010", "91017", "91023", "92010", "98050", "98055",
+}
+
+EU_DPD_COUNTRIES = {
+    "AT", "BE", "BG", "HR", "CY", "CZ", "DK", "EE", "FI", "FR", "DE", "GR",
+    "HU", "IE", "LV", "LT", "LU", "MT", "NL", "PL", "PT", "RO", "SK",
+    "SI", "ES", "SE", "CH", "GB", "UK", "NO",
+}
+
+
+def default_brt_rate_card() -> Dict[str, Any]:
+    return {
+        "volumetric_kg_per_mc": 300,  # 1 m3 = 300 kg (divisore 3333)
+        "tiers": [
+            {"min_kg": 0.0, "max_kg": 3.0, "base_cost": 4.20, "extra_cost": 0.0},
+            {"min_kg": 3.0, "max_kg": 5.0, "base_cost": 4.80, "extra_cost": 0.0},
+            {"min_kg": 5.0, "max_kg": 10.0, "base_cost": 5.90, "extra_cost": 0.0},
+            {"min_kg": 10.0, "max_kg": 20.0, "base_cost": 7.50, "extra_cost": 0.0},
+            {"min_kg": 20.0, "max_kg": 30.0, "base_cost": 9.20, "extra_cost": 0.0},
+            {"min_kg": 30.0, "max_kg": 50.0, "base_cost": 12.80, "extra_cost": 0.0},
+            {"min_kg": 50.0, "max_kg": 75.0, "base_cost": 18.50, "extra_cost": 0.0},
+            {"min_kg": 75.0, "max_kg": 100.0, "base_cost": 23.00, "extra_cost": 0.0},
+        ],
+        "over_max_per_kg": 0.25,
+        "europe_tiers": [
+            {"min_kg": 0.0, "max_kg": 3.0, "base_cost": 11.50, "extra_cost": 0.0},
+            {"min_kg": 3.0, "max_kg": 5.0, "base_cost": 13.80, "extra_cost": 0.0},
+            {"min_kg": 5.0, "max_kg": 10.0, "base_cost": 17.50, "extra_cost": 0.0},
+            {"min_kg": 10.0, "max_kg": 20.0, "base_cost": 23.00, "extra_cost": 0.0},
+            {"min_kg": 20.0, "max_kg": 30.0, "base_cost": 29.50, "extra_cost": 0.0},
+            {"min_kg": 30.0, "max_kg": 50.0, "base_cost": 42.00, "extra_cost": 0.0},
+        ],
+        "europe_over_max_per_kg": 0.85,
+        "fuel_percent": 8.0,
+        "cod_fixed": 3.00,
+        "cod_percent": 0.0,
+        "islands_surcharge": 14.00,
+        "remote_area_fixed": 4.50,
+        "pickup_fixed": 2.50,
+        "insurance_min": 3.00,
+        "insurance_percent": 0.5,
+        "residential_fixed": 1.80,
+        "saturday_fixed": 7.50,
+        "neutral_fixed": 1.50,
+    }
+
+
+def empty_brt_rate_card() -> Dict[str, Any]:
+    return {
+        "volumetric_kg_per_mc": 300,
+        "tiers": [{"min_kg": 0.0, "max_kg": 5.0, "base_cost": 0.0, "extra_cost": 0.0}],
+        "over_max_per_kg": 0.0,
+        "europe_tiers": [{"min_kg": 0.0, "max_kg": 5.0, "base_cost": 0.0, "extra_cost": 0.0}],
+        "europe_over_max_per_kg": 0.0,
+        "fuel_percent": 0.0,
+        "cod_fixed": 0.0,
+        "cod_percent": 0.0,
+        "islands_surcharge": 0.0,
+        "remote_area_fixed": 0.0,
+        "pickup_fixed": 0.0,
+        "insurance_min": 0.0,
+        "insurance_percent": 0.0,
+        "residential_fixed": 0.0,
+        "saturday_fixed": 0.0,
+        "neutral_fixed": 0.0,
+    }
+
+
+def _clean_tiers(raw_tiers: Any, fallback_tiers: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    cleaned: List[Dict[str, Any]] = []
+    if isinstance(raw_tiers, list):
+        for t in raw_tiers:
+            if not isinstance(t, dict):
+                continue
+            try:
+                mn = float(t.get("min_kg", 0))
+                mx = float(t.get("max_kg", 0))
+                bc = float(t.get("base_cost", 0))
+                ex = float(t.get("extra_cost", 0) or 0)
+                if mx > mn and bc >= 0:
+                    cleaned.append({
+                        "min_kg": round(mn, 2),
+                        "max_kg": round(mx, 2),
+                        "base_cost": round(bc, 2),
+                        "extra_cost": round(ex, 2),
+                    })
+            except Exception:
+                continue
+    cleaned.sort(key=lambda x: (x["max_kg"], x["min_kg"]))
+    return cleaned if cleaned else [dict(x) for x in fallback_tiers]
+
+
+def normalize_brt_rate_card(raw: Any, use_empty_fallback: bool = False) -> Dict[str, Any]:
+    base = empty_brt_rate_card() if use_empty_fallback else default_brt_rate_card()
+    if not isinstance(raw, dict):
+        return base
+
+    out = dict(base)
+    out["volumetric_kg_per_mc"] = max(50.0, float(raw.get("volumetric_kg_per_mc") or base["volumetric_kg_per_mc"]))
+    out["tiers"] = _clean_tiers(raw.get("tiers"), base["tiers"])
+    out["europe_tiers"] = _clean_tiers(raw.get("europe_tiers"), base["europe_tiers"])
+
+    for num_key in (
+        "over_max_per_kg", "europe_over_max_per_kg", "fuel_percent",
+        "cod_fixed", "cod_percent", "islands_surcharge",
+        "remote_area_fixed", "pickup_fixed",
+        "insurance_min", "insurance_percent",
+        "residential_fixed", "saturday_fixed", "neutral_fixed",
+    ):
+        if num_key in raw and raw[num_key] is not None:
+            try:
+                out[num_key] = round(max(0.0, float(raw[num_key])), 2)
+            except Exception:
+                pass
+    return out
+
+
+def parse_brt_excel_rate_card(file_bytes: bytes) -> Dict[str, Any]:
+    wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True)
+    ws = wb.active
+    tiers: List[Dict[str, Any]] = []
+    europe_tiers: List[Dict[str, Any]] = []
+    fuel_pct: Optional[float] = None
+    islands_val: Optional[float] = None
+    cod_val: Optional[float] = None
+    over_kg: Optional[float] = None
+
+    for row in ws.iter_rows(values_only=True):
+        cells = [str(c).strip() if c is not None else "" for c in row]
+        joined = " ".join(cells).lower()
+        nums: List[float] = []
+        for c in row:
+            if isinstance(c, (int, float)) and not isinstance(c, bool):
+                nums.append(float(c))
+            elif isinstance(c, str):
+                m = re.search(r"(\d+[.,]\d+|\d+)", c.replace("€", "").replace("%", ""))
+                if m:
+                    try:
+                        nums.append(float(m.group(1).replace(",", ".")))
+                    except Exception:
+                        pass
+
+        if ("carburante" in joined or "fuel" in joined) and nums:
+            fuel_pct = round(nums[-1], 2)
+            continue
+        if "isole" in joined and nums:
+            islands_val = round(nums[-1], 2)
+            continue
+        if ("contrassegno" in joined or "cod" in joined) and nums:
+            cod_val = round(nums[-1], 2)
+            continue
+        if ("eccedenza" in joined or "oltre" in joined) and nums:
+            over_kg = round(nums[-1], 2)
+            continue
+
+        if len(nums) >= 3 and 0 <= nums[0] < nums[1] <= 5000 and nums[2] > 0:
+            item = {
+                "min_kg": round(nums[0], 2),
+                "max_kg": round(nums[1], 2),
+                "base_cost": round(nums[2], 2),
+                "extra_cost": round(nums[3], 2) if len(nums) >= 4 and nums[3] < nums[2] else 0.0,
+            }
+            if "europa" in joined or "dpd" in joined:
+                europe_tiers.append(item)
+            else:
+                tiers.append(item)
+
+    rc = default_brt_rate_card()
+    if tiers:
+        rc["tiers"] = _clean_tiers(tiers, rc["tiers"])
+    if europe_tiers:
+        rc["europe_tiers"] = _clean_tiers(europe_tiers, rc["europe_tiers"])
+    if fuel_pct is not None:
+        rc["fuel_percent"] = fuel_pct
+    if islands_val is not None:
+        rc["islands_surcharge"] = islands_val
+    if cod_val is not None:
+        rc["cod_fixed"] = cod_val
+    if over_kg is not None:
+        rc["over_max_per_kg"] = over_kg
+    return rc
+
+
+def _is_italian_island(postal_code: str) -> bool:
+    cap = re.sub(r"\D", "", str(postal_code or ""))
+    if len(cap) != 5:
+        return False
+    return cap[:2] in ITALY_ISLAND_PREFIXES or cap in ITALY_MINOR_ISLANDS_CAPS
+
+
+def _is_autoconfirm_enabled(carrier_values: Optional[Dict[str, Any]]) -> bool:
+    vals = carrier_values or {}
+    raw = vals.get("autoconfirm", False)
+    if isinstance(raw, bool):
+        return raw
+    return str(raw).strip().lower() in ("1", "true", "yes", "si")
+
+
+def _brt_service_scope(carrier_values: Optional[Dict[str, Any]]) -> str:
+    vals = carrier_values or {}
+    sc = str(vals.get("service_scope") or "italy_only").strip().lower()
+    return sc if sc in ("italy_only", "both", "europe_only") else "italy_only"
+
+
+def _brt_auth_block(account_number: str, carrier_values: Optional[Dict[str, Any]]) -> Tuple[str, str, int]:
+    vals = carrier_values or {}
+    user_id = (vals.get("customer_code") or account_number or "").strip()
+    password = (vals.get("password") or "").strip()
+    try:
+        depot = int(re.sub(r"\D", "", str(vals.get("departure_depot") or "0")) or "0")
+    except Exception:
+        depot = 0
+    return user_id, password, depot
+
+
+def _brt_error_msg(data: Any, status_code: int) -> str:
+    if isinstance(data, dict):
+        # Struttura tipica BRT: createResponse.executionMessage / deleteResponse.executionMessage
+        for wrap_key in ("createResponse", "confirmResponse", "deleteResponse", "ttParcelIdResponse", "executionMessage"):
+            sub = data.get(wrap_key) if wrap_key != "executionMessage" else data
+            if isinstance(sub, dict):
+                exec_msg = sub.get("executionMessage") if wrap_key != "executionMessage" else sub
+                if isinstance(exec_msg, dict):
+                    code = exec_msg.get("code")
+                    desc = exec_msg.get("codeDesc") or exec_msg.get("message") or ""
+                    if desc:
+                        return f"BRT ({code}): {desc}" if code is not None else desc
+        if data.get("message"):
+            return str(data["message"])
+    return f"Errore API BRT (HTTP {status_code})"
+
+
+class BRTProvider(CarrierProvider):
+    """Connettore BRT Express (Italia) + DPD Network (Europa) via BRT REST API v1."""
+
+    carrier_id = "brt"
+    carrier_name = "BRT"
+
+    def is_configured(self) -> bool:
+        return True
+
+    def _compute_billed_weight(self, parcels: List[Dict[str, Any]], kg_per_mc: float) -> float:
+        real_w = sum(max(0.1, float(p.get("weight", 0.5))) for p in parcels)
+        vol_w = sum(
+            ((float(p.get("length", 20)) * float(p.get("width", 20)) * float(p.get("height", 15))) / 1_000_000.0) * kg_per_mc
+            for p in parcels
+        )
+        return round(max(real_w, vol_w), 2)
+
+    async def get_rates(
+        self,
+        *,
+        account_number: str,
+        sender: Dict[str, Any],
+        recipient: Dict[str, Any],
+        parcels: List[Dict[str, Any]],
+        parcel_type: str = "pacco",
+        insured_value: float = 0.0,
+        saturday_delivery: bool = False,
+        residential_delivery: bool = False,
+        cod_amount: float = 0.0,
+        neutral_delivery: bool = False,
+        pickup_requested: bool = False,
+        carrier_values: Optional[Dict[str, Any]] = None,
+        rate_card: Optional[Dict[str, Any]] = None,
+        **kwargs,
+    ) -> List[Dict[str, Any]]:
+        s_cc = (sender.get("country") or "IT").strip().upper()
+        r_cc = (recipient.get("country") or "IT").strip().upper()
+        if s_cc != "IT":
+            return []
+
+        scope = _brt_service_scope(carrier_values)
+        is_domestic = r_cc == "IT"
+        is_europe_dpd = (not is_domestic) and (r_cc in EU_DPD_COUNTRIES)
+
+        if is_domestic and scope == "europe_only":
+            return []
+        if not is_domestic:
+            if scope == "italy_only" or not is_europe_dpd:
+                return []
+
+        rc = normalize_brt_rate_card(rate_card, use_empty_fallback=False)
+        billed_w = self._compute_billed_weight(parcels, rc["volumetric_kg_per_mc"])
+        tiers = rc["tiers"] if is_domestic else rc["europe_tiers"]
+        over_per_kg = rc["over_max_per_kg"] if is_domestic else rc["europe_over_max_per_kg"]
+
+        base_freight = 0.0
+        matched = False
+        for t in tiers:
+            if billed_w <= t["max_kg"]:
+                base_freight = round(float(t["base_cost"]) + float(t.get("extra_cost") or 0.0), 2)
+                matched = True
+                break
+        if not matched and tiers:
+            last = tiers[-1]
+            extra_kg = math.ceil(max(0.0, billed_w - float(last["max_kg"])))
+            base_freight = round(float(last["base_cost"]) + float(last.get("extra_cost") or 0.0) + extra_kg * over_per_kg, 2)
+
+        surcharge_list: List[Dict[str, Any]] = []
+
+        if is_domestic and _is_italian_island(recipient.get("postal_code", "")) and rc["islands_surcharge"] > 0:
+            surcharge_list.append({
+                "type": "ISLANDS",
+                "label": "Addizionale Isole (Sicilia/Sardegna/Minori)",
+                "amount": round(rc["islands_surcharge"], 2),
+            })
+
+        if cod_amount and cod_amount > 0:
+            cod_fee = round(rc["cod_fixed"] + (cod_amount * (rc["cod_percent"] / 100.0)), 2)
+            if cod_fee > 0:
+                surcharge_list.append({
+                    "type": "COD",
+                    "label": "Contrassegno (COD)",
+                    "amount": cod_fee,
+                })
+
+        if insured_value and insured_value > 0:
+            ins_fee = round(max(rc["insurance_min"], insured_value * (rc["insurance_percent"] / 100.0)), 2)
+            if ins_fee > 0:
+                surcharge_list.append({
+                    "type": "INSURANCE",
+                    "label": "Assicurazione",
+                    "amount": ins_fee,
+                })
+
+        if saturday_delivery and rc["saturday_fixed"] > 0:
+            surcharge_list.append({
+                "type": "SATURDAY",
+                "label": "Consegna al Sabato",
+                "amount": round(rc["saturday_fixed"], 2),
+            })
+
+        if residential_delivery and rc["residential_fixed"] > 0:
+            surcharge_list.append({
+                "type": "RESIDENTIAL",
+                "label": "Consegna Indirizzo Privato",
+                "amount": round(rc["residential_fixed"], 2),
+            })
+
+        if neutral_delivery and rc["neutral_fixed"] > 0:
+            surcharge_list.append({
+                "type": "NEUTRAL",
+                "label": "Consegna Neutra",
+                "amount": round(rc["neutral_fixed"], 2),
+            })
+
+        if pickup_requested and rc["pickup_fixed"] > 0:
+            surcharge_list.append({
+                "type": "PICKUP",
+                "label": "Ritiro a Domicilio",
+                "amount": round(rc["pickup_fixed"], 2),
+            })
+
+        if rc["fuel_percent"] > 0:
+            fuel_amt = round(base_freight * (rc["fuel_percent"] / 100.0), 2)
+            if fuel_amt > 0:
+                surcharge_list.append({
+                    "type": "FUEL",
+                    "label": f"Supplemento Carburante ({rc['fuel_percent']}%)",
+                    "amount": fuel_amt,
+                })
+
+        surcharges_total = round(sum(x["amount"] for x in surcharge_list), 2)
+        total_cost = round(base_freight + surcharges_total, 2)
+
+        if is_domestic:
+            is_isl = _is_italian_island(recipient.get("postal_code", ""))
+            return [{
+                "service_type": "BRT_EXPRESS",
+                "service_name": "BRT Express Italia",
+                "carrier_cost": total_cost,
+                "base_charge": base_freight,
+                "surcharges": surcharges_total,
+                "surcharge_list": surcharge_list,
+                "currency": "EUR",
+                "transit_days": 2 if is_isl else 1,
+                "commit_hint": "Consegna 48h Isole / Sud" if is_isl else "Consegna espressa 24/48h",
+                "rate_source": "rate_card",
+            }]
+
+        return [{
+            "service_type": "BRT_DPD_EUROPE",
+            "service_name": "BRT / DPD Euroexpress",
+            "carrier_cost": total_cost,
+            "base_charge": base_freight,
+            "surcharges": surcharges_total,
+            "surcharge_list": surcharge_list,
+            "currency": "EUR",
+            "transit_days": 3,
+            "commit_hint": "Network stradale europeo DPD (2–4 gg lav.)",
+            "rate_source": "rate_card",
+        }]
+
+    async def create_shipment(
+        self,
+        *,
+        account_number: str,
+        sender: Dict[str, Any],
+        recipient: Dict[str, Any],
+        parcels: List[Dict[str, Any]],
+        service_type: str = "BRT_EXPRESS",
+        parcel_type: str = "pacco",
+        goods_description: str = "",
+        customs_required: bool = False,
+        incoterms: str = "DAP",
+        customs_value: float = 0.0,
+        customs_currency: str = "EUR",
+        hs_code: str = "",
+        etd_docs: Optional[List[Dict[str, Any]]] = None,
+        insured_value: float = 0.0,
+        saturday_delivery: bool = False,
+        residential_delivery: bool = False,
+        cod_amount: float = 0.0,
+        pickup_point: Optional[Dict[str, Any]] = None,
+        carrier_values: Optional[Dict[str, Any]] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        user_id, password, depot = _brt_auth_block(account_number, carrier_values)
+        if not (user_id and password):
+            raise RuntimeError("Credenziali BRT non configurate (Codice Cliente / Password WebService)")
+
+        autoconfirm = _is_autoconfirm_enabled(carrier_values)
+        r_cc = (recipient.get("country") or "IT").strip().upper()
+        is_dpd = r_cc != "IT" or service_type == "BRT_DPD_EUROPE"
+        numeric_ref = int(datetime.now(timezone.utc).strftime("%H%M%S%f")[:9])
+        total_weight = round(sum(max(0.1, float(p.get("weight", 1.0))) for p in parcels), 2)
+
+        consignee_addr = pickup_point.get("address") if pickup_point else recipient.get("address", "")
+        consignee_cap = pickup_point.get("postal_code") if pickup_point else recipient.get("postal_code", "")
+        consignee_city = pickup_point.get("city") if pickup_point else recipient.get("city", "")
+        consignee_prov = (pickup_point.get("province") if pickup_point else recipient.get("province", "")) or ""
+
+        create_data: Dict[str, Any] = {
+            "network": "D" if is_dpd else "",
+            "departureDepot": depot,
+            "senderCustomerCode": int(re.sub(r"\D", "", user_id) or "0"),
+            "deliveryFreightTypeCode": "DAP",
+            "consigneeCompanyName": (recipient.get("company_name") or "Destinatario")[:35],
+            "consigneeAddress": (consignee_addr or "")[:35],
+            "consigneeZIPCode": (consignee_cap or "")[:9],
+            "consigneeCity": (consignee_city or "")[:35],
+            "consigneeProvinceAbbreviation": consignee_prov[:2].upper(),
+            "consigneeCountryAbbreviationISOAlpha2": r_cc,
+            "consigneeContactName": (recipient.get("reference") or recipient.get("company_name") or "")[:35],
+            "consigneeTelephone": (recipient.get("phone") or "")[:16],
+            "consigneeEMail": (recipient.get("email") or "")[:70],
+            "numberOfParcels": len(parcels) or 1,
+            "weightKG": total_weight,
+            "numericSenderReference": numeric_ref,
+            "alphanumericSenderReference": f"SP{numeric_ref}",
+            "notes": (goods_description or "")[:70],
+            "isCODMandatory": "1" if (cod_amount and cod_amount > 0) else "0",
+            "cashOnDelivery": round(float(cod_amount or 0.0), 2) if (cod_amount and cod_amount > 0) else 0,
+            "codPaymentType": "BM" if (cod_amount and cod_amount > 0) else "",
+            "codCurrency": "EUR",
+            "isAlertRequired": "1" if autoconfirm else "0",
+        }
+
+        if pickup_point and pickup_point.get("id"):
+            create_data["pudoId"] = str(pickup_point["id"])[:20]
+
+        if insured_value and insured_value > 0:
+            create_data["insuranceAmount"] = round(float(insured_value), 2)
+            create_data["insuranceAmountCurrency"] = "EUR"
+
+        payload = {
+            "account": {
+                "userID": user_id,
+                "password": password,
+            },
+            "createData": create_data,
+            "isLabelRequired": 1,
+            "labelParameters": {
+                "outputType": "PDF",
+                "offsetX": 0,
+                "offsetY": 0,
+                "isBorderRequired": "0",
+                "isLogoRequired": "1",
+                "isBarcodeControlRowRequired": "0",
+            },
+        }
+
+        async with httpx.AsyncClient(timeout=25.0) as client:
+            resp = await client.post(
+                f"{BRT_BASE_URL}/shipments/shipment",
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+                json=payload,
+            )
+            try:
+                data = resp.json()
+            except Exception:
+                data = {}
+
+            cr = data.get("createResponse") or {}
+            exec_msg = cr.get("executionMessage") or {}
+            code = exec_msg.get("code")
+
+            if resp.status_code not in (200, 201) or (code is not None and int(code) < 0):
+                err_txt = _brt_error_msg(data, resp.status_code)
+                logger.error("BRT create_shipment error: %s", err_txt)
+                raise RuntimeError(err_txt)
+
+            parcel_id = (
+                cr.get("parcelNumberFrom")
+                or (cr.get("labels", {}).get("label", [{}])[0].get("parcelID") if isinstance(cr.get("labels"), dict) else "")
+                or f"BRT{numeric_ref}"
+            )
+            label_b64 = ""
+            labels_obj = cr.get("labels") or {}
+            label_list = labels_obj.get("label") or []
+            if isinstance(label_list, list) and label_list:
+                label_b64 = label_list[0].get("stream") or ""
+
+            # Se autoconfirm attivo, invia conferma esplicita PUT /shipments/shipment
+            if autoconfirm:
+                try:
+                    await self.confirm_shipment(
+                        account_number=account_number,
+                        numeric_sender_reference=numeric_ref,
+                        carrier_values=carrier_values,
+                    )
+                except Exception as conf_err:
+                    logger.warning("BRT autoconfirm warning (%s): %s", parcel_id, conf_err)
+
+            return {
+                "tracking_number": str(parcel_id).strip(),
+                "numeric_sender_reference": numeric_ref,
+                "service_type": "BRT_DPD_EUROPE" if is_dpd else "BRT_EXPRESS",
+                "service_name": "BRT / DPD Euroexpress" if is_dpd else "BRT Express Italia",
+                "label_pdf_base64": label_b64,
+                "requires_manifest_close": not autoconfirm,
+                "paperless_ok": False,
+                "fallback_paper": customs_required,
+            }
+
+    async def confirm_shipment(
+        self,
+        *,
+        account_number: str,
+        numeric_sender_reference: int,
+        carrier_values: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Conferma una spedizione BRT (modalità differita / chiusura borderò)."""
+        user_id, password, _ = _brt_auth_block(account_number, carrier_values)
+        if not (user_id and password):
+            raise RuntimeError("Credenziali BRT mancanti per conferma borderò")
+
+        payload = {
+            "account": {"userID": user_id, "password": password},
+            "confirmData": {
+                "senderCustomerCode": int(re.sub(r"\D", "", user_id) or "0"),
+                "numericSenderReference": int(numeric_sender_reference),
+            },
+        }
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.put(
+                f"{BRT_BASE_URL}/shipments/shipment",
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+                json=payload,
+            )
+            data = resp.json() if resp.content else {}
+            cr = data.get("confirmResponse") or {}
+            exec_msg = cr.get("executionMessage") or {}
+            code = exec_msg.get("code")
+            if resp.status_code not in (200, 201) or (code is not None and int(code) < 0):
+                raise RuntimeError(_brt_error_msg(data, resp.status_code))
+        return {"confirmed": True}
+
+    async def cancel_shipment(
+        self,
+        *,
+        account_number: str,
+        tracking_number: str,
+        sender_country_code: str = "IT",
+        carrier_values: Optional[Dict[str, Any]] = None,
+        numeric_sender_reference: Optional[int] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        user_id, password, _ = _brt_auth_block(account_number, carrier_values)
+        if not (user_id and password):
+            raise RuntimeError("Credenziali BRT mancanti per annullare la spedizione")
+
+        ref_num = numeric_sender_reference
+        if not ref_num:
+            digits = re.sub(r"\D", "", str(tracking_number or ""))
+            ref_num = int(digits[-9:]) if digits else 0
+
+        payload = {
+            "account": {"userID": user_id, "password": password},
+            "deleteData": {
+                "senderCustomerCode": int(re.sub(r"\D", "", user_id) or "0"),
+                "numericSenderReference": int(ref_num),
+            },
+        }
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.put(
+                f"{BRT_BASE_URL}/shipments/delete",
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+                json=payload,
+            )
+            data = resp.json() if resp.content else {}
+            dr = data.get("deleteResponse") or {}
+            exec_msg = dr.get("executionMessage") or {}
+            code = exec_msg.get("code")
+            if resp.status_code not in (200, 201) or (code is not None and int(code) < 0):
+                raise RuntimeError(_brt_error_msg(data, resp.status_code))
+
+        return {"cancelled": True, "message": "Spedizione BRT annullata"}
+
+    async def track_shipment(
+        self,
+        tracking_number: str,
+        carrier_values: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        user_id, password, _ = _brt_auth_block("", carrier_values)
+        if not (user_id and password and tracking_number):
+            return None
+
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                resp = await client.get(
+                    f"{BRT_BASE_URL}/tracking/parcelID/{tracking_number.strip()}",
+                    headers={
+                        "userID": user_id,
+                        "password": password,
+                        "Accept": "application/json",
+                    },
+                )
+                if resp.status_code != 200:
+                    return None
+                data = resp.json()
+                tt = data.get("ttParcelIdResponse") or {}
+                bolla = tt.get("bolla") or {}
+                lista_eventi = (tt.get("lista_eventi") or {}).get("evento") or []
+                if isinstance(lista_eventi, dict):
+                    lista_eventi = [lista_eventi]
+
+                mapped_status = "created"
+                events = []
+                for ev in lista_eventi:
+                    ev_date = (ev.get("data") or "").strip()
+                    ev_time = (ev.get("ora") or "").strip()
+                    ev_desc = (ev.get("descrizione") or "").strip()
+                    ev_fil = (ev.get("filiale") or "").strip()
+                    ev_id = (ev.get("id") or "BRT").strip()
+
+                    low = ev_desc.lower()
+                    if "consegnata" in low or "delivered" in low:
+                        mapped_status = "delivered"
+                    elif "in consegna" in low:
+                        mapped_status = "out_for_delivery"
+                    elif "giacenza" in low or "mancata consegna" in low:
+                        mapped_status = "exception"
+                    elif ("partita" in low or "transito" in low or "ritirata" in low) and mapped_status == "created":
+                        mapped_status = "in_transit"
+
+                    events.append({
+                        "ts": f"{ev_date} {ev_time}".strip(),
+                        "code": ev_id,
+                        "label": ev_desc or ev_id,
+                        "location": ev_fil,
+                    })
+
+                cons = bolla.get("consegna") or {}
+                signed_by = (cons.get("firma") or "").strip()
+                return {
+                    "status": mapped_status,
+                    "events": events,
+                    "signed_by": signed_by or None,
+                }
+        except Exception as e:
+            logger.warning("BRT tracking warning: %s", e)
+            return None
+
+    async def search_locations(
+        self,
+        address: Dict[str, Any],
+        radius_km: int = 15,
+        carrier_values: Optional[Dict[str, Any]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Cerca punti di ritiro BRT Fermopoint / DPD Pickup Point per CAP/Città."""
+        user_id, password, _ = _brt_auth_block("", carrier_values)
+        cc = (address.get("country") or "IT").strip().upper()
+        cap = (address.get("postal_code") or "").strip()
+        city = (address.get("city") or "").strip()
+
+        if not (user_id and password):
+            return []
+
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                resp = await client.get(
+                    f"{BRT_BASE_URL}/pudo/v1/open/pickup/get-pudo-by-address",
+                    headers={
+                        "userID": user_id,
+                        "password": password,
+                        "Accept": "application/json",
+                    },
+                    params={
+                        "countryCode": cc,
+                        "zipCode": cap,
+                        "city": city,
+                        "maxDistanceSearch": max(5000, min(50000, int(radius_km or 15) * 1000)),
+                    },
+                )
+                if resp.status_code != 200:
+                    return []
+                data = resp.json()
+                pudo_list = data.get("pudo") or data.get("pudos") or []
+                out: List[Dict[str, Any]] = []
+                for p in pudo_list[:15]:
+                    pid = str(p.get("pudoId") or p.get("id") or "").strip()
+                    pname = (p.get("pointName") or p.get("name") or f"BRT Fermopoint {pid}").strip()
+                    dist_m = p.get("distanceFromPoint") or p.get("distance")
+                    dist_km = round(float(dist_m) / 1000.0, 2) if dist_m is not None else None
+                    out.append({
+                        "id": pid,
+                        "carrier_id": "brt",
+                        "carrier_name": "BRT",
+                        "type": "BRT Fermopoint / PUDO",
+                        "name": pname,
+                        "address": (p.get("street") or p.get("address") or "").strip(),
+                        "postal_code": (p.get("zipCode") or cap).strip(),
+                        "city": (p.get("city") or city).strip(),
+                        "province": (p.get("province") or "").strip()[:2].upper(),
+                        "country": (p.get("countryCode") or cc).strip().upper(),
+                        "distance_km": dist_km,
+                        "hours": (p.get("openingHours") or "Lun-Sab 08:30-19:30").strip(),
+                        "lat": p.get("latitude"),
+                        "lng": p.get("longitude"),
+                    })
+                return out
+        except Exception as e:
+            logger.warning("BRT PUDO warning: %s", e)
+            return []
+
+    async def schedule_pickup(
+        self,
+        *,
+        account_number: str,
+        sender: Dict[str, Any],
+        recipient_country: str,
+        tracking_number: str,
+        package_count: int,
+        total_weight: float,
+        pickup_date: str,
+        ready_time: str = "10:00",
+        close_time: str = "18:00",
+        remarks: str = "",
+        carrier_values: Optional[Dict[str, Any]] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        user_id, password, depot = _brt_auth_block(account_number, carrier_values)
+        if not (user_id and password):
+            raise RuntimeError("Credenziali BRT non configurate per la prenotazione ritiro")
+
+        payload = {
+            "account": {"userID": user_id, "password": password},
+            "pickupData": {
+                "departureDepot": depot,
+                "senderCustomerCode": int(re.sub(r"\D", "", user_id) or "0"),
+                "pickupDate": pickup_date,
+                "readyTime": ready_time,
+                "closeTime": close_time,
+                "companyName": (sender.get("company_name") or "Mittente")[:35],
+                "address": (sender.get("address") or "")[:35],
+                "zipCode": (sender.get("postal_code") or "")[:9],
+                "city": (sender.get("city") or "")[:35],
+                "province": (sender.get("province") or "")[:2].upper(),
+                "numberOfParcels": package_count or 1,
+                "weightKG": round(float(total_weight or 1.0), 2),
+                "notes": (remarks or f"Spedizione {tracking_number}")[:70],
+            },
+        }
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.post(
+                f"{BRT_BASE_URL}/shipments/pickup",
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+                json=payload,
+            )
+            data = resp.json() if resp.content else {}
+            if resp.status_code not in (200, 201):
+                raise RuntimeError(_brt_error_msg(data, resp.status_code))
+            conf = (data.get("pickupResponse") or {}).get("pickupCode") or f"BRTPK{datetime.now(timezone.utc).strftime('%H%M%S')}"
+            return {
+                "confirmation_code": str(conf),
+                "location": (sender.get("postal_code") or "").strip(),
+            }
+
+    async def cancel_pickup(
+        self,
+        *,
+        account_number: str,
+        confirmation_code: str,
+        scheduled_date: str,
+        location: str = "",
+        carrier_values: Optional[Dict[str, Any]] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        user_id, password, _ = _brt_auth_block(account_number, carrier_values)
+        if not (user_id and password and confirmation_code):
+            raise RuntimeError("Dati insufficienti per annullare il ritiro BRT")
+
+        payload = {
+            "account": {"userID": user_id, "password": password},
+            "pickupCode": confirmation_code.strip(),
+        }
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.put(
+                f"{BRT_BASE_URL}/shipments/pickup/delete",
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+                json=payload,
+            )
+            if resp.status_code not in (200, 204):
+                data = resp.json() if resp.content else {}
+                raise RuntimeError(_brt_error_msg(data, resp.status_code))
+
+        return {"cancelled": True, "message": "Ritiro BRT annullato"}
+
+
+brt_provider = register_provider(BRTProvider())
