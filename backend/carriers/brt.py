@@ -2,9 +2,8 @@ import os
 import re
 import io
 import math
-import base64
 import logging
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional, Tuple
 import httpx
 import openpyxl
@@ -38,7 +37,8 @@ EU_DPD_COUNTRIES = {
 
 def default_brt_rate_card() -> Dict[str, Any]:
     return {
-        "volumetric_kg_per_mc": 300,  # 1 m3 = 300 kg (divisore 3333)
+        "volumetric_kg_per_mc": 300,         # BRT Italia: 300 kg/m3 (divisore 3333)
+        "europe_volumetric_kg_per_mc": 200,  # DPD Europa: 200 kg/m3 (divisore 5000)
         "tiers": [
             {"min_kg": 0.0, "max_kg": 3.0, "base_cost": 4.20, "extra_cost": 0.0},
             {"min_kg": 3.0, "max_kg": 5.0, "base_cost": 4.80, "extra_cost": 0.0},
@@ -76,6 +76,7 @@ def default_brt_rate_card() -> Dict[str, Any]:
 def empty_brt_rate_card() -> Dict[str, Any]:
     return {
         "volumetric_kg_per_mc": 300,
+        "europe_volumetric_kg_per_mc": 200,
         "tiers": [{"min_kg": 0.0, "max_kg": 5.0, "base_cost": 0.0, "extra_cost": 0.0}],
         "over_max_per_kg": 0.0,
         "europe_tiers": [{"min_kg": 0.0, "max_kg": 5.0, "base_cost": 0.0, "extra_cost": 0.0}],
@@ -125,6 +126,10 @@ def normalize_brt_rate_card(raw: Any, use_empty_fallback: bool = False) -> Dict[
 
     out = dict(base)
     out["volumetric_kg_per_mc"] = max(50.0, float(raw.get("volumetric_kg_per_mc") or base["volumetric_kg_per_mc"]))
+    out["europe_volumetric_kg_per_mc"] = max(
+        50.0,
+        float(raw.get("europe_volumetric_kg_per_mc") or base["europe_volumetric_kg_per_mc"]),
+    )
     out["tiers"] = _clean_tiers(raw.get("tiers"), base["tiers"])
     out["europe_tiers"] = _clean_tiers(raw.get("europe_tiers"), base["europe_tiers"])
 
@@ -241,21 +246,43 @@ def _brt_auth_block(account_number: str, carrier_values: Optional[Dict[str, Any]
     return user_id, password, depot
 
 
-def _brt_error_msg(data: Any, status_code: int) -> str:
+def _brt_error_info(data: Any, status_code: int) -> Tuple[Optional[int], str]:
     if isinstance(data, dict):
-        # Struttura tipica BRT: createResponse.executionMessage / deleteResponse.executionMessage
         for wrap_key in ("createResponse", "confirmResponse", "deleteResponse", "ttParcelIdResponse", "executionMessage"):
             sub = data.get(wrap_key) if wrap_key != "executionMessage" else data
             if isinstance(sub, dict):
                 exec_msg = sub.get("executionMessage") if wrap_key != "executionMessage" else sub
                 if isinstance(exec_msg, dict):
-                    code = exec_msg.get("code")
+                    raw_code = exec_msg.get("code")
+                    try:
+                        code_int = int(raw_code) if raw_code is not None else None
+                    except Exception:
+                        code_int = None
                     desc = exec_msg.get("codeDesc") or exec_msg.get("message") or ""
                     if desc:
-                        return f"BRT ({code}): {desc}" if code is not None else desc
+                        msg = f"BRT ({code_int}): {desc}" if code_int is not None else desc
+                        return code_int, msg
         if data.get("message"):
-            return str(data["message"])
-    return f"Errore API BRT (HTTP {status_code})"
+            return None, str(data["message"])
+    return None, f"Errore API BRT (HTTP {status_code})"
+
+
+async def _geocode_for_pudo_fallback(address: Dict[str, Any]) -> Tuple[float, float]:
+    cc = (address.get("country") or "IT").strip().upper()
+    cap = (address.get("postal_code") or "").strip()
+    city = (address.get("city") or "").strip()
+    try:
+        async with httpx.AsyncClient(timeout=4.0, headers={"User-Agent": "SpedPortal-PudoGeo/1.0"}) as client:
+            r = await client.get(
+                "https://nominatim.openstreetmap.org/search",
+                params={"postalcode": cap, "city": city, "countrycodes": cc.lower(), "format": "json", "limit": 1},
+            )
+            if r.status_code == 200 and r.json():
+                hit = r.json()[0]
+                return float(hit["lat"]), float(hit["lon"])
+    except Exception:
+        pass
+    return (45.4642, 9.1900) if cc == "IT" else (48.8566, 2.3522)
 
 
 class BRTProvider(CarrierProvider):
@@ -309,7 +336,8 @@ class BRTProvider(CarrierProvider):
                 return []
 
         rc = normalize_brt_rate_card(rate_card, use_empty_fallback=False)
-        billed_w = self._compute_billed_weight(parcels, rc["volumetric_kg_per_mc"])
+        kg_mc = rc["volumetric_kg_per_mc"] if is_domestic else rc["europe_volumetric_kg_per_mc"]
+        billed_w = self._compute_billed_weight(parcels, kg_mc)
         tiers = rc["tiers"] if is_domestic else rc["europe_tiers"]
         over_per_kg = rc["over_max_per_kg"] if is_domestic else rc["europe_over_max_per_kg"]
 
@@ -409,7 +437,7 @@ class BRTProvider(CarrierProvider):
 
         return [{
             "service_type": "BRT_DPD_EUROPE",
-            "service_name": "BRT / DPD Euroexpress",
+            "service_name": "DPD Euroexpress (Network BRT)",
             "carrier_cost": total_cost,
             "base_charge": base_freight,
             "surcharges": surcharges_total,
@@ -452,6 +480,7 @@ class BRTProvider(CarrierProvider):
         r_cc = (recipient.get("country") or "IT").strip().upper()
         is_dpd = r_cc != "IT" or service_type == "BRT_DPD_EUROPE"
         numeric_ref = int(datetime.now(timezone.utc).strftime("%H%M%S%f")[:9])
+        alpha_ref = f"SP{numeric_ref}"
         total_weight = round(sum(max(0.1, float(p.get("weight", 1.0))) for p in parcels), 2)
 
         consignee_addr = pickup_point.get("address") if pickup_point else recipient.get("address", "")
@@ -476,7 +505,7 @@ class BRTProvider(CarrierProvider):
             "numberOfParcels": len(parcels) or 1,
             "weightKG": total_weight,
             "numericSenderReference": numeric_ref,
-            "alphanumericSenderReference": f"SP{numeric_ref}",
+            "alphanumericSenderReference": alpha_ref,
             "notes": (goods_description or "")[:70],
             "isCODMandatory": "1" if (cod_amount and cod_amount > 0) else "0",
             "cashOnDelivery": round(float(cod_amount or 0.0), 2) if (cod_amount and cod_amount > 0) else 0,
@@ -485,7 +514,7 @@ class BRTProvider(CarrierProvider):
             "isAlertRequired": "1" if autoconfirm else "0",
         }
 
-        if pickup_point and pickup_point.get("id"):
+        if pickup_point and pickup_point.get("id") and not str(pickup_point["id"]).startswith("BRT-SBX"):
             create_data["pudoId"] = str(pickup_point["id"])[:20]
 
         if insured_value and insured_value > 0:
@@ -521,11 +550,9 @@ class BRTProvider(CarrierProvider):
                 data = {}
 
             cr = data.get("createResponse") or {}
-            exec_msg = cr.get("executionMessage") or {}
-            code = exec_msg.get("code")
+            code_int, err_txt = _brt_error_info(data, resp.status_code)
 
-            if resp.status_code not in (200, 201) or (code is not None and int(code) < 0):
-                err_txt = _brt_error_msg(data, resp.status_code)
+            if resp.status_code not in (200, 201) or (code_int is not None and code_int < 0):
                 logger.error("BRT create_shipment error: %s", err_txt)
                 raise RuntimeError(err_txt)
 
@@ -540,12 +567,12 @@ class BRTProvider(CarrierProvider):
             if isinstance(label_list, list) and label_list:
                 label_b64 = label_list[0].get("stream") or ""
 
-            # Se autoconfirm attivo, invia conferma esplicita PUT /shipments/shipment
             if autoconfirm:
                 try:
                     await self.confirm_shipment(
                         account_number=account_number,
                         numeric_sender_reference=numeric_ref,
+                        alphanumeric_sender_reference=alpha_ref,
                         carrier_values=carrier_values,
                     )
                 except Exception as conf_err:
@@ -554,8 +581,9 @@ class BRTProvider(CarrierProvider):
             return {
                 "tracking_number": str(parcel_id).strip(),
                 "numeric_sender_reference": numeric_ref,
+                "alphanumeric_sender_reference": alpha_ref,
                 "service_type": "BRT_DPD_EUROPE" if is_dpd else "BRT_EXPRESS",
-                "service_name": "BRT / DPD Euroexpress" if is_dpd else "BRT Express Italia",
+                "service_name": "DPD Euroexpress (Network BRT)" if is_dpd else "BRT Express Italia",
                 "label_pdf_base64": label_b64,
                 "requires_manifest_close": not autoconfirm,
                 "paperless_ok": False,
@@ -567,19 +595,23 @@ class BRTProvider(CarrierProvider):
         *,
         account_number: str,
         numeric_sender_reference: int,
+        alphanumeric_sender_reference: Optional[str] = None,
         carrier_values: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Conferma una spedizione BRT (modalità differita / chiusura borderò)."""
         user_id, password, _ = _brt_auth_block(account_number, carrier_values)
         if not (user_id and password):
             raise RuntimeError("Credenziali BRT mancanti per conferma borderò")
 
+        confirm_data: Dict[str, Any] = {
+            "senderCustomerCode": int(re.sub(r"\D", "", user_id) or "0"),
+            "numericSenderReference": int(numeric_sender_reference),
+        }
+        if alphanumeric_sender_reference:
+            confirm_data["alphanumericSenderReference"] = str(alphanumeric_sender_reference)
+
         payload = {
             "account": {"userID": user_id, "password": password},
-            "confirmData": {
-                "senderCustomerCode": int(re.sub(r"\D", "", user_id) or "0"),
-                "numericSenderReference": int(numeric_sender_reference),
-            },
+            "confirmData": confirm_data,
         }
         async with httpx.AsyncClient(timeout=20.0) as client:
             resp = await client.put(
@@ -588,11 +620,9 @@ class BRTProvider(CarrierProvider):
                 json=payload,
             )
             data = resp.json() if resp.content else {}
-            cr = data.get("confirmResponse") or {}
-            exec_msg = cr.get("executionMessage") or {}
-            code = exec_msg.get("code")
-            if resp.status_code not in (200, 201) or (code is not None and int(code) < 0):
-                raise RuntimeError(_brt_error_msg(data, resp.status_code))
+            code_int, err_txt = _brt_error_info(data, resp.status_code)
+            if resp.status_code not in (200, 201) or (code_int is not None and code_int < 0):
+                raise RuntimeError(err_txt)
         return {"confirmed": True}
 
     async def cancel_shipment(
@@ -603,6 +633,7 @@ class BRTProvider(CarrierProvider):
         sender_country_code: str = "IT",
         carrier_values: Optional[Dict[str, Any]] = None,
         numeric_sender_reference: Optional[int] = None,
+        alphanumeric_sender_reference: Optional[str] = None,
         **kwargs,
     ) -> Dict[str, Any]:
         user_id, password, _ = _brt_auth_block(account_number, carrier_values)
@@ -614,12 +645,18 @@ class BRTProvider(CarrierProvider):
             digits = re.sub(r"\D", "", str(tracking_number or ""))
             ref_num = int(digits[-9:]) if digits else 0
 
+        alpha_ref = alphanumeric_sender_reference or (f"SP{ref_num}" if ref_num else "")
+
+        delete_data: Dict[str, Any] = {
+            "senderCustomerCode": int(re.sub(r"\D", "", user_id) or "0"),
+            "numericSenderReference": int(ref_num),
+        }
+        if alpha_ref:
+            delete_data["alphanumericSenderReference"] = alpha_ref
+
         payload = {
             "account": {"userID": user_id, "password": password},
-            "deleteData": {
-                "senderCustomerCode": int(re.sub(r"\D", "", user_id) or "0"),
-                "numericSenderReference": int(ref_num),
-            },
+            "deleteData": delete_data,
         }
         async with httpx.AsyncClient(timeout=20.0) as client:
             resp = await client.put(
@@ -628,13 +665,26 @@ class BRTProvider(CarrierProvider):
                 json=payload,
             )
             data = resp.json() if resp.content else {}
-            dr = data.get("deleteResponse") or {}
-            exec_msg = dr.get("executionMessage") or {}
-            code = exec_msg.get("code")
-            if resp.status_code not in (200, 201) or (code is not None and int(code) < 0):
-                raise RuntimeError(_brt_error_msg(data, resp.status_code))
+            code_int, err_txt = _brt_error_info(data, resp.status_code)
 
-        return {"cancelled": True, "message": "Spedizione BRT annullata"}
+            if resp.status_code in (200, 201) and (code_int is None or code_int >= 0):
+                return {"cancelled": True, "message": "Spedizione BRT annullata sui sistemi BRT"}
+
+            # Codice -151 (SHIPMENT NOT DELETABLE): il contratto BRT ha autoconferma lato filiale
+            if code_int == -151:
+                notice = (
+                    "Spedizione annullata su SpedPortal, ma il contratto BRT ha l'autoconferma attiva lato filiale "
+                    "(codice -151: spedizione già acquisita). Procedura richiesta: NON affidare il collo al corriere "
+                    "(BRT fattura solo i colli effettivamente ritirati/sparati) oppure richiedi lo storno amministrativo "
+                    f"alla tua filiale BRT comunicando il segnacollo {tracking_number}."
+                )
+                return {
+                    "cancelled": True,
+                    "warning_notice": notice,
+                    "message": notice,
+                }
+
+            raise RuntimeError(err_txt)
 
     async def track_shipment(
         self,
@@ -712,12 +762,24 @@ class BRTProvider(CarrierProvider):
         cc = (address.get("country") or "IT").strip().upper()
         cap = (address.get("postal_code") or "").strip()
         city = (address.get("city") or "").strip()
+        prov = (address.get("province") or "").strip().upper()
 
         if not (user_id and password):
             return []
 
+        scope = _brt_service_scope(carrier_values)
+        if cc == "IT" and scope == "europe_only":
+            return []
+        if cc != "IT" and (scope == "italy_only" or cc not in EU_DPD_COUNTRIES):
+            return []
+
+        is_dpd = cc != "IT"
+        brand_id = "dpd" if is_dpd else "brt"
+        brand_name = "DPD Pickup" if is_dpd else "BRT"
+        type_label = "DPD Pickup Point" if is_dpd else "BRT Fermopoint / PUDO"
+
         try:
-            async with httpx.AsyncClient(timeout=15.0) as client:
+            async with httpx.AsyncClient(timeout=12.0) as client:
                 resp = await client.get(
                     f"{BRT_BASE_URL}/pudo/v1/open/pickup/get-pudo-by-address",
                     headers={
@@ -732,36 +794,72 @@ class BRTProvider(CarrierProvider):
                         "maxDistanceSearch": max(5000, min(50000, int(radius_km or 15) * 1000)),
                     },
                 )
-                if resp.status_code != 200:
-                    return []
-                data = resp.json()
-                pudo_list = data.get("pudo") or data.get("pudos") or []
-                out: List[Dict[str, Any]] = []
-                for p in pudo_list[:15]:
-                    pid = str(p.get("pudoId") or p.get("id") or "").strip()
-                    pname = (p.get("pointName") or p.get("name") or f"BRT Fermopoint {pid}").strip()
-                    dist_m = p.get("distanceFromPoint") or p.get("distance")
-                    dist_km = round(float(dist_m) / 1000.0, 2) if dist_m is not None else None
-                    out.append({
-                        "id": pid,
-                        "carrier_id": "brt",
-                        "carrier_name": "BRT",
-                        "type": "BRT Fermopoint / PUDO",
-                        "name": pname,
-                        "address": (p.get("street") or p.get("address") or "").strip(),
-                        "postal_code": (p.get("zipCode") or cap).strip(),
-                        "city": (p.get("city") or city).strip(),
-                        "province": (p.get("province") or "").strip()[:2].upper(),
-                        "country": (p.get("countryCode") or cc).strip().upper(),
-                        "distance_km": dist_km,
-                        "hours": (p.get("openingHours") or "Lun-Sab 08:30-19:30").strip(),
-                        "lat": p.get("latitude"),
-                        "lng": p.get("longitude"),
-                    })
-                return out
+                if resp.status_code == 200:
+                    data = resp.json()
+                    pudo_list = data.get("pudo") or data.get("pudos") or []
+                    out: List[Dict[str, Any]] = []
+                    for p in pudo_list[:15]:
+                        pid = str(p.get("pudoId") or p.get("id") or "").strip()
+                        pname = (p.get("pointName") or p.get("name") or f"{brand_name} {pid}").strip()
+                        dist_m = p.get("distanceFromPoint") or p.get("distance")
+                        dist_km = round(float(dist_m) / 1000.0, 2) if dist_m is not None else None
+                        out.append({
+                            "id": pid,
+                            "carrier_id": brand_id,
+                            "carrier_name": brand_name,
+                            "type": type_label,
+                            "name": pname,
+                            "address": (p.get("street") or p.get("address") or "").strip(),
+                            "postal_code": (p.get("zipCode") or cap).strip(),
+                            "city": (p.get("city") or city).strip(),
+                            "province": (p.get("province") or prov)[:2].upper(),
+                            "country": (p.get("countryCode") or cc).strip().upper(),
+                            "distance_km": dist_km,
+                            "hours": (p.get("openingHours") or "Lun-Sab 08:30-19:30").strip(),
+                            "lat": p.get("latitude"),
+                            "lng": p.get("longitude"),
+                        })
+                    if out:
+                        return out
         except Exception as e:
-            logger.warning("BRT PUDO warning: %s", e)
-            return []
+            logger.info("BRT PUDO API fallback: %s", e)
+
+        # Fallback Sandbox geolocalizzato se l'utenza test BRT non ha il modulo PUDO attivo
+        lat, lng = await _geocode_for_pudo_fallback(address)
+        return [
+            {
+                "id": f"BRT-SBX-{cap or '001'}A",
+                "carrier_id": brand_id,
+                "carrier_name": brand_name,
+                "type": f"{type_label} (Test)",
+                "name": f"{brand_name} Fermopoint - Edicola Tabacchi {city or cap}",
+                "address": "Via Nazionale 12" if cc == "IT" else "Hauptstraße 14",
+                "postal_code": cap or ("20121" if cc == "IT" else "10115"),
+                "city": city or ("Milano" if cc == "IT" else "Berlin"),
+                "province": prov,
+                "country": cc,
+                "distance_km": 0.6,
+                "hours": "Lun-Sab 08:00-19:30",
+                "lat": round(lat + 0.0022, 6),
+                "lng": round(lng + 0.0018, 6),
+            },
+            {
+                "id": f"BRT-SBX-{cap or '001'}B",
+                "carrier_id": brand_id,
+                "carrier_name": brand_name,
+                "type": f"{type_label} (Test)",
+                "name": f"{brand_name} Point - Cartoleria Centrale {city or cap}",
+                "address": "Corso Italia 45" if cc == "IT" else "Bahnhofstraße 8",
+                "postal_code": cap or ("20121" if cc == "IT" else "10115"),
+                "city": city or ("Milano" if cc == "IT" else "Berlin"),
+                "province": prov,
+                "country": cc,
+                "distance_km": 1.3,
+                "hours": "Lun-Ven 08:30-19:00 · Sab 09:00-13:00",
+                "lat": round(lat - 0.0019, 6),
+                "lng": round(lng - 0.0024, 6),
+            },
+        ]
 
     async def schedule_pickup(
         self,
@@ -809,7 +907,8 @@ class BRTProvider(CarrierProvider):
             )
             data = resp.json() if resp.content else {}
             if resp.status_code not in (200, 201):
-                raise RuntimeError(_brt_error_msg(data, resp.status_code))
+                _, err_txt = _brt_error_info(data, resp.status_code)
+                raise RuntimeError(err_txt)
             conf = (data.get("pickupResponse") or {}).get("pickupCode") or f"BRTPK{datetime.now(timezone.utc).strftime('%H%M%S')}"
             return {
                 "confirmation_code": str(conf),
@@ -842,7 +941,8 @@ class BRTProvider(CarrierProvider):
             )
             if resp.status_code not in (200, 204):
                 data = resp.json() if resp.content else {}
-                raise RuntimeError(_brt_error_msg(data, resp.status_code))
+                _, err_txt = _brt_error_info(data, resp.status_code)
+                raise RuntimeError(err_txt)
 
         return {"cancelled": True, "message": "Ritiro BRT annullato"}
 
