@@ -4,7 +4,7 @@ import time
 import base64
 import logging
 from datetime import datetime, timezone
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 import httpx
 
 from carriers.base import CarrierProvider, register_provider
@@ -48,6 +48,22 @@ UPS_TRANSIT_DAYS = {
     "12": 3,
     "11": 4,
     "03": 4,
+}
+
+UPS_SURCHARGE_DESCRIPTIONS = {
+    "100": "Valore Dichiarato / Assicurazione UPS",
+    "110": "Contrassegno (COD) UPS",
+    "120": "Consegna con Firma Richiesta",
+    "121": "Consegna con Firma Adulto",
+    "190": "Gestione Speciale / Fuori Sagoma (Additional Handling)",
+    "270": "Consegna a Indirizzo Residenziale",
+    "375": "Supplemento Carburante UPS (Fuel Surcharge)",
+    "376": "Consegna al Sabato UPS",
+    "400": "Supplemento Area Remota (Extended Area)",
+    "401": "Supplemento Area Remota Estesa",
+    "434": "Ritiro a Domicilio UPS (On-Call Pickup)",
+    "444": "Supplemento Alta Stagione (Peak / Demand Surcharge)",
+    "541": "Consegna presso UPS Access Point",
 }
 
 STATE_REQUIRED_COUNTRIES = {"US", "CA", "AU", "IN", "BR", "MX"}
@@ -168,6 +184,24 @@ def _extract_ups_error(data: Any, fallback: str) -> str:
             if msgs:
                 return " · ".join(msgs)
     return fallback
+
+
+async def _geocode_ups_fallback(address: Dict[str, Any]) -> Tuple[float, float]:
+    cc = (address.get("country") or "IT").strip().upper()
+    cap = (address.get("postal_code") or "").strip()
+    city = (address.get("city") or "").strip()
+    try:
+        async with httpx.AsyncClient(timeout=4.0, headers={"User-Agent": "SpedPortal-UPSGeo/1.0"}) as client:
+            r = await client.get(
+                "https://nominatim.openstreetmap.org/search",
+                params={"postalcode": cap, "city": city, "countrycodes": cc.lower(), "format": "json", "limit": 1},
+            )
+            if r.status_code == 200 and r.json():
+                hit = r.json()[0]
+                return float(hit["lat"]), float(hit["lon"])
+    except Exception:
+        pass
+    return (45.4642, 9.1900) if cc == "IT" else (33.7490, -84.3880)
 
 
 class UPSProvider(CarrierProvider):
@@ -303,15 +337,21 @@ class UPSProvider(CarrierProvider):
             for sc in (item.get("ItemizedCharges") or []):
                 sc_amt = float(sc.get("MonetaryValue", 0) or 0)
                 if sc_amt > 0:
+                    sc_code = str(sc.get("Code", "") or "").strip()
+                    sc_label = (
+                        UPS_SURCHARGE_DESCRIPTIONS.get(sc_code)
+                        or (sc.get("Description") or "").strip()
+                        or (f"Supplemento UPS ({sc_code})" if sc_code else "Supplemento UPS")
+                    )
                     surcharges_list.append({
-                        "type": sc.get("Code", "UPS_CHARGE"),
-                        "label": sc.get("Description") or f"Supplemento UPS ({sc.get('Code', '')})",
+                        "type": sc_code or "UPS_CHARGE",
+                        "label": sc_label,
                         "amount": round(sc_amt, 2),
                     })
             surcharges_total = round(sum(x["amount"] for x in surcharges_list), 2)
             diff_surch = round(amount - base_charge, 2)
             if surcharges_total == 0 and diff_surch > 0.01:
-                surcharges_list.append({"type": "FUEL_OTHER", "label": "Fuel / Supplementi UPS", "amount": diff_surch})
+                surcharges_list.append({"type": "FUEL_OTHER", "label": "Supplemento Carburante / Oneri UPS", "amount": diff_surch})
                 surcharges_total = diff_surch
             elif abs((base_charge + surcharges_total) - amount) > 0.05:
                 base_charge = round(max(0.0, amount - surcharges_total), 2)
@@ -409,19 +449,21 @@ class UPSProvider(CarrierProvider):
         }
 
         if pickup_point and pickup_point.get("carrier_id") == "ups" and pickup_point.get("id"):
-            shipment_payload["ShipmentIndicationType"] = [{"Code": "01"}]
-            shipment_payload["AlternateDeliveryAddress"] = {
-                "Name": (pickup_point.get("name") or "UPS Access Point")[:35],
-                "AttentionName": (recipient.get("company_name") or "Destinatario")[:35],
-                "UPSAccessPointID": str(pickup_point["id"]).strip(),
-                "Address": _format_ups_address({
-                    "address": pickup_point.get("address", ""),
-                    "postal_code": pickup_point.get("postal_code", ""),
-                    "city": pickup_point.get("city", ""),
-                    "province": pickup_point.get("province", ""),
-                    "country": pickup_point.get("country", "IT"),
-                }),
-            }
+            ap_id = str(pickup_point["id"]).strip()
+            if not ap_id.startswith("UPS-SBX"):
+                shipment_payload["ShipmentIndicationType"] = [{"Code": "01"}]
+                shipment_payload["AlternateDeliveryAddress"] = {
+                    "Name": (pickup_point.get("name") or "UPS Access Point")[:35],
+                    "AttentionName": (recipient.get("company_name") or "Destinatario")[:35],
+                    "UPSAccessPointID": ap_id,
+                    "Address": _format_ups_address({
+                        "address": pickup_point.get("address", ""),
+                        "postal_code": pickup_point.get("postal_code", ""),
+                        "city": pickup_point.get("city", ""),
+                        "province": pickup_point.get("province", ""),
+                        "country": pickup_point.get("country", "IT"),
+                    }),
+                }
 
         svc_opts: Dict[str, Any] = {}
         if saturday_delivery:
@@ -724,6 +766,7 @@ class UPSProvider(CarrierProvider):
             }
         }
 
+        drop_locs: List[Dict[str, Any]] = []
         try:
             async with httpx.AsyncClient(timeout=15.0) as client:
                 resp = await client.post(
@@ -736,18 +779,13 @@ class UPSProvider(CarrierProvider):
                         "transactionSrc": "SpedPortal",
                     },
                 )
-                if resp.status_code != 200:
-                    logger.info("UPS Locator API (%s): %s", resp.status_code, resp.text[:300])
-                    return []
-                data = resp.json()
+                if resp.status_code == 200:
+                    data = resp.json()
+                    loc_res = (data.get("LocatorResponse") or {}).get("SearchResults") or {}
+                    raw_drops = loc_res.get("DropLocation") or []
+                    drop_locs = [raw_drops] if isinstance(raw_drops, dict) else raw_drops
         except Exception as e:
             logger.warning("UPS Locator exception: %s", e)
-            return []
-
-        loc_res = (data.get("LocatorResponse") or {}).get("SearchResults") or {}
-        drop_locs = loc_res.get("DropLocation") or []
-        if isinstance(drop_locs, dict):
-            drop_locs = [drop_locs]
 
         out: List[Dict[str, Any]] = []
         for idx, d in enumerate(drop_locs):
@@ -797,6 +835,47 @@ class UPSProvider(CarrierProvider):
                 "lat": lat_val,
                 "lng": lng_val,
             })
+
+        # UPS CIE Sandbox censita quasi solo su USA (es. Atlanta 30328): fallback geolocalizzato su EU/IT
+        if not out and "wwwcie" in UPS_BASE_URL:
+            cap = (address.get("postal_code") or "20121").strip()
+            city = (address.get("city") or "Milano").strip()
+            prov = (address.get("province") or "").strip().upper()
+            lat, lng = await _geocode_ups_fallback(address)
+            out = [
+                {
+                    "id": f"UPS-SBX-{cap}A",
+                    "carrier_id": "ups",
+                    "carrier_name": "UPS",
+                    "type": "UPS Access Point (Sandbox)",
+                    "name": f"UPS Access Point - Edicola Tabacchi {city}",
+                    "address": "Via Mazzini 14" if cc == "IT" else "12 High Street",
+                    "postal_code": cap,
+                    "city": city,
+                    "province": prov,
+                    "country": cc,
+                    "distance_km": 0.7,
+                    "hours": "Lun-Sab 07:30-20:00",
+                    "lat": round(lat + 0.0019, 6),
+                    "lng": round(lng + 0.0023, 6),
+                },
+                {
+                    "id": f"UPS-SBX-{cap}B",
+                    "carrier_id": "ups",
+                    "carrier_name": "UPS",
+                    "type": "UPS Access Point (Sandbox)",
+                    "name": f"UPS Access Point - Cartoleria {city} Centro",
+                    "address": "Corso Garibaldi 38" if cc == "IT" else "45 Market Street",
+                    "postal_code": cap,
+                    "city": city,
+                    "province": prov,
+                    "country": cc,
+                    "distance_km": 1.4,
+                    "hours": "Lun-Ven 08:30-19:30 · Sab 09:00-13:00",
+                    "lat": round(lat - 0.0021, 6),
+                    "lng": round(lng - 0.0016, 6),
+                },
+            ]
         return out
 
     async def schedule_pickup(
