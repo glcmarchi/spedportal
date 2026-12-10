@@ -15,6 +15,12 @@ from carriers.gls import (
     normalize_gls_rate_card,
     parse_gls_excel_rate_card,
 )
+from carriers.brt import (
+    default_brt_rate_card,
+    empty_brt_rate_card,
+    normalize_brt_rate_card,
+    parse_brt_excel_rate_card,
+)
 
 mongo_url = os.environ.get('MONGO_URL', 'mongodb://localhost:27017')
 client = AsyncIOMotorClient(mongo_url)
@@ -26,7 +32,7 @@ super_router = APIRouter(prefix="/api/super", tags=["super_admin"])
 reseller_router = APIRouter(prefix="/api/reseller", tags=["reseller"])
 
 ALL_CARRIERS = [
-    {"id": "brt", "name": "BRT", "fields": ["customer_code", "password", "departure_depot"]},
+    {"id": "brt", "name": "BRT / DPD", "fields": ["customer_code", "password", "departure_depot"]},
     {"id": "gls", "name": "GLS", "fields": ["sede", "customer_code", "password", "contract_code"]},
     {"id": "dhl", "name": "DHL Express", "fields": ["account_number"]},
     {"id": "ups", "name": "UPS", "fields": ["account_number"]},
@@ -38,11 +44,11 @@ VALID_CARRIER_IDS = {c["id"] for c in ALL_CARRIERS}
 CARRIER_SCHEMAS: Dict[str, Dict[str, Any]] = {
     "brt": {
         "id": "brt",
-        "name": "BRT",
-        "domestic_only": True,
+        "name": "BRT / DPD",
+        "domestic_only": False,
         "auth_type": "credentials",
         "fields": [
-            {"key": "customer_code", "label": "Codice Cliente", "type": "text", "required": True},
+            {"key": "customer_code", "label": "Codice Cliente BRT", "type": "text", "required": True},
             {"key": "password", "label": "Password WebService", "type": "password", "required": True},
             {"key": "departure_depot", "label": "Filiale Partenza", "type": "text", "required": True},
         ],
@@ -190,25 +196,39 @@ def _normalize_policy(pol: Optional[str]) -> str:
     return "admin_only"
 
 
-def _filter_allowed_carrier_fields(carrier_id: str, raw_vals: Dict[str, Any]) -> Dict[str, str]:
+def _filter_allowed_carrier_fields(carrier_id: str, raw_vals: Dict[str, Any]) -> Dict[str, Any]:
     allowed_keys = {f["key"] for f in (CARRIER_SCHEMAS.get(carrier_id, {}).get("fields") or [])}
-    out: Dict[str, str] = {}
+    out: Dict[str, Any] = {}
     for k, v in (raw_vals or {}).items():
         if k in allowed_keys and v is not None and str(v).strip():
             out[k] = str(v).strip()
+    if carrier_id == "brt":
+        raw_ac = (raw_vals or {}).get("autoconfirm")
+        if raw_ac is not None:
+            out["autoconfirm"] = bool(raw_ac) if isinstance(raw_ac, bool) else str(raw_ac).strip().lower() in ("1", "true", "yes", "si")
+        raw_sc = str((raw_vals or {}).get("service_scope") or "").strip().lower()
+        if raw_sc in ("italy_only", "both", "europe_only"):
+            out["service_scope"] = raw_sc
     return out
 
 
-def _extract_primary_carrier_code(carrier_id: str, vals: Dict[str, str]) -> str:
+def _extract_primary_carrier_code(carrier_id: str, vals: Dict[str, Any]) -> str:
     if not vals:
         return ""
     if carrier_id in ("dhl", "ups", "tnt") and vals.get("account_number"):
-        return vals["account_number"]
+        return str(vals["account_number"])
     if carrier_id == "gls":
-        return vals.get("contract_code") or vals.get("customer_code") or next(iter(vals.values()), "")
+        return str(vals.get("contract_code") or vals.get("customer_code") or "")
     if carrier_id == "brt" and vals.get("customer_code"):
-        return vals["customer_code"]
-    return next(iter(vals.values()), "")
+        return str(vals["customer_code"])
+    for k, v in vals.items():
+        if k not in ("autoconfirm", "service_scope") and v:
+            return str(v)
+    return ""
+
+
+def _has_real_carrier_credentials(carrier_id: str, vals: Dict[str, Any]) -> bool:
+    return bool(_extract_primary_carrier_code(carrier_id, vals))
 
 
 from server import get_current_user, require_admin
@@ -282,13 +302,13 @@ class ResellerProfileInput(BaseModel):
 
 
 class CarrierCredInput(BaseModel):
-    values: Dict[str, str] = {}
+    values: Dict[str, Any] = {}
     default_markup_percent: Optional[float] = None
     default_markup_rule: Optional[Dict[str, Any]] = None
     rate_card: Optional[Dict[str, Any]] = None
 
 
-class GlsRateCardInput(BaseModel):
+class RateCardInput(BaseModel):
     rate_card: Dict[str, Any]
 
 
@@ -318,6 +338,14 @@ def _enrich_reseller_doc(r: Dict[str, Any]) -> Dict[str, Any]:
     return r
 
 
+def _default_rate_card_for(cid: str):
+    if cid == "gls":
+        return default_gls_rate_card()
+    if cid == "brt":
+        return default_brt_rate_card()
+    return None
+
+
 async def _ensure_master_carriers_doc() -> Dict[str, Any]:
     doc = await db.system_settings.find_one({"id": "master_carriers"}, {"_id": 0})
     if not doc:
@@ -325,12 +353,12 @@ async def _ensure_master_carriers_doc() -> Dict[str, Any]:
             "id": "master_carriers",
             "carriers": {
                 c["id"]: {
-                    "values": {},
+                    "values": {"autoconfirm": False, "service_scope": "italy_only"} if c["id"] == "brt" else {},
                     "status": "unconfigured",
                     "primary_code": "",
                     "default_markup_percent": 15.0,
                     "default_markup_rule": normalize_markup_rule(15.0, 15.0, 0.0),
-                    "rate_card": default_gls_rate_card() if c["id"] == "gls" else None,
+                    "rate_card": _default_rate_card_for(c["id"]),
                 }
                 for c in ALL_CARRIERS
             },
@@ -344,17 +372,20 @@ async def _ensure_master_carriers_doc() -> Dict[str, Any]:
             cid = c["id"]
             if cid not in carriers:
                 carriers[cid] = {
-                    "values": {},
+                    "values": {"autoconfirm": False, "service_scope": "italy_only"} if cid == "brt" else {},
                     "status": "unconfigured",
                     "primary_code": "",
                     "default_markup_percent": 15.0,
                     "default_markup_rule": normalize_markup_rule(15.0, 15.0, 0.0),
-                    "rate_card": default_gls_rate_card() if cid == "gls" else None,
+                    "rate_card": _default_rate_card_for(cid),
                 }
                 changed = True
             else:
                 entry = carriers[cid]
                 cleaned_vals = _filter_allowed_carrier_fields(cid, entry.get("values") or {})
+                if cid == "brt":
+                    cleaned_vals.setdefault("autoconfirm", False)
+                    cleaned_vals.setdefault("service_scope", "italy_only")
                 if cleaned_vals != (entry.get("values") or {}):
                     entry["values"] = cleaned_vals
                     entry["primary_code"] = _extract_primary_carrier_code(cid, cleaned_vals)
@@ -363,8 +394,8 @@ async def _ensure_master_carriers_doc() -> Dict[str, Any]:
                     flat_v = float(entry.get("default_markup_percent", 15.0))
                     entry["default_markup_rule"] = normalize_markup_rule(flat_v, flat_v, 0.0)
                     changed = True
-                if cid == "gls" and not entry.get("rate_card"):
-                    entry["rate_card"] = default_gls_rate_card()
+                if cid in ("gls", "brt") and not entry.get("rate_card"):
+                    entry["rate_card"] = _default_rate_card_for(cid)
                     changed = True
         if changed:
             await db.system_settings.update_one({"id": "master_carriers"}, {"$set": {"carriers": carriers}})
@@ -380,9 +411,14 @@ async def get_master_carriers(_=Depends(require_super)):
         cid = c["id"]
         entry = dict((doc["carriers"] or {}).get(cid) or {})
         entry["values"] = _filter_allowed_carrier_fields(cid, entry.get("values") or {})
+        if cid == "brt":
+            entry["values"].setdefault("autoconfirm", False)
+            entry["values"].setdefault("service_scope", "italy_only")
         entry["primary_code"] = _extract_primary_carrier_code(cid, entry["values"])
         if cid == "gls":
             entry["rate_card"] = normalize_gls_rate_card(entry.get("rate_card"), use_empty_fallback=False)
+        elif cid == "brt":
+            entry["rate_card"] = normalize_brt_rate_card(entry.get("rate_card"), use_empty_fallback=False)
         carriers_out[cid] = entry
     return {
         "schemas": CARRIER_SCHEMAS,
@@ -401,8 +437,12 @@ async def save_master_carrier(carrier_id: str, inp: CarrierCredInput, _=Depends(
     cur_doc = await db.system_settings.find_one({"id": "master_carriers"}, {"_id": 0})
     prev_entry = ((cur_doc or {}).get("carriers") or {}).get(carrier_id) or {}
     prev_clean = _filter_allowed_carrier_fields(carrier_id, prev_entry.get("values") or {})
-    merged_vals = vals if vals else prev_clean
-    if not merged_vals and inp.rate_card is None:
+    merged_vals = {**prev_clean, **vals} if vals else prev_clean
+    if carrier_id == "brt":
+        merged_vals.setdefault("autoconfirm", False)
+        merged_vals.setdefault("service_scope", "italy_only")
+
+    if not _has_real_carrier_credentials(carrier_id, merged_vals) and inp.rate_card is None:
         raise HTTPException(400, "Inserisci almeno un codice contratto / credenziale")
 
     if inp.default_markup_rule is not None:
@@ -413,7 +453,7 @@ async def save_master_carrier(carrier_id: str, inp: CarrierCredInput, _=Depends(
         rule = normalize_markup_rule(prev_entry.get("default_markup_rule") or prev_entry.get("default_markup_percent", 15.0), 15.0, 0.0)
 
     primary = _extract_primary_carrier_code(carrier_id, merged_vals)
-    status_val = "verified" if merged_vals else prev_entry.get("status", "unconfigured")
+    status_val = "verified" if _has_real_carrier_credentials(carrier_id, merged_vals) else prev_entry.get("status", "unconfigured")
 
     payload: Dict[str, Any] = {
         "values": merged_vals,
@@ -427,6 +467,9 @@ async def save_master_carrier(carrier_id: str, inp: CarrierCredInput, _=Depends(
     if carrier_id == "gls":
         raw_rc = inp.rate_card if inp.rate_card is not None else prev_entry.get("rate_card")
         payload["rate_card"] = normalize_gls_rate_card(raw_rc, use_empty_fallback=False)
+    elif carrier_id == "brt":
+        raw_rc = inp.rate_card if inp.rate_card is not None else prev_entry.get("rate_card")
+        payload["rate_card"] = normalize_brt_rate_card(raw_rc, use_empty_fallback=False)
 
     await db.system_settings.update_one(
         {"id": "master_carriers"},
@@ -443,7 +486,7 @@ async def authenticate_master_carrier(carrier_id: str, _=Depends(require_super))
     cur_doc = await db.system_settings.find_one({"id": "master_carriers"}, {"_id": 0})
     entry = ((cur_doc or {}).get("carriers") or {}).get(carrier_id) or {}
     vals = _filter_allowed_carrier_fields(carrier_id, entry.get("values") or {})
-    if not vals:
+    if not _has_real_carrier_credentials(carrier_id, vals):
         raise HTTPException(400, "Inserisci prima il codice cliente/conto del corriere")
     primary = _extract_primary_carrier_code(carrier_id, vals)
     await db.system_settings.update_one(
@@ -459,7 +502,7 @@ async def authenticate_master_carrier(carrier_id: str, _=Depends(require_super))
 
 
 @super_router.put("/master-carriers/gls/rate-card")
-async def save_master_gls_rate_card_endpoint(inp: GlsRateCardInput, _=Depends(require_super)):
+async def save_master_gls_rate_card_endpoint(inp: RateCardInput, _=Depends(require_super)):
     await _ensure_master_carriers_doc()
     norm_rc = normalize_gls_rate_card(inp.rate_card, use_empty_fallback=False)
     await db.system_settings.update_one(
@@ -486,6 +529,34 @@ async def upload_master_gls_rate_card(file: UploadFile = File(...), _=Depends(re
     return {"ok": True, "rate_card": parsed_rc}
 
 
+@super_router.put("/master-carriers/brt/rate-card")
+async def save_master_brt_rate_card_endpoint(inp: RateCardInput, _=Depends(require_super)):
+    await _ensure_master_carriers_doc()
+    norm_rc = normalize_brt_rate_card(inp.rate_card, use_empty_fallback=False)
+    await db.system_settings.update_one(
+        {"id": "master_carriers"},
+        {"$set": {"carriers.brt.rate_card": norm_rc}},
+    )
+    return {"ok": True, "rate_card": norm_rc}
+
+
+@super_router.post("/master-carriers/brt/import-xlsx")
+@super_router.post("/master-carriers/brt/upload-rate-card")
+async def upload_master_brt_rate_card(file: UploadFile = File(...), _=Depends(require_super)):
+    content = await file.read()
+    try:
+        parsed_rc = parse_brt_excel_rate_card(content)
+    except Exception as e:
+        raise HTTPException(400, f"Impossibile leggere il file Excel BRT: {e}")
+
+    await _ensure_master_carriers_doc()
+    await db.system_settings.update_one(
+        {"id": "master_carriers"},
+        {"$set": {"carriers.brt.rate_card": parsed_rc}},
+    )
+    return {"ok": True, "rate_card": parsed_rc}
+
+
 @super_router.delete("/master-carriers/{carrier_id}")
 async def clear_master_carrier(carrier_id: str, _=Depends(require_super)):
     if carrier_id not in VALID_CARRIER_IDS:
@@ -494,12 +565,12 @@ async def clear_master_carrier(carrier_id: str, _=Depends(require_super)):
     await db.system_settings.update_one(
         {"id": "master_carriers"},
         {"$set": {f"carriers.{carrier_id}": {
-            "values": {},
+            "values": {"autoconfirm": False, "service_scope": "italy_only"} if carrier_id == "brt" else {},
             "status": "unconfigured",
             "primary_code": "",
             "default_markup_percent": 15.0,
             "default_markup_rule": normalize_markup_rule(15.0, 15.0, 0.0),
-            "rate_card": default_gls_rate_card() if carrier_id == "gls" else None,
+            "rate_card": _default_rate_card_for(carrier_id),
         }}},
     )
     return {"ok": True}
@@ -1052,9 +1123,14 @@ async def get_reseller_carriers(user=Depends(require_admin)):
         if isinstance(entry, dict):
             e_copy = dict(entry)
             e_copy["values"] = _filter_allowed_carrier_fields(cid, e_copy.get("values") or {})
+            if cid == "brt":
+                e_copy["values"].setdefault("autoconfirm", False)
+                e_copy["values"].setdefault("service_scope", "italy_only")
             e_copy["primary_code"] = _extract_primary_carrier_code(cid, e_copy["values"])
             if cid == "gls":
                 e_copy["rate_card"] = normalize_gls_rate_card(e_copy.get("rate_card"), use_empty_fallback=True)
+            elif cid == "brt":
+                e_copy["rate_card"] = normalize_brt_rate_card(e_copy.get("rate_card"), use_empty_fallback=True)
             creds[cid] = e_copy
 
     catalog = visible_carriers_catalog()
@@ -1090,12 +1166,16 @@ async def save_reseller_carrier(carrier_id: str, inp: CarrierCredInput, user=Dep
     vals = _filter_allowed_carrier_fields(carrier_id, inp.values or {})
     prev_entry = ((res.get("carrier_credentials") or {}).get(carrier_id)) or {}
     prev_clean = _filter_allowed_carrier_fields(carrier_id, prev_entry.get("values") or {})
-    merged_vals = vals if vals else prev_clean
-    if not merged_vals and inp.rate_card is None:
+    merged_vals = {**prev_clean, **vals} if vals else prev_clean
+    if carrier_id == "brt":
+        merged_vals.setdefault("autoconfirm", False)
+        merged_vals.setdefault("service_scope", "italy_only")
+
+    if not _has_real_carrier_credentials(carrier_id, merged_vals) and inp.rate_card is None:
         raise HTTPException(400, "Inserisci almeno un codice contratto / credenziale")
 
     primary = _extract_primary_carrier_code(carrier_id, merged_vals)
-    status_val = "verified" if merged_vals else prev_entry.get("status", "unconfigured")
+    status_val = "verified" if _has_real_carrier_credentials(carrier_id, merged_vals) else prev_entry.get("status", "unconfigured")
     payload: Dict[str, Any] = {
         "values": merged_vals,
         "status": status_val,
@@ -1105,6 +1185,9 @@ async def save_reseller_carrier(carrier_id: str, inp: CarrierCredInput, user=Dep
     if carrier_id == "gls":
         raw_rc = inp.rate_card if inp.rate_card is not None else prev_entry.get("rate_card")
         payload["rate_card"] = normalize_gls_rate_card(raw_rc, use_empty_fallback=True)
+    elif carrier_id == "brt":
+        raw_rc = inp.rate_card if inp.rate_card is not None else prev_entry.get("rate_card")
+        payload["rate_card"] = normalize_brt_rate_card(raw_rc, use_empty_fallback=True)
 
     await db.resellers.update_one(
         {"id": rid},
@@ -1132,6 +1215,29 @@ async def upload_reseller_gls_rate_card(file: UploadFile = File(...), user=Depen
     await db.resellers.update_one(
         {"id": rid},
         {"$set": {"carrier_credentials.gls.rate_card": parsed_rc}},
+    )
+    return {"ok": True, "rate_card": parsed_rc}
+
+
+@reseller_router.post("/carriers/brt/upload-rate-card")
+async def upload_reseller_brt_rate_card(file: UploadFile = File(...), user=Depends(require_admin)):
+    rid = user.get("reseller_id")
+    if not rid:
+        raise HTTPException(400, "Reseller non associato")
+    res = await db.resellers.find_one({"id": rid})
+    pol = _normalize_policy((res.get("carrier_policies") or {}).get("brt"))
+    if pol != "reseller_only":
+        raise HTTPException(403, "BRT non è configurato in modalità 'Codici Propri Reseller'")
+
+    content = await file.read()
+    try:
+        parsed_rc = parse_brt_excel_rate_card(content)
+    except Exception as e:
+        raise HTTPException(400, f"Impossibile leggere il file Excel BRT: {e}")
+
+    await db.resellers.update_one(
+        {"id": rid},
+        {"$set": {"carrier_credentials.brt.rate_card": parsed_rc}},
     )
     return {"ok": True, "rate_card": parsed_rc}
 
