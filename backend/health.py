@@ -114,7 +114,62 @@ async def deep_diagnostic_check(_=Depends(require_super_admin_health)):
             "latency_ms": round((time.time() - t0) * 1000, 2),
         }
 
-    # 3. Lookup CAP (Zippopotam)
+    # 3. Connettore DHL Express (MyDHL API)
+    t0 = time.time()
+    dhl_base_url = os.getenv("DHL_BASE_URL", "https://express.api.dhl.com/mydhlapi/test").rstrip("/")
+    dhl_api_key = os.getenv("DHL_API_KEY", "").strip()
+    dhl_api_secret = os.getenv("DHL_API_SECRET", "").strip()
+    dhl_mode = "sandbox" if "test" in dhl_base_url else "production"
+    if not (dhl_api_key and dhl_api_secret):
+        results["dhl_carrier"] = {
+            "status": "not_configured",
+            "mode": dhl_mode,
+            "message": "DHL_API_KEY / DHL_API_SECRET non impostate",
+        }
+    else:
+        try:
+            async with httpx.AsyncClient(timeout=4.5) as client:
+                resp = await client.get(
+                    f"{dhl_base_url}/servicepoints",
+                    auth=(dhl_api_key, dhl_api_secret),
+                    params={"countryCode": "IT", "postalCode": "20121", "limit": 1},
+                    headers={"Accept": "application/json"},
+                )
+                if resp.status_code in [200, 400, 404]:
+                    results["dhl_carrier"] = {
+                        "status": "operational",
+                        "mode": dhl_mode,
+                        "latency_ms": round((time.time() - t0) * 1000, 2),
+                        "http_status": resp.status_code,
+                    }
+                elif resp.status_code in [401, 403]:
+                    is_degraded = True
+                    results["dhl_carrier"] = {
+                        "status": "degraded",
+                        "mode": dhl_mode,
+                        "error": "Credenziali API DHL non valide o non autorizzate",
+                        "http_status": resp.status_code,
+                        "latency_ms": round((time.time() - t0) * 1000, 2),
+                    }
+                else:
+                    is_degraded = True
+                    results["dhl_carrier"] = {
+                        "status": "degraded",
+                        "mode": dhl_mode,
+                        "http_status": resp.status_code,
+                        "latency_ms": round((time.time() - t0) * 1000, 2),
+                    }
+        except Exception as e:
+            logger.warning("Deep health DHL error: %s", e)
+            is_degraded = True
+            results["dhl_carrier"] = {
+                "status": "unreachable",
+                "mode": dhl_mode,
+                "error": "Endpoint MyDHL API non raggiungibile",
+                "latency_ms": round((time.time() - t0) * 1000, 2),
+            }
+
+    # 4. Lookup CAP (Zippopotam)
     t0 = time.time()
     try:
         async with httpx.AsyncClient(timeout=3.5) as client:
@@ -131,7 +186,7 @@ async def deep_diagnostic_check(_=Depends(require_super_admin_health)):
             "latency_ms": round((time.time() - t0) * 1000, 2),
         }
 
-    # 4. Validazione Vie & Civici (OpenStreetMap Nominatim)
+    # 5. Validazione Vie & Civici (OpenStreetMap Nominatim)
     t0 = time.time()
     try:
         async with httpx.AsyncClient(timeout=4.0, headers={"User-Agent": "SpedPortal-Diagnostics/1.0"}) as client:
@@ -151,7 +206,7 @@ async def deep_diagnostic_check(_=Depends(require_super_admin_health)):
             "latency_ms": round((time.time() - t0) * 1000, 2),
         }
 
-    # 5. Asset Bandierine Nazioni (FlagCDN)
+    # 6. Asset Bandierine Nazioni (FlagCDN)
     t0 = time.time()
     try:
         async with httpx.AsyncClient(timeout=3.0) as client:
@@ -168,7 +223,7 @@ async def deep_diagnostic_check(_=Depends(require_super_admin_health)):
             "latency_ms": round((time.time() - t0) * 1000, 2),
         }
 
-    # 6. Servizio Email (Resend)
+    # 7. Servizio Email (Resend)
     t0 = time.time()
     resend_api_key = os.getenv("RESEND_API_KEY", "")
     if not resend_api_key:
