@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef } from "react";
 import { api } from "@/lib/api";
 import { COUNTRIES, CountryFlag } from "@/pages/NewShipment";
+import CarrierLogo from "@/components/CarrierLogo";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -11,18 +12,21 @@ import { MapPin, MagnifyingGlass, Clock, CheckCircle, NavigationArrow } from "@p
 
 const CARRIER_FILTERS = [
   { id: "all", label: "Tutti i corrieri" },
+  { id: "dhl", label: "DHL ServicePoint / Locker" },
   { id: "gls", label: "GLS Fermo Deposito" },
   { id: "tnt", label: "FedEx Point / Locker" },
   { id: "ups", label: "UPS Access Point" },
 ];
 
 const CARRIER_BADGE_COLORS = {
+  dhl: "bg-[#FFCC00] text-[#D40511] border border-[#eab308]",
   gls: "bg-blue-900 text-white",
   tnt: "bg-purple-900 text-white",
   ups: "bg-amber-900 text-white",
 };
 
 const CARRIER_PIN_HEX = {
+  dhl: "#d40511",
   gls: "#1e3a8a",
   tnt: "#581c87",
   ups: "#92400e",
@@ -261,7 +265,7 @@ export default function PickupPointModal({
         };
       }
     } catch {
-      // fallback diretto Zippopotam per CAP esteri/italiani
+      // fallback diretto Zippopotam
     }
 
     try {
@@ -527,14 +531,14 @@ export default function PickupPointModal({
                             <span className="inline-flex items-center justify-center w-5 h-5 rounded-full bg-slate-800 text-white text-[10px] font-bold">
                               {idx + 1}
                             </span>
+                            <CarrierLogo carrierId={loc.carrier_id} carrierName={loc.carrier_name} size="sm" />
                             <span
                               className={`text-[10px] font-black uppercase px-2 py-0.5 rounded-sm ${
                                 CARRIER_BADGE_COLORS[loc.carrier_id] || "bg-slate-800 text-white"
                               }`}
                             >
-                              {loc.carrier_name}
+                              {loc.type}
                             </span>
-                            <span className="text-[11px] font-semibold text-slate-500">{loc.type}</span>
                             {loc.distance_km != null && (
                               <span className="inline-flex items-center gap-1 text-[11px] font-bold text-orange-700" title="Distanza dal centro del CAP/indirizzo cercato">
                                 <NavigationArrow size={11} weight="fill" /> {loc.distance_km} km
