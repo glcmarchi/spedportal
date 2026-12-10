@@ -16,6 +16,7 @@ const CARRIER_FILTERS = [
   { id: "gls", label: "GLS Fermo Deposito" },
   { id: "tnt", label: "FedEx Point / Locker" },
   { id: "ups", label: "UPS Access Point" },
+  { id: "brt", label: "BRT Fermopoint / PUDO" },
 ];
 
 const CARRIER_BADGE_COLORS = {
