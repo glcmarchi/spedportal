@@ -15,7 +15,7 @@ import {
 } from "@phosphor-icons/react";
 
 const ALL_CARRIERS = [
-  { id: "brt", name: "BRT" },
+  { id: "brt", name: "BRT / DPD" },
   { id: "gls", name: "GLS Italy" },
   { id: "dhl", name: "DHL Express" },
   { id: "ups", name: "UPS" },
@@ -36,6 +36,7 @@ const emptyClientForm = {
   billing_type: "instant",
   rate_table_id: "",
   allowed_carriers: [],
+  carrier_scopes: { brt: "both" },
 };
 
 export default function AdminUsers() {
@@ -52,6 +53,7 @@ export default function AdminUsers() {
   const [users, setUsers] = useState([]);
   const [rates, setRates] = useState([]);
   const [availableCarriers, setAvailableCarriers] = useState([]);
+  const [parentBrtScope, setParentBrtScope] = useState("both");
   const [carriersLoaded, setCarriersLoaded] = useState(false);
 
   const [notifEmail, setNotifEmail] = useState("");
@@ -96,9 +98,17 @@ export default function AdminUsers() {
         const cRes = await api.get("/reseller/carriers");
         const catalog = cRes.data?.catalog || [];
         const policies = cRes.data?.policies || {};
+        const sc = cRes.data?.carrier_scopes?.brt || "both";
+        setParentBrtScope(sc);
         const list = catalog
           .filter((c) => policies[c.id] !== "disabled")
-          .map((c) => ({ id: c.id, name: c.name }));
+          .map((c) => {
+            if (c.id === "brt") {
+              const lbl = sc === "italy_only" ? "BRT Italia" : sc === "europe_only" ? "DPD Europa" : "BRT / DPD";
+              return { id: c.id, name: lbl };
+            }
+            return { id: c.id, name: c.name };
+          });
         setAvailableCarriers(list);
       } catch {
         setAvailableCarriers([]);
@@ -106,6 +116,8 @@ export default function AdminUsers() {
         setCarriersLoaded(true);
       }
     } else if (user?.role === "super_admin") {
+      const sc = user?.carrier_scopes?.brt || "both";
+      setParentBrtScope(sc);
       setAvailableCarriers(ALL_CARRIERS);
       setCarriersLoaded(true);
     }
@@ -194,6 +206,7 @@ export default function AdminUsers() {
       billing_type: "instant",
       rate_table_id: defaultRateId,
       allowed_carriers: availableCarriers.map((c) => c.id),
+      carrier_scopes: { brt: parentBrtScope },
     });
     setOpenModal(true);
   };
@@ -205,6 +218,7 @@ export default function AdminUsers() {
     const userCarriers = (u.allowed_carriers || availableCarriers.map((c) => c.id)).filter((id) =>
       allowedSet.has(id)
     );
+    const uBrtScope = u.carrier_scopes?.brt || parentBrtScope;
     setForm({
       company_name: u.company_name || "",
       email: u.email || "",
@@ -218,6 +232,7 @@ export default function AdminUsers() {
       billing_type: u.billing_type || "instant",
       rate_table_id: u.rate_table_id || defaultRateId,
       allowed_carriers: userCarriers,
+      carrier_scopes: { brt: uBrtScope },
     });
     setOpenModal(true);
   };
@@ -240,6 +255,7 @@ export default function AdminUsers() {
       const chosenRt = form.rate_table_id || defaultRateId || null;
       const validIds = new Set(availableCarriers.map((c) => c.id));
       const cleanCarriers = (form.allowed_carriers || []).filter((id) => validIds.has(id));
+      const cleanScopes = { brt: form.carrier_scopes?.brt || parentBrtScope };
 
       if (editingUser) {
         await api.patch(`/admin/users/${editingUser.id}`, {
@@ -253,6 +269,7 @@ export default function AdminUsers() {
           billing_type: form.billing_type,
           rate_table_id: chosenRt,
           allowed_carriers: cleanCarriers,
+          carrier_scopes: cleanScopes,
         });
         toast.success("Sub-cliente aggiornato!");
       } else {
@@ -269,6 +286,7 @@ export default function AdminUsers() {
           email: form.email.trim().toLowerCase(),
           rate_table_id: chosenRt,
           allowed_carriers: cleanCarriers,
+          carrier_scopes: cleanScopes,
         });
         toast.success("Sub-cliente creato e attivo!");
       }
@@ -348,6 +366,8 @@ export default function AdminUsers() {
     if (bt === "postpaid") return <span className="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded-sm bg-amber-100 text-amber-800">Fine Mese</span>;
     return <span className="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded-sm bg-blue-100 text-blue-800">Istantaneo</span>;
   };
+
+  const brtChecked = (form.allowed_carriers || []).includes("brt");
 
   return (
     <div className="space-y-6">
@@ -892,19 +912,55 @@ export default function AdminUsers() {
               </div>
             </div>
 
-            <div className="border-t border-slate-200 pt-3 space-y-2">
+            <div className="border-t border-slate-200 pt-3 space-y-2.5">
               <div className="label-caps text-slate-700">Corrieri Abilitati per questo Sub-Cliente (solo corrieri attivi sulla tua agenzia)</div>
               {availableCarriers.length > 0 ? (
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                  {availableCarriers.map((c) => {
-                    const checked = (form.allowed_carriers || []).includes(c.id);
-                    return (
-                      <label key={c.id} className="flex items-center gap-2 border border-slate-200 rounded-sm px-3 py-2 cursor-pointer hover:bg-slate-50 text-xs font-semibold">
-                        <Checkbox checked={checked} onCheckedChange={(v) => toggleCarrier(c.id, !!v)} />
-                        <span>{c.name}</span>
-                      </label>
-                    );
-                  })}
+                <div className="space-y-2">
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                    {availableCarriers.map((c) => {
+                      const checked = (form.allowed_carriers || []).includes(c.id);
+                      return (
+                        <label key={c.id} className="flex items-center gap-2 border border-slate-200 rounded-sm px-3 py-2 cursor-pointer hover:bg-slate-50 text-xs font-semibold">
+                          <Checkbox checked={checked} onCheckedChange={(v) => toggleCarrier(c.id, !!v)} />
+                          <span>{c.name}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+
+                  {brtChecked && (
+                    <div className="bg-red-50/70 border border-red-200 rounded-sm p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                      <div>
+                        <div className="font-bold text-red-950">Ambito Network BRT / DPD per questo cliente</div>
+                        <div className="text-[11px] text-red-800">
+                          {parentBrtScope === "both"
+                            ? "Puoi abilitare solo BRT Italia, solo DPD Europa oppure entrambi."
+                            : parentBrtScope === "italy_only"
+                              ? "La tua agenzia ha attivo solo BRT Italia."
+                              : "La tua agenzia ha attivo solo DPD Europa."}
+                        </div>
+                      </div>
+                      {parentBrtScope === "both" ? (
+                        <Select
+                          value={form.carrier_scopes?.brt || "both"}
+                          onValueChange={(v) => setForm((f) => ({ ...f, carrier_scopes: { ...(f.carrier_scopes || {}), brt: v } }))}
+                        >
+                          <SelectTrigger className="h-8 w-52 rounded-sm bg-white text-xs">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="both">BRT Italia + DPD Europa</SelectItem>
+                            <SelectItem value="italy_only">Solo BRT (Italia)</SelectItem>
+                            <SelectItem value="europe_only">Solo DPD (Europa)</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      ) : (
+                        <span className="font-bold text-red-900 bg-white border border-red-200 px-2.5 py-1 rounded-sm">
+                          {parentBrtScope === "italy_only" ? "Solo BRT Italia" : "Solo DPD Europa"}
+                        </span>
+                      )}
+                    </div>
+                  )}
                 </div>
               ) : (
                 <div className="text-xs text-amber-800 bg-amber-50 border border-amber-200 p-2.5 rounded-sm">
