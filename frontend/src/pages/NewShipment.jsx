@@ -530,9 +530,11 @@ export default function NewShipment() {
             ? "GLS Italy"
             : q.carrier_id === "dhl"
               ? "DHL Express"
-              : q.carrier_name;
+              : q.carrier_id === "brt"
+                ? (q.service_type === "BRT_DPD_EUROPE" ? "DPD / BRT" : "BRT")
+                : q.carrier_name;
     setAddrCheck(null);
-    if (!pickupPoint && (q.carrier_id === "tnt" || q.carrier_id === "ups" || q.carrier_id === "gls")) {
+    if (!pickupPoint && ["tnt", "ups", "gls", "dhl", "brt"].includes(q.carrier_id)) {
       setCheckingAddr(true);
       try {
         const r = await api.post("/shipments/validate-address", {
@@ -720,8 +722,13 @@ export default function NewShipment() {
           province: targetAddr.province || "",
           country: cc,
         });
-        if (valRes.data?.supported && (!valRes.data?.found || !valRes.data?.exact)) {
-          setStreetWarning(valRes.data);
+        if (valRes.data?.ok === false) {
+          setStreetWarning({
+            warning: valRes.data.message,
+            suggested_address: valRes.data.suggested_street || "",
+            suggested_postal_code: targetAddr.postal_code,
+            suggested_city: targetAddr.city,
+          });
           return;
         }
       }
@@ -781,7 +788,7 @@ export default function NewShipment() {
         }`}
       >
         <div className="flex items-center gap-4">
-          <CarrierLogo carrierId={q.carrier_id} carrierName={q.carrier_name} size="md" />
+          <CarrierLogo carrierId={q.carrier_id} carrierName={q.carrier_name} serviceType={q.service_type} size="md" />
           <div className="flex-1 min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
               <span className="font-bold text-slate-900">{q.carrier_name}</span>
@@ -954,7 +961,7 @@ export default function NewShipment() {
                   <MapPin size={16} weight="fill" className={deliveryMode === "pickup_point" ? "text-orange-600" : "text-slate-500"} />
                   Punto di Ritiro / Locker / Fermo Deposito
                 </div>
-                <div className="text-xs text-slate-500 mt-0.5">Ritiro presso DHL ServicePoint, UPS Access Point, FedEx Point o Sede GLS</div>
+                <div className="text-xs text-slate-500 mt-0.5">Ritiro presso BRT Fermopoint, DPD Pickup, DHL ServicePoint, UPS Access Point, FedEx o GLS</div>
               </button>
             </div>
 
@@ -1285,7 +1292,6 @@ export default function NewShipment() {
           <div className="space-y-6">
             <h2 className="text-2xl font-bold tracking-tight" style={{ fontFamily: "Chivo" }}>Servizi Accessori & Ritiro</h2>
 
-            {/* Prenotazione Ritiro Corriere già in preventivo */}
             <div className="border-2 border-slate-200 rounded-sm p-5 space-y-4 bg-slate-50/50">
               <div className="flex items-center justify-between flex-wrap gap-2">
                 <div className="label-caps text-slate-800 flex items-center gap-1.5">
@@ -1680,8 +1686,7 @@ export default function NewShipment() {
         open={locatorOpen}
         onOpenChange={setLocatorOpen}
         initialAddress={recipient}
-        selectedPoint={pickupPoint}
-        onSelectPoint={(pt) => {
+        onSelect={(pt) => {
           setPickupPoint(pt);
           setDeliveryMode("pickup_point");
           setRecipient((prev) => ({
