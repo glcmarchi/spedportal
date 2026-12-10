@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { useParams, Link } from "react-router-dom";
 import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import CarrierLogo from "@/components/CarrierLogo";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -103,6 +104,9 @@ export default function ShipmentDetail() {
 
   const events = s.tracking_events || [];
   const hasActivePickup = s.pickup?.status === "scheduled";
+  const isTerminalOrDelivered = ["cancelled", "delivered", "out_for_delivery", "failed", "dispatch_failed"].includes(s.status);
+  const canBookPickup = !isTerminalOrDelivered && !hasActivePickup;
+  const canCancelShipment = s.status === "created";
   const isClientShip = s.created_by_role === "user";
   const resellerCost = Number(s.reseller_cost ?? s.cost ?? 0);
   const platformFee = Number(s.platform_fee ?? s.applied_fee ?? 0);
@@ -116,49 +120,52 @@ export default function ShipmentDetail() {
       </Link>
 
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-        <div>
-          <div className="label-caps text-orange-600 mb-1 flex items-center gap-2 flex-wrap">
-            <span>{s.carrier_name}</span>
-            {s.is_live && <span className="bg-green-100 text-green-800 px-1.5 py-0.5 rounded-sm text-[10px]">API LIVE</span>}
-            {isResellerOrAdmin && (
-              <span className={`px-2 py-0.5 rounded-sm text-[10px] font-bold ${isClientShip ? "bg-blue-100 text-blue-800" : "bg-slate-200 text-slate-800"}`}>
-                {isClientShip ? `Cliente: ${s.user_company_name || "Sub-cliente"}` : "Reseller"}
-              </span>
-            )}
-          </div>
-          <h1 className="text-3xl sm:text-4xl font-black tracking-tighter text-slate-900 font-mono" style={{ fontFamily: "Chivo" }}>
-            {s.tracking_number}
-          </h1>
-          <div className="mt-2 flex items-center gap-3 flex-wrap">
-            <StatusBadge status={s.status} />
-            {s.status === "cancelled" && s.cancelled_by_role && (
-              <span className={`text-xs font-bold px-2 py-0.5 rounded-sm ${
-                s.cancelled_by_role === "reseller_admin"
-                  ? "bg-orange-100 text-orange-800"
-                  : "bg-slate-100 text-slate-700"
-              }`}>
-                {s.cancelled_by_role === "reseller_admin"
-                  ? "Annullata dall'Agenzia (Reseller)"
-                  : s.cancelled_by_role === "super_admin"
-                  ? "Annullata dall'Amministratore"
-                  : "Annullata dal Cliente"}
-              </span>
-            )}
-            {s.estimated_delivery && (
-              <span className="text-xs text-slate-600">Consegna prevista: <b>{s.estimated_delivery.slice(0, 10)}</b></span>
-            )}
-            {s.signed_by && (
-              <span className="text-xs text-green-700 font-semibold">Firmato da: {s.signed_by}</span>
-            )}
+        <div className="flex items-start gap-3.5">
+          <CarrierLogo carrierId={s.carrier_id} carrierName={s.carrier_name} size="md" />
+          <div>
+            <div className="label-caps text-orange-600 mb-1 flex items-center gap-2 flex-wrap">
+              <span>{s.carrier_name}</span>
+              {s.is_live && <span className="bg-green-100 text-green-800 px-1.5 py-0.5 rounded-sm text-[10px]">API LIVE</span>}
+              {isResellerOrAdmin && (
+                <span className={`px-2 py-0.5 rounded-sm text-[10px] font-bold ${isClientShip ? "bg-blue-100 text-blue-800" : "bg-slate-200 text-slate-800"}`}>
+                  {isClientShip ? `Cliente: ${s.user_company_name || "Sub-cliente"}` : "Reseller"}
+                </span>
+              )}
+            </div>
+            <h1 className="text-3xl sm:text-4xl font-black tracking-tighter text-slate-900 font-mono" style={{ fontFamily: "Chivo" }}>
+              {s.tracking_number}
+            </h1>
+            <div className="mt-2 flex items-center gap-3 flex-wrap">
+              <StatusBadge status={s.status} />
+              {s.status === "cancelled" && s.cancelled_by_role && (
+                <span className={`text-xs font-bold px-2 py-0.5 rounded-sm ${
+                  s.cancelled_by_role === "reseller_admin"
+                    ? "bg-orange-100 text-orange-800"
+                    : "bg-slate-100 text-slate-700"
+                }`}>
+                  {s.cancelled_by_role === "reseller_admin"
+                    ? "Annullata dall'Agenzia (Reseller)"
+                    : s.cancelled_by_role === "super_admin"
+                    ? "Annullata dall'Amministratore"
+                    : "Annullata dal Cliente"}
+                </span>
+              )}
+              {s.estimated_delivery && (
+                <span className="text-xs text-slate-600">Consegna prevista: <b>{s.estimated_delivery.slice(0, 10)}</b></span>
+              )}
+              {s.signed_by && (
+                <span className="text-xs text-green-700 font-semibold">Firmato da: {s.signed_by}</span>
+              )}
+            </div>
           </div>
         </div>
         <div className="flex gap-2 flex-wrap">
-          {s.status === "created" && !hasActivePickup && (
+          {canBookPickup && (
             <Button variant="outline" onClick={() => setPickupOpen(true)} className="rounded-sm h-11">
               <Truck size={16} className="mr-2" /> Prenota Ritiro
             </Button>
           )}
-          {s.status === "created" && (
+          {canCancelShipment && (
             <Button variant="outline" onClick={cancelShipment} disabled={cancelling}
               className="border-red-200 text-red-600 hover:bg-red-50 hover:text-red-700 rounded-sm h-11">
               <XCircle size={16} className="mr-2" />
@@ -193,7 +200,7 @@ export default function ShipmentDetail() {
               </div>
             </div>
           </div>
-          {s.status === "created" && (
+          {!isTerminalOrDelivered && (
             <Button size="sm" variant="outline" onClick={cancelPickup} disabled={pickupLoading}
               className="border-red-200 text-red-600 hover:bg-red-50 rounded-sm">
               Annulla Ritiro
@@ -246,7 +253,6 @@ export default function ShipmentDetail() {
           <Kv k={isResellerOrAdmin && isClientShip ? "Prezzo Cliente" : "Prezzo Totale"} v={`€ ${clientPrice.toFixed(2)}`} />
         </div>
 
-        {/* Riquadro Costo & Margine riservato al Reseller sulle spedizioni dei Sub-Clienti */}
         {isResellerOrAdmin && isClientShip && (
           <div className="mt-4 bg-orange-50/60 border border-orange-200 rounded-sm p-4 space-y-2">
             <div className="label-caps text-orange-800">Riepilogo Economico Reseller (Sub-Cliente: {s.user_company_name})</div>
@@ -284,7 +290,6 @@ export default function ShipmentDetail() {
           </div>
         )}
 
-        {/* Dettaglio nolo/supplementi/commissione per spedizioni dirette del Reseller */}
         {isResellerOrAdmin && !isClientShip && s.reseller_base_freight !== undefined && (
           <div className="mt-4 bg-slate-50 border border-slate-200 rounded-sm p-3.5 text-xs space-y-1.5">
             <div className="flex flex-wrap gap-x-6 gap-y-1 text-sm">
@@ -355,7 +360,7 @@ export default function ShipmentDetail() {
               </div>
             </div>
             <div>
-              <Label className="label-caps">Note per l'autista (opzionale)</Label>
+              <Label className="label-caps">Note per l&apos;autista (opzionale)</Label>
               <Input maxLength={60} placeholder="Es. Citofonare magazzino sul retro"
                 value={pickupForm.remarks}
                 onChange={(e) => setPickupForm({ ...pickupForm, remarks: e.target.value })}
