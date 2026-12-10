@@ -90,6 +90,7 @@ const DEFAULT_GLS_RATE_CARD = {
 
 const DEFAULT_BRT_RATE_CARD = {
   volumetric_kg_per_mc: 300,
+  europe_volumetric_kg_per_mc: 200,
   tiers: [
     { min_kg: 0, max_kg: 3, base_cost: 4.2, extra_cost: 0 },
     { min_kg: 3, max_kg: 5, base_cost: 4.8, extra_cost: 0 },
@@ -155,6 +156,12 @@ const formatRuleShort = (rule, isDomesticOnly = false) => {
   return `Nolo +${r.flat}% · Suppl +${surch}%`;
 };
 
+const scopeShortLabel = (sc) => {
+  if (sc === "italy_only") return "Solo BRT IT";
+  if (sc === "europe_only") return "Solo DPD UE";
+  return "BRT IT + DPD UE";
+};
+
 export default function SuperAdmin() {
   const { logout } = useAuth();
   const hostname = typeof window !== "undefined" ? window.location.hostname.toLowerCase() : "";
@@ -168,40 +175,33 @@ export default function SuperAdmin() {
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState(null);
 
-  // Modale Listino Costi GLS Master
   const [glsCardOpen, setGlsCardOpen] = useState(false);
   const [glsCardDraft, setGlsCardDraft] = useState(DEFAULT_GLS_RATE_CARD);
   const [savingGlsCard, setSavingGlsCard] = useState(false);
 
-  // Modale Listino Costi BRT / DPD Master
   const [brtCardOpen, setBrtCardOpen] = useState(false);
   const [brtCardDraft, setBrtCardDraft] = useState(DEFAULT_BRT_RATE_CARD);
   const [savingBrtCard, setSavingBrtCard] = useState(false);
 
-  // Cambio password Super Admin
   const [currentPw, setCurrentPw] = useState("");
   const [newPw, setNewPw] = useState("");
   const [confirmPw, setConfirmPw] = useState("");
   const [savingPw, setSavingPw] = useState(false);
 
-  // Contabilità Reseller
   const [billing, setBilling] = useState(null);
   const [billingResellerId, setBillingResellerId] = useState(null);
   const [billingFrom, setBillingFrom] = useState("");
   const [billingTo, setBillingTo] = useState("");
   const [billingLoading, setBillingLoading] = useState(false);
 
-  // Ricarica wallet Reseller
   const [topupTarget, setTopupTarget] = useState(null);
   const [topupAmount, setTopupAmount] = useState("250");
   const [topupNote, setTopupNote] = useState("");
 
-  // Impostazioni Email Notifiche Super Admin & Test
   const [superNotifEmail, setSuperNotifEmail] = useState("");
   const [testEmailTo, setTestEmailTo] = useState("");
   const [testingEmail, setTestingEmail] = useState(false);
 
-  // Monitoraggio Health & Diagnostica Sistemi
   const [healthData, setHealthData] = useState(null);
   const [healthLoading, setHealthLoading] = useState(false);
   const [healthLastCheck, setHealthLastCheck] = useState(null);
@@ -215,6 +215,7 @@ export default function SuperAdmin() {
     features: { ...PLAN_PRESETS.basic },
     enabled_surcharges: Object.fromEntries(SURCHARGE_KEYS.map(([k]) => [k, true])),
     carrier_policies: Object.fromEntries(CARRIERS.map(c => [c, "admin_only"])),
+    carrier_scopes: { brt: "both" },
     admin_carrier_markups: {},
     fee_on_admin_codes: 0.25,
     per_shipment_fee: 0.15,
@@ -250,7 +251,7 @@ export default function SuperAdmin() {
         drafts[cid] = { ...(r.data.carriers?.[cid]?.values || {}) };
         if (cid === "brt") {
           drafts[cid].autoconfirm = !!drafts[cid].autoconfirm;
-          drafts[cid].service_scope = drafts[cid].service_scope || "italy_only";
+          drafts[cid].service_scope = drafts[cid].service_scope || "both";
         }
         rules[cid] = normalizeRule(
           r.data.carriers?.[cid]?.default_markup_rule,
@@ -521,6 +522,7 @@ export default function SuperAdmin() {
       const payload = {
         ...form,
         features: cleanFeatures,
+        carrier_scopes: { brt: form.carrier_scopes?.brt || "both" },
         fee_on_admin_codes: parseFloat(form.fee_on_admin_codes) || 0,
         per_shipment_fee: parseFloat(form.per_shipment_fee) || 0,
       };
@@ -591,7 +593,14 @@ export default function SuperAdmin() {
     }
   };
 
-  const startNew = () => { setEditing(null); setForm(empty); setOpen(true); };
+  const masterBrtScope = masterData.carriers?.brt?.values?.service_scope || "both";
+
+  const startNew = () => {
+    setEditing(null);
+    setForm({ ...empty, carrier_scopes: { brt: masterBrtScope } });
+    setOpen(true);
+  };
+
   const startEdit = (r) => {
     setEditing(r);
     const cleanedMarkups = {};
@@ -618,6 +627,7 @@ export default function SuperAdmin() {
       features: mergedFeatures,
       enabled_surcharges: { ...empty.enabled_surcharges, ...(r.enabled_surcharges || {}) },
       carrier_policies: { ...empty.carrier_policies, ...(r.carrier_policies || {}) },
+      carrier_scopes: { brt: r.carrier_scopes?.brt || masterBrtScope },
       admin_carrier_markups: cleanedMarkups,
       admin_email: r.admin_email,
       admin_password: "",
@@ -999,6 +1009,7 @@ export default function SuperAdmin() {
             const isPre = (r.billing_type || "prepaid") === "prepaid";
             const badge = billingBadge(r);
             const isInactive = r.active === false;
+            const brtSc = r.carrier_scopes?.brt || "both";
             return (
               <div key={r.id} className={`bg-white border rounded-sm p-5 ${isInactive ? "border-red-200 bg-slate-50/80 opacity-80" : "border-slate-200"}`}>
                 <div className="flex items-start justify-between gap-4 flex-wrap">
@@ -1033,7 +1044,12 @@ export default function SuperAdmin() {
                           const defRule = masterData.carriers?.[c]?.default_markup_rule || masterData.carriers?.[c]?.default_markup_percent || 5;
                           const effRule = customMk[c] !== undefined && customMk[c] !== null ? customMk[c] : defRule;
                           const bCls = p === "reseller_only" ? "bg-blue-100 text-blue-800" : p === "disabled" ? "bg-slate-100 text-slate-400 line-through" : "bg-orange-100 text-orange-800";
-                          const label = p === "reseller_only" ? `Reseller (Comm. €${Number(r.per_shipment_fee || 0).toFixed(2)})` : p === "disabled" ? "Off" : `Admin (${formatRuleShort(effRule, isDom)} + €${Number(r.fee_on_admin_codes || 0).toFixed(2)})`;
+                          const scopeTag = c === "brt" && p !== "disabled" ? ` [${scopeShortLabel(brtSc)}]` : "";
+                          const label = p === "reseller_only"
+                            ? `Reseller${scopeTag} (Comm. €${Number(r.per_shipment_fee || 0).toFixed(2)})`
+                            : p === "disabled"
+                              ? "Off"
+                              : `Admin${scopeTag} (${formatRuleShort(effRule, isDom)} + €${Number(r.fee_on_admin_codes || 0).toFixed(2)})`;
                           return <span key={c} className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-sm ${bCls}`}>{c}: {label}</span>;
                         })}
                       </div>
@@ -1125,7 +1141,7 @@ export default function SuperAdmin() {
                       <div>
                         <Label className="label-caps">Ambito Geografico Attivo</Label>
                         <Select
-                          value={draft.service_scope || "italy_only"}
+                          value={draft.service_scope || "both"}
                           onValueChange={(v) => setMasterDrafts({ ...masterDrafts, brt: { ...draft, service_scope: v } })}
                         >
                           <SelectTrigger className="mt-1 rounded-sm h-9 text-xs bg-white">
@@ -1158,7 +1174,7 @@ export default function SuperAdmin() {
                         <div className="text-xs text-red-950">
                           <div className="font-bold">Listino Contrattuale Costi BRT / DPD</div>
                           <div className="text-[11px] text-red-800">
-                            {(saved.rate_card?.tiers || DEFAULT_BRT_RATE_CARD.tiers).length} fasce IT · {(saved.rate_card?.europe_tiers || DEFAULT_BRT_RATE_CARD.europe_tiers).length} fasce UE · Fuel {saved.rate_card?.fuel_percent ?? 8}%
+                            {(saved.rate_card?.tiers || DEFAULT_BRT_RATE_CARD.tiers).length} fasce IT ({saved.rate_card?.volumetric_kg_per_mc ?? 300} kg/m³) · {(saved.rate_card?.europe_tiers || DEFAULT_BRT_RATE_CARD.europe_tiers).length} fasce UE ({saved.rate_card?.europe_volumetric_kg_per_mc ?? 200} kg/m³)
                           </div>
                         </div>
                         <Button type="button" size="sm" variant="outline" onClick={openBrtRateCardModal} className="bg-white border-red-300 text-red-900 hover:bg-red-100 rounded-sm h-8 text-xs shrink-0">
@@ -1311,7 +1327,6 @@ export default function SuperAdmin() {
           <div className="space-y-5 text-xs">
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
               <div className="lg:col-span-7 space-y-4">
-                {/* Fasce Italia */}
                 <div className="border border-slate-200 rounded-sm overflow-hidden bg-white">
                   <div className="px-3.5 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
                     <span className="label-caps text-slate-800">Scaglioni Peso Italia BRT (€)</span>
@@ -1341,7 +1356,6 @@ export default function SuperAdmin() {
                   </table>
                 </div>
 
-                {/* Fasce Europa DPD */}
                 <div className="border border-slate-200 rounded-sm overflow-hidden bg-white">
                   <div className="px-3.5 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
                     <span className="label-caps text-slate-800">Scaglioni Peso Europa DPD (€)</span>
@@ -1376,12 +1390,14 @@ export default function SuperAdmin() {
                 <div className="label-caps text-orange-700">Parametri & Supplementi BRT / DPD</div>
                 <div className="grid grid-cols-2 gap-2.5">
                   <div>
-                    <Label className="label-caps text-[10px]">Peso/Volume (kg/m³)</Label>
+                    <Label className="label-caps text-[10px]">Peso/Vol IT (kg/m³)</Label>
                     <Input type="number" step="10" min="50" value={brtCardDraft.volumetric_kg_per_mc ?? 300} onChange={(e) => setBrtCardDraft({ ...brtCardDraft, volumetric_kg_per_mc: parseFloat(e.target.value) || 300 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                    <div className="text-[10px] text-slate-500 mt-0.5">300 = /3333</div>
                   </div>
                   <div>
-                    <Label className="label-caps text-[10px]">Carburante (%)</Label>
-                    <Input type="number" step="0.5" min="0" value={brtCardDraft.fuel_percent ?? 8} onChange={(e) => setBrtCardDraft({ ...brtCardDraft, fuel_percent: parseFloat(e.target.value) || 0 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                    <Label className="label-caps text-[10px]">Peso/Vol DPD UE (kg/m³)</Label>
+                    <Input type="number" step="10" min="50" value={brtCardDraft.europe_volumetric_kg_per_mc ?? 200} onChange={(e) => setBrtCardDraft({ ...brtCardDraft, europe_volumetric_kg_per_mc: parseFloat(e.target.value) || 200 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                    <div className="text-[10px] text-slate-500 mt-0.5">200 = /5000 · 250 = /4000</div>
                   </div>
                   <div>
                     <Label className="label-caps text-[10px]">Eccedenza IT (€/kg)</Label>
@@ -1390,6 +1406,10 @@ export default function SuperAdmin() {
                   <div>
                     <Label className="label-caps text-[10px]">Eccedenza UE (€/kg)</Label>
                     <Input type="number" step="0.01" min="0" value={brtCardDraft.europe_over_max_per_kg ?? 0.85} onChange={(e) => setBrtCardDraft({ ...brtCardDraft, europe_over_max_per_kg: parseFloat(e.target.value) || 0 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Carburante (%)</Label>
+                    <Input type="number" step="0.5" min="0" value={brtCardDraft.fuel_percent ?? 8} onChange={(e) => setBrtCardDraft({ ...brtCardDraft, fuel_percent: parseFloat(e.target.value) || 0 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
                   </div>
                   <div>
                     <Label className="label-caps text-[10px]">Addizionale Isole (€)</Label>
@@ -1419,7 +1439,7 @@ export default function SuperAdmin() {
                     <Label className="label-caps text-[10px]">Consegna Privato (€)</Label>
                     <Input type="number" step="0.1" min="0" value={brtCardDraft.residential_fixed ?? 1.8} onChange={(e) => setBrtCardDraft({ ...brtCardDraft, residential_fixed: parseFloat(e.target.value) || 0 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
                   </div>
-                  <div>
+                  <div className="col-span-2">
                     <Label className="label-caps text-[10px]">Consegna Sabato (€)</Label>
                     <Input type="number" step="0.5" min="0" value={brtCardDraft.saturday_fixed ?? 7.5} onChange={(e) => setBrtCardDraft({ ...brtCardDraft, saturday_fixed: parseFloat(e.target.value) || 0 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
                   </div>
@@ -1457,7 +1477,6 @@ export default function SuperAdmin() {
 
           <div className="space-y-5 text-xs">
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-              {/* Tabella Fasce Peso */}
               <div className="lg:col-span-7 border border-slate-200 rounded-sm overflow-hidden bg-white">
                 <div className="px-3.5 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
                   <span className="label-caps text-slate-800">Scaglioni Peso Italia Terraferma (€)</span>
@@ -1501,7 +1520,6 @@ export default function SuperAdmin() {
                 </table>
               </div>
 
-              {/* Parametri & Supplementi Contrattuali */}
               <div className="lg:col-span-5 space-y-3 bg-slate-50 border border-slate-200 rounded-sm p-3.5">
                 <div className="label-caps text-orange-700">Parametri & Supplementi Contrattuali</div>
 
@@ -1775,7 +1793,7 @@ export default function SuperAdmin() {
             <div className="border-t pt-4">
               <div className="label-caps text-orange-600 mb-1">Assegnazione Codici Corrieri & Margine Admin</div>
               <p className="text-xs text-slate-500 mb-3">
-                Per <b>Codice Admin (Master)</b> puoi lasciare il margine default dei tuoi codici Master oppure personalizzarlo. Per i corrieri nazionali (GLS, Poste) il margine si applica solo alle tratte Italia.
+                Per <b>Codice Admin (Master)</b> puoi lasciare il margine default dei tuoi codici Master oppure personalizzarlo. Per <b>BRT / DPD</b> puoi scegliere anche quali network abilitare al Reseller.
               </p>
               <div className="space-y-2.5">
                 {CARRIERS.map(cid => {
@@ -1834,6 +1852,25 @@ export default function SuperAdmin() {
                           )}
                         </div>
                       </div>
+
+                      {cid === "brt" && pol !== "disabled" && (
+                        <div className="pt-2 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <span className="font-semibold text-slate-700">Ambito BRT / DPD abilitato al Reseller:</span>
+                          <Select
+                            value={form.carrier_scopes?.brt || "both"}
+                            onValueChange={(v) => setForm((f) => ({ ...f, carrier_scopes: { ...(f.carrier_scopes || {}), brt: v } }))}
+                          >
+                            <SelectTrigger className="h-8 w-60 rounded-sm bg-white text-xs">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="both">Italia + Europa (BRT + DPD)</SelectItem>
+                              <SelectItem value="italy_only">Solo Italia (BRT Nazionale)</SelectItem>
+                              <SelectItem value="europe_only">Solo Europa (DPD Network)</SelectItem>
+                            </SelectContent>
+                          </Select>
+                        </div>
+                      )}
 
                       {pol === "admin_only" && hasCustom && (
                         <div className="pt-2 border-t border-slate-200 flex flex-wrap items-end justify-between gap-3">
