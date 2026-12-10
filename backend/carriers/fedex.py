@@ -3,7 +3,7 @@ import re
 import time
 import logging
 from datetime import datetime, timezone
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 import httpx
 
 from carriers.base import CarrierProvider, register_provider
@@ -134,7 +134,7 @@ def _normalize_postal_code(postal_code: str, country_code: str) -> str:
     return raw
 
 
-async def validate_fedex_postal(country_code: str, postal_code: str) -> Optional[Dict[str, Any]]:
+async def validate_fedex_postal(country_code: str, postal_code: str, default_province: str = "") -> Optional[Dict[str, Any]]:
     """Valida CAP/località tramite FedEx Country/Postal API (usata da extras.py in /api/geo/lookup)."""
     if not is_fedex_configured():
         return None
@@ -175,10 +175,10 @@ async def validate_fedex_postal(country_code: str, postal_code: str) -> Optional
     out = data.get("output") or {}
     loc_list = out.get("locationDescriptions") or []
     if not loc_list:
-        return {"valid": False, "cap": cap, "cities": [], "city": "", "province": ""}
+        return {"valid": False, "cap": cap, "cities": [], "city": "", "province": default_province}
 
     cities: List[str] = []
-    province = ""
+    province = default_province
     for item in loc_list:
         c_name = (item.get("city") or "").strip().title()
         if c_name and c_name not in cities:
@@ -256,6 +256,49 @@ def _build_line_items(parcels: List[Dict[str, Any]], parcel_type: str = "pacco",
     return items
 
 
+def _build_customs_clearance_detail(
+    *,
+    acct: str,
+    sender_country: str,
+    parcels: List[Dict[str, Any]],
+    parcel_type: str,
+    incoterms: str,
+    customs_value: float,
+    customs_currency: str,
+    hs_code: str,
+    goods_description: str,
+) -> Dict[str, Any]:
+    total_w = max(0.1, round(sum(float(p.get("weight", 1.0)) for p in parcels), 2))
+    is_docs = parcel_type in ("busta_documenti", "documenti")
+    decl_val = round(float(customs_value or (1.0 if is_docs else 50.0)), 2)
+    curr = (customs_currency or "EUR").upper()
+    duties_payor = (
+        {
+            "paymentType": "SENDER",
+            "payor": {"responsibleParty": {"accountNumber": {"value": acct}}},
+        }
+        if (incoterms or "DAP").upper() == "DDP"
+        else {"paymentType": "RECIPIENT"}
+    )
+    commodity: Dict[str, Any] = {
+        "description": (goods_description or ("Business Documents" if is_docs else "Commercial Goods"))[:450],
+        "countryOfManufacture": (sender_country or "IT").upper(),
+        "quantity": 1,
+        "quantityUnits": "PCS",
+        "unitPrice": {"amount": decl_val, "currency": curr},
+        "customsValue": {"amount": decl_val, "currency": curr},
+        "weight": {"units": "KG", "value": total_w},
+    }
+    if hs_code:
+        commodity["harmonizedCode"] = re.sub(r"[^0-9A-Za-z.]", "", hs_code)[:14]
+
+    return {
+        "dutiesPayment": duties_payor,
+        "isDocumentOnly": is_docs,
+        "commodities": [commodity],
+    }
+
+
 def _build_shipment_special_services(
     saturday_delivery: bool = False,
     cod_amount: float = 0.0,
@@ -279,10 +322,12 @@ def _build_shipment_special_services(
         }
 
     if pickup_point and pickup_point.get("carrier_id") == "tnt" and pickup_point.get("id"):
-        types.append("HOLD_AT_LOCATION")
-        detail["holdAtLocationDetail"] = {
-            "locationId": str(pickup_point["id"]).strip(),
-        }
+        loc_id = str(pickup_point["id"]).strip()
+        if not loc_id.startswith("FDX-SBX"):
+            types.append("HOLD_AT_LOCATION")
+            detail["holdAtLocationDetail"] = {
+                "locationId": loc_id,
+            }
 
     if etd_document_ids:
         types.append("ELECTRONIC_TRADE_DOCUMENTS")
@@ -310,6 +355,24 @@ def _extract_error_message(resp_json: Any, fallback: str) -> str:
             if msgs:
                 return " · ".join(msgs)
     return fallback
+
+
+async def _geocode_fedex_fallback(address: Dict[str, Any]) -> Tuple[float, float]:
+    cc = (address.get("country") or "IT").strip().upper()
+    cap = (address.get("postal_code") or "").strip()
+    city = (address.get("city") or "").strip()
+    try:
+        async with httpx.AsyncClient(timeout=4.0, headers={"User-Agent": "SpedPortal-FedExGeo/1.0"}) as client:
+            r = await client.get(
+                "https://nominatim.openstreetmap.org/search",
+                params={"postalcode": cap, "city": city, "countrycodes": cc.lower(), "format": "json", "limit": 1},
+            )
+            if r.status_code == 200 and r.json():
+                hit = r.json()[0]
+                return float(hit["lat"]), float(hit["lon"])
+    except Exception:
+        pass
+    return (45.4642, 9.1900) if cc == "IT" else (40.4168, -3.7038)
 
 
 async def get_fedex_transit_times(
@@ -407,6 +470,10 @@ class FedExProvider(CarrierProvider):
         if not acct:
             raise RuntimeError("Numero conto FedEx (9 cifre) non configurato")
 
+        s_cc = (sender.get("country") or "IT").strip().upper()
+        r_cc = (recipient.get("country") or "IT").strip().upper()
+        is_cross_border = s_cc != r_cc
+
         rec_addr = _format_address(recipient)
         if residential_delivery:
             rec_addr["residential"] = True
@@ -431,35 +498,19 @@ class FedExProvider(CarrierProvider):
         if special_svcs:
             req_ship["shipmentSpecialServices"] = special_svcs
 
-        if customs_required:
-            total_w = max(0.1, round(sum(float(p.get("weight", 1.0)) for p in parcels), 2))
-            decl_val = round(float(customs_value or 50.0), 2)
-            curr = (customs_currency or "EUR").upper()
-            duties_payor = (
-                {
-                    "paymentType": "SENDER",
-                    "payor": {"responsibleParty": {"accountNumber": {"value": acct}}},
-                }
-                if (incoterms or "DAP").upper() == "DDP"
-                else {"paymentType": "RECIPIENT"}
+        # FedEx Rate API richiede customsClearanceDetail per qualsiasi tratta internazionale (anche Intra-UE)
+        if customs_required or is_cross_border:
+            req_ship["customsClearanceDetail"] = _build_customs_clearance_detail(
+                acct=acct,
+                sender_country=s_cc,
+                parcels=parcels,
+                parcel_type=parcel_type,
+                incoterms=incoterms,
+                customs_value=customs_value,
+                customs_currency=customs_currency,
+                hs_code=hs_code,
+                goods_description=goods_description,
             )
-            commodity: Dict[str, Any] = {
-                "description": (goods_description or "Commercial Goods")[:450],
-                "countryOfManufacture": (sender.get("country") or "IT").upper(),
-                "quantity": 1,
-                "quantityUnits": "PCS",
-                "unitPrice": {"amount": decl_val, "currency": curr},
-                "customsValue": {"amount": decl_val, "currency": curr},
-                "weight": {"units": "KG", "value": total_w},
-            }
-            if hs_code:
-                commodity["harmonizedCode"] = re.sub(r"[^0-9A-Za-z.]", "", hs_code)[:14]
-
-            req_ship["customsClearanceDetail"] = {
-                "dutiesPayment": duties_payor,
-                "isDocumentOnly": False,
-                "commodities": [commodity],
-            }
 
         payload = {
             "accountNumber": {"value": acct},
@@ -639,6 +690,7 @@ class FedExProvider(CarrierProvider):
 
         s_cc = (sender.get("country") or "IT").strip().upper()
         r_cc = (recipient.get("country") or "IT").strip().upper()
+        is_cross_border = s_cc != r_cc
 
         uploaded_doc_ids: List[str] = []
         paperless_ok = False
@@ -705,35 +757,18 @@ class FedExProvider(CarrierProvider):
         if special_svcs:
             ship_payload["shipmentSpecialServices"] = special_svcs
 
-        if customs_required:
-            total_w = max(0.1, round(sum(float(p.get("weight", 1.0)) for p in parcels), 2))
-            decl_val = round(float(customs_value or 50.0), 2)
-            curr = (customs_currency or "EUR").upper()
-            duties_payor = (
-                {
-                    "paymentType": "SENDER",
-                    "payor": {"responsibleParty": {"accountNumber": {"value": acct}}},
-                }
-                if (incoterms or "DAP").upper() == "DDP"
-                else {"paymentType": "RECIPIENT"}
+        if customs_required or is_cross_border:
+            ship_payload["customsClearanceDetail"] = _build_customs_clearance_detail(
+                acct=acct,
+                sender_country=s_cc,
+                parcels=parcels,
+                parcel_type=parcel_type,
+                incoterms=incoterms,
+                customs_value=customs_value,
+                customs_currency=customs_currency,
+                hs_code=hs_code,
+                goods_description=goods_description,
             )
-            commodity: Dict[str, Any] = {
-                "description": (goods_description or "Commercial Goods")[:450],
-                "countryOfManufacture": s_cc,
-                "quantity": 1,
-                "quantityUnits": "PCS",
-                "unitPrice": {"amount": decl_val, "currency": curr},
-                "customsValue": {"amount": decl_val, "currency": curr},
-                "weight": {"units": "KG", "value": total_w},
-            }
-            if hs_code:
-                commodity["harmonizedCode"] = re.sub(r"[^0-9A-Za-z.]", "", hs_code)[:14]
-
-            ship_payload["customsClearanceDetail"] = {
-                "dutiesPayment": duties_payor,
-                "isDocumentOnly": False,
-                "commodities": [commodity],
-            }
 
         payload = {
             "labelResponseOptions": "LABEL",
@@ -998,6 +1033,7 @@ class FedExProvider(CarrierProvider):
                         "address": addr_for_req,
                     },
                     "locationSearchCriterion": criterion,
+                    "locationTypes": ["FEDEX_ONSITE", "FEDEX_OFFICE", "FEDEX_LOCKER", "FEDEX_AUTHORIZED_SHIP_CENTER"],
                     "multipleMatchesAction": "RETURN_ALL",
                     "sort": {"criteria": "DISTANCE", "order": "ASCENDING"},
                 }
@@ -1054,6 +1090,47 @@ class FedExProvider(CarrierProvider):
                 "lat": float(geo["latitude"]) if geo.get("latitude") is not None else None,
                 "lng": float(geo["longitude"]) if geo.get("longitude") is not None else None,
             })
+
+        if not out and "sandbox" in FEDEX_BASE_URL:
+            cc = (address.get("country") or "IT").strip().upper()
+            cap = (address.get("postal_code") or "20121").strip()
+            city = (address.get("city") or "Milano").strip()
+            prov = (address.get("province") or "").strip().upper()
+            lat, lng = await _geocode_fedex_fallback(address)
+            out = [
+                {
+                    "id": f"FDX-SBX-{cap}A",
+                    "carrier_id": "tnt",
+                    "carrier_name": "FedEx",
+                    "type": "FedEx Locker / Point (Sandbox)",
+                    "name": f"FedEx Self-Service Locker {city}",
+                    "address": "Piazza Cavour 5" if cc == "IT" else "Calle Mayor 18",
+                    "postal_code": cap,
+                    "city": city,
+                    "province": prov,
+                    "country": cc,
+                    "distance_km": 0.9,
+                    "hours": "24/7 Self-Service Locker",
+                    "lat": round(lat + 0.0028, 6),
+                    "lng": round(lng - 0.0021, 6),
+                },
+                {
+                    "id": f"FDX-SBX-{cap}B",
+                    "carrier_id": "tnt",
+                    "carrier_name": "FedEx",
+                    "type": "FedEx Authorized ShipCenter (Sandbox)",
+                    "name": f"FedEx Point - Mail & Copy {city}",
+                    "address": "Via Solferino 22" if cc == "IT" else "Avenida de América 10",
+                    "postal_code": cap,
+                    "city": city,
+                    "province": prov,
+                    "country": cc,
+                    "distance_km": 1.6,
+                    "hours": "Lun-Ven 09:00-19:00 · Sab 09:30-13:00",
+                    "lat": round(lat - 0.0024, 6),
+                    "lng": round(lng + 0.0029, 6),
+                },
+            ]
         return out
 
     async def schedule_pickup(
