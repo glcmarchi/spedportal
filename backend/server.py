@@ -4,7 +4,7 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
-import os, io, uuid, logging, random, string, hashlib, base64, asyncio
+import os, io, uuid, logging, random, string, hashlib, base64, asyncio, re
 from pathlib import Path
 from pydantic import BaseModel, EmailStr, Field
 from typing import List, Optional, Dict, Any
@@ -66,6 +66,26 @@ ALL_CARRIER_IDS = ["brt", "gls", "dhl", "ups", "tnt", "poste"]
 DOMESTIC_ONLY_CARRIER_IDS = {"gls", "poste"}
 VALID_BILLING_TYPES = ("instant", "prepaid", "postpaid")
 VALID_USER_STATUSES = ("pending", "approved", "suspended")
+VALID_SCOPES = ("italy_only", "both", "europe_only")
+
+
+def _norm_scope(raw: Optional[str], fallback: str = "both") -> str:
+    sc = str(raw or "").strip().lower()
+    return sc if sc in VALID_SCOPES else fallback
+
+
+def _intersect_scopes(parent_sc: str, child_sc: Optional[str]) -> str:
+    p = _norm_scope(parent_sc, "both")
+    if not child_sc:
+        return p
+    c = _norm_scope(child_sc, p)
+    if p == "both":
+        return c
+    if p == "italy_only":
+        return "italy_only"
+    if p == "europe_only":
+        return "europe_only"
+    return p
 
 
 def now_iso():
@@ -222,6 +242,31 @@ async def _get_reseller_enabled_carrier_ids(reseller_id: Optional[str]) -> List[
     return enabled
 
 
+async def _get_reseller_effective_brt_scope(reseller_id: Optional[str]) -> str:
+    master_doc = await db.system_settings.find_one({"id": "master_carriers"}, {"_id": 0})
+    master_brt_vals = (((master_doc or {}).get("carriers") or {}).get("brt") or {}).get("values") or {}
+    master_scope = _norm_scope(master_brt_vals.get("service_scope"), "both")
+    if not reseller_id:
+        return master_scope
+
+    res = await db.resellers.find_one(
+        {"id": reseller_id},
+        {"_id": 0, "carrier_policies": 1, "carrier_scopes": 1, "carrier_credentials": 1},
+    )
+    if not res:
+        return master_scope
+
+    pol = (res.get("carrier_policies") or {}).get("brt", "admin_only")
+    if pol == "hybrid":
+        pol = "reseller_only"
+    res_scope = (res.get("carrier_scopes") or {}).get("brt")
+    if pol == "reseller_only":
+        own_vals = (((res.get("carrier_credentials") or {}).get("brt") or {}).get("values") or {})
+        own_scope = _norm_scope(own_vals.get("service_scope"), "both")
+        return _intersect_scopes(own_scope, res_scope)
+    return _intersect_scopes(master_scope, res_scope)
+
+
 async def _validate_client_billing_allowed(reseller_id: Optional[str], requested_billing: str):
     if requested_billing != "prepaid":
         return
@@ -266,6 +311,7 @@ class CreateClientInput(BaseModel):
     billing_type: str = "instant"
     rate_table_id: Optional[str] = None
     allowed_carriers: Optional[List[str]] = None
+    carrier_scopes: Optional[Dict[str, str]] = None
 
 class LoginInput(BaseModel):
     email: EmailStr
@@ -380,6 +426,7 @@ class UpdateUserInput(BaseModel):
     billing_type: Optional[str] = None
     rate_table_id: Optional[str] = None
     allowed_carriers: Optional[List[str]] = None
+    carrier_scopes: Optional[Dict[str, str]] = None
     status: Optional[str] = None
 
 class ClientTopUpInput(BaseModel):
@@ -418,6 +465,7 @@ async def register(inp: RegisterInput):
     reseller_id = reseller["id"] if reseller else None
     std_rt = await ensure_reseller_standard_rate_table(reseller_id)
     reseller_carriers = await _get_reseller_enabled_carrier_ids(reseller_id)
+    eff_brt_scope = await _get_reseller_effective_brt_scope(reseller_id)
     user = {
         "id": new_id(),
         "email": email_norm,
@@ -435,6 +483,7 @@ async def register(inp: RegisterInput):
         "billing_type": "instant",
         "rate_table_id": std_rt["id"] if std_rt else None,
         "allowed_carriers": reseller_carriers,
+        "carrier_scopes": {"brt": eff_brt_scope},
         "credit_balance": 0.0,
         "created_at": now_iso(),
     }
@@ -490,6 +539,7 @@ async def change_password(inp: ChangePasswordInput, user=Depends(get_current_use
 @api_router.get("/auth/me")
 async def me(user=Depends(get_current_user)):
     rid = user.get("reseller_id")
+    eff_brt_scope = await _get_reseller_effective_brt_scope(rid)
     if user.get("role") == "super_admin":
         user["features"] = {
             "address_book": True, "manifests": True, "parcels": True,
@@ -505,6 +555,7 @@ async def me(user=Depends(get_current_user)):
         user["auto_pickup_mode"] = "manual"
         user["default_pickup_ready"] = "10:00"
         user["default_pickup_close"] = "18:00"
+        user["carrier_scopes"] = {"brt": eff_brt_scope}
     elif rid:
         res = await db.resellers.find_one({"id": rid}, {"_id": 0})
         res_billing = (res or {}).get("billing_type", "prepaid")
@@ -541,6 +592,9 @@ async def me(user=Depends(get_current_user)):
             else:
                 user["allowed_carriers"] = [c for c in raw_allowed if c in reseller_carriers]
 
+            u_brt_scope = _intersect_scopes(eff_brt_scope, (user.get("carrier_scopes") or {}).get("brt"))
+            user["carrier_scopes"] = {"brt": u_brt_scope}
+
             user["reseller_address"] = {
                 "company_name": user.get("company_name", ""),
                 "address": user.get("address", ""),
@@ -552,6 +606,7 @@ async def me(user=Depends(get_current_user)):
                 "email": user.get("email", ""),
             }
         else:
+            user["carrier_scopes"] = {"brt": eff_brt_scope}
             user["reseller_address"] = {
                 "company_name": (res or {}).get("company_name", ""),
                 "address": (res or {}).get("address", ""),
@@ -605,18 +660,28 @@ async def list_users(user=Depends(require_admin)):
     std_rt = await ensure_reseller_standard_rate_table(rid)
     items = await db.users.find(q, {"_id": 0, "password": 0}).to_list(1000)
     reseller_cache: Dict[str, List[str]] = {}
+    scope_cache: Dict[str, str] = {}
     for it in items:
         it_rid = it.get("reseller_id") or rid
         if it_rid:
             if it_rid not in reseller_cache:
                 reseller_cache[it_rid] = await _get_reseller_enabled_carrier_ids(it_rid)
+            if it_rid not in scope_cache:
+                scope_cache[it_rid] = await _get_reseller_effective_brt_scope(it_rid)
             allowed_for_res = reseller_cache[it_rid]
+            parent_brt_scope = scope_cache[it_rid]
         else:
             allowed_for_res = list(ALL_CARRIER_IDS)
+            parent_brt_scope = await _get_reseller_effective_brt_scope(None)
+
         if "allowed_carriers" not in it or it["allowed_carriers"] is None:
             it["allowed_carriers"] = list(allowed_for_res)
         else:
             it["allowed_carriers"] = [c for c in it["allowed_carriers"] if c in allowed_for_res]
+
+        raw_u_sc = (it.get("carrier_scopes") or {}).get("brt")
+        it["carrier_scopes"] = {"brt": _intersect_scopes(parent_brt_scope, raw_u_sc)}
+
         if not it.get("rate_table_id") and std_rt:
             it["rate_table_id"] = std_rt["id"]
     return items
@@ -635,8 +700,12 @@ async def create_client_user(inp: CreateClientInput, admin=Depends(require_admin
     std_rt = await ensure_reseller_standard_rate_table(rid)
     rt_id = inp.rate_table_id if inp.rate_table_id else (std_rt["id"] if std_rt else None)
     reseller_carriers = await _get_reseller_enabled_carrier_ids(rid)
+    parent_brt_scope = await _get_reseller_effective_brt_scope(rid)
     requested_carriers = inp.allowed_carriers if inp.allowed_carriers is not None else reseller_carriers
     clean_carriers = [c for c in requested_carriers if c in reseller_carriers]
+    req_brt_scope = (inp.carrier_scopes or {}).get("brt")
+    clean_brt_scope = _intersect_scopes(parent_brt_scope, req_brt_scope)
+
     doc = {
         "id": new_id(),
         "email": email_norm,
@@ -654,6 +723,7 @@ async def create_client_user(inp: CreateClientInput, admin=Depends(require_admin
         "billing_type": b_type,
         "rate_table_id": rt_id,
         "allowed_carriers": clean_carriers,
+        "carrier_scopes": {"brt": clean_brt_scope},
         "credit_balance": 0.0,
         "created_at": now_iso(),
     }
@@ -679,6 +749,10 @@ async def update_user(user_id: str, inp: UpdateUserInput, admin=Depends(require_
     if "allowed_carriers" in update and update["allowed_carriers"] is not None:
         reseller_carriers = await _get_reseller_enabled_carrier_ids(target.get("reseller_id"))
         update["allowed_carriers"] = [c for c in update["allowed_carriers"] if c in reseller_carriers]
+    if "carrier_scopes" in update and update["carrier_scopes"] is not None:
+        parent_brt_scope = await _get_reseller_effective_brt_scope(target.get("reseller_id"))
+        req_brt_sc = (update["carrier_scopes"] or {}).get("brt")
+        update["carrier_scopes"] = {"brt": _intersect_scopes(parent_brt_scope, req_brt_sc)}
     if "rate_table_id" in update:
         await _validate_rate_table_ownership(
             target.get("reseller_id") if admin.get("role") != "super_admin" else None,
@@ -917,9 +991,8 @@ async def _reseller_markup_for_carrier(user: dict, carrier_id: str, zone_macro: 
     return {"freight_pct": 20.0, "surcharge_pct": 0.0}
 
 
-def _brt_zone_allowed(carrier_values: Optional[Dict[str, Any]], zone_macro: str) -> bool:
-    vals = carrier_values or {}
-    scope = str(vals.get("service_scope") or "italy_only").strip().lower()
+def _brt_zone_allowed(effective_scope: str, zone_macro: str) -> bool:
+    scope = _norm_scope(effective_scope, "both")
     if scope == "italy_only":
         return zone_macro == "NAZ"
     if scope == "europe_only":
@@ -937,6 +1010,10 @@ async def _resolve_tenant_carrier_options(user: dict, zone_macro: str = "NAZ") -
     if user.get("role") == "user" and user.get("allowed_carriers") is not None:
         user_allowed = set(user.get("allowed_carriers") or [])
 
+    user_brt_override = None
+    if user.get("role") == "user":
+        user_brt_override = (user.get("carrier_scopes") or {}).get("brt")
+
     if not rid:
         out = {}
         for c in MOCK_CARRIERS:
@@ -947,9 +1024,12 @@ async def _resolve_tenant_carrier_options(user: dict, zone_macro: str = "NAZ") -
                 continue
             m = master_carriers.get(cid) or {}
             if m.get("status") == "verified" or DEMO_MODE:
-                c_vals = m.get("values") or {}
-                if cid == "brt" and not _brt_zone_allowed(c_vals, zone_macro):
-                    continue
+                c_vals = dict(m.get("values") or {})
+                if cid == "brt":
+                    eff_sc = _norm_scope(c_vals.get("service_scope"), "both")
+                    c_vals["service_scope"] = eff_sc
+                    if not _brt_zone_allowed(eff_sc, zone_macro):
+                        continue
                 out[cid] = {
                     "owner": "admin",
                     "code": m.get("primary_code", "DEMO-CODE"),
@@ -965,6 +1045,7 @@ async def _resolve_tenant_carrier_options(user: dict, zone_macro: str = "NAZ") -
     if not res:
         return {}
     policies = res.get("carrier_policies") or {}
+    res_scopes = res.get("carrier_scopes") or {}
     custom_markups = res.get("admin_carrier_markups") or {}
     own_creds = res.get("carrier_credentials") or {}
     fee_admin = round(float(res.get("fee_on_admin_codes") or 0.0), 2)
@@ -988,9 +1069,14 @@ async def _resolve_tenant_carrier_options(user: dict, zone_macro: str = "NAZ") -
         if pol == "admin_only":
             m = master_carriers.get(cid) or {}
             if m.get("status") == "verified" or DEMO_MODE:
-                c_vals = m.get("values") or {}
-                if cid == "brt" and not _brt_zone_allowed(c_vals, zone_macro):
-                    continue
+                c_vals = dict(m.get("values") or {})
+                if cid == "brt":
+                    m_sc = _norm_scope(c_vals.get("service_scope"), "both")
+                    r_sc = _intersect_scopes(m_sc, res_scopes.get("brt"))
+                    eff_sc = _intersect_scopes(r_sc, user_brt_override)
+                    c_vals["service_scope"] = eff_sc
+                    if not _brt_zone_allowed(eff_sc, zone_macro):
+                        continue
                 override = custom_markups.get(cid)
                 if override is not None:
                     pair = _eval_markup_pair(override, zone_macro, 0.0)
@@ -1009,9 +1095,14 @@ async def _resolve_tenant_carrier_options(user: dict, zone_macro: str = "NAZ") -
         elif pol == "reseller_only":
             o = own_creds.get(cid) or {}
             if o.get("status") == "verified" or DEMO_MODE:
-                c_vals = o.get("values") or {}
-                if cid == "brt" and not _brt_zone_allowed(c_vals, zone_macro):
-                    continue
+                c_vals = dict(o.get("values") or {})
+                if cid == "brt":
+                    own_sc = _norm_scope(c_vals.get("service_scope"), "both")
+                    r_sc = _intersect_scopes(own_sc, res_scopes.get("brt"))
+                    eff_sc = _intersect_scopes(r_sc, user_brt_override)
+                    c_vals["service_scope"] = eff_sc
+                    if not _brt_zone_allowed(eff_sc, zone_macro):
+                        continue
                 out[cid] = {
                     "owner": "reseller",
                     "code": o.get("primary_code", "DEMO-RESELLER"),
@@ -1145,8 +1236,10 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
 
     for c in MOCK_CARRIERS:
         cid = c["id"]
-        if q.pickup_point and q.pickup_point.carrier_id and cid != q.pickup_point.carrier_id:
-            continue
+        if q.pickup_point and q.pickup_point.carrier_id:
+            pt_cid = "brt" if q.pickup_point.carrier_id == "dpd" else q.pickup_point.carrier_id
+            if cid != pt_cid:
+                continue
         opt = options.get(cid)
         if not opt:
             continue
@@ -1388,7 +1481,6 @@ async def quote_shipment(q: QuoteRequest, user=Depends(require_approved)):
 
 
 def _demo_pickup_locations(address: Address, options: dict) -> List[Dict[str, Any]]:
-    """Restituisce punti di ritiro dimostrativi SOLO quando DEMO_MODE=true."""
     cc = (address.country or "IT").strip().upper()
     cap = (address.postal_code or ("20121" if cc == "IT" else "10001")).strip()
     city = (address.city or ("Milano" if cc == "IT" else "New York")).strip()
@@ -1396,12 +1488,13 @@ def _demo_pickup_locations(address: Address, options: dict) -> List[Dict[str, An
 
     demo_list: List[Dict[str, Any]] = []
     if "brt" in options:
+        is_dpd = cc != "IT"
         demo_list.append({
             "id": "BRT-PUDO-01",
-            "carrier_id": "brt",
-            "carrier_name": "BRT",
-            "type": "BRT Fermopoint / PUDO (Demo)",
-            "name": f"BRT Fermopoint - Edicola Centrale {city}",
+            "carrier_id": "dpd" if is_dpd else "brt",
+            "carrier_name": "DPD Pickup" if is_dpd else "BRT",
+            "type": "DPD Pickup Point (Demo)" if is_dpd else "BRT Fermopoint / PUDO (Demo)",
+            "name": f"{'DPD Pickup' if is_dpd else 'BRT Fermopoint'} - Edicola Centrale {city}",
             "address": "Via Dante 15" if cc == "IT" else "10 Rue de Rivoli",
             "postal_code": cap,
             "city": city,
@@ -1496,7 +1589,8 @@ async def search_pickup_locations(inp: SearchLocationsInput, user=Depends(requir
             demo_locs = [l for l in demo_locs if l["carrier_id"] == inp.carrier_id]
         return {"locations": demo_locs}
 
-    target_cids = [inp.carrier_id] if inp.carrier_id else list(options.keys())
+    norm_filter_cid = "brt" if inp.carrier_id == "dpd" else inp.carrier_id
+    target_cids = [norm_filter_cid] if norm_filter_cid else list(options.keys())
     tasks = []
     for cid in target_cids:
         if cid not in options:
@@ -1521,6 +1615,9 @@ async def search_pickup_locations(inp: SearchLocationsInput, user=Depends(requir
         if isinstance(b, list):
             merged.extend(b)
 
+    if inp.carrier_id in ("brt", "dpd"):
+        merged = [m for m in merged if m.get("carrier_id") == inp.carrier_id]
+
     merged.sort(key=lambda x: (x.get("distance_km") is None, x.get("distance_km") or 999.0))
     return {"locations": merged}
 
@@ -1537,10 +1634,59 @@ async def check_transit_times(q: QuoteRequest, _=Depends(require_approved)):
     return {"services": items}
 
 
+async def _validate_generic_address_osm(addr: Address) -> Dict[str, Any]:
+    cc = (addr.country or "IT").strip().upper()
+    cap = (addr.postal_code or "").strip().upper()
+    city = (addr.city or "").strip()
+    street = (addr.address or "").strip()
+    if not (cap and city):
+        return {"supported": False}
+
+    street_clean = re.sub(r"\d+", "", street).strip(" ,.-")
+    if len(street_clean) < 3:
+        return {"supported": False}
+
+    try:
+        async with httpx.AsyncClient(timeout=4.5, headers={"User-Agent": "SpedPortal-CarrierAddr/1.0"}) as client:
+            r = await client.get(
+                "https://nominatim.openstreetmap.org/search",
+                params={
+                    "street": street,
+                    "postalcode": cap,
+                    "city": city,
+                    "countrycodes": cc.lower(),
+                    "format": "json",
+                    "limit": 1,
+                },
+            )
+            if r.status_code != 200:
+                return {"supported": False}
+            hits = r.json() or []
+            if hits:
+                return {
+                    "supported": True,
+                    "resolved": True,
+                    "classification": "UNKNOWN",
+                    "is_residential": False,
+                    "messages": [],
+                }
+            return {
+                "supported": True,
+                "resolved": False,
+                "classification": "UNKNOWN",
+                "is_residential": False,
+                "messages": [f"Verifica via/civico '{street}' per {cap} {city} ({cc}): non trovato nello stradario."],
+            }
+    except Exception:
+        return {"supported": False}
+
+
 @api_router.post("/shipments/validate-address")
 async def validate_shipment_address(inp: ValidateAddressInput, user=Depends(require_approved)):
     if DEMO_MODE:
         return {"supported": False}
+    if inp.carrier_id in ("brt", "dhl"):
+        return await _validate_generic_address_osm(inp.address)
     provider = get_provider(inp.carrier_id)
     if not provider or not provider.is_configured():
         return {"supported": False}
@@ -1714,6 +1860,7 @@ async def _dispatch_shipment_to_carrier(shipment: dict, already_paid_instant: bo
     fallback_paper = customs_needed
     requires_manifest_close = False
     numeric_sender_ref = None
+    alphanumeric_sender_ref = None
 
     etd_docs = shipment.pop("_pending_etd_docs", None) or []
     provider = get_provider(cid)
@@ -1761,6 +1908,7 @@ async def _dispatch_shipment_to_carrier(shipment: dict, already_paid_instant: bo
             fallback_paper = bool(ship_res.get("fallback_paper", False))
             requires_manifest_close = bool(ship_res.get("requires_manifest_close", False))
             numeric_sender_ref = ship_res.get("numeric_sender_reference")
+            alphanumeric_sender_ref = ship_res.get("alphanumeric_sender_reference")
         except Exception as e:
             logger.exception("Errore creazione spedizione %s: %s", provider.carrier_name, e)
             err_msg = str(e)
@@ -1869,6 +2017,8 @@ async def _dispatch_shipment_to_carrier(shipment: dict, already_paid_instant: bo
     }
     if numeric_sender_ref is not None:
         updates["numeric_sender_reference"] = numeric_sender_ref
+    if alphanumeric_sender_ref is not None:
+        updates["alphanumeric_sender_reference"] = alphanumeric_sender_ref
     if pickup_doc:
         updates["pickup"] = pickup_doc
 
@@ -2349,6 +2499,7 @@ async def cancel_shipment(sid: str, user=Depends(require_approved)):
     if current_status != "created":
         raise HTTPException(400, "Impossibile annullare: la spedizione è già stata affidata al corriere")
 
+    cancel_warning = None
     provider = get_provider(s.get("carrier_id", ""))
     if not DEMO_MODE and provider and s.get("is_live") and provider.is_configured():
         account_num = s.get("carrier_code_used", "")
@@ -2361,9 +2512,14 @@ async def cancel_shipment(sid: str, user=Depends(require_approved)):
                 "sender_country_code": sender_country,
                 "carrier_values": c_vals,
             }
-            if s.get("carrier_id") == "brt" and s.get("numeric_sender_reference"):
-                cancel_kwargs["numeric_sender_reference"] = s["numeric_sender_reference"]
-            await provider.cancel_shipment(**cancel_kwargs)
+            if s.get("carrier_id") == "brt":
+                if s.get("numeric_sender_reference"):
+                    cancel_kwargs["numeric_sender_reference"] = s["numeric_sender_reference"]
+                if s.get("alphanumeric_sender_reference"):
+                    cancel_kwargs["alphanumeric_sender_reference"] = s["alphanumeric_sender_reference"]
+            cancel_res = await provider.cancel_shipment(**cancel_kwargs)
+            if isinstance(cancel_res, dict) and cancel_res.get("warning_notice"):
+                cancel_warning = cancel_res["warning_notice"]
         except Exception as e:
             raise HTTPException(502, str(e))
 
@@ -2377,19 +2533,24 @@ async def cancel_shipment(sid: str, user=Depends(require_approved)):
     cancel_event = {
         "ts": now_iso(),
         "code": "cancelled",
-        "label": f"Spedizione annullata prima del ritiro · {actor_label}",
+        "label": f"Spedizione annullata prima del ritiro · {actor_label}" + (f" · {cancel_warning}" if cancel_warning else ""),
         "location": (s.get("sender") or {}).get("city", ""),
     }
+
+    set_doc: Dict[str, Any] = {
+        "status": "cancelled",
+        "requires_manifest_close": False,
+        "cancelled_at": now_iso(),
+        "cancelled_by_role": actor_role,
+        "cancelled_by_name": user.get("company_name", ""),
+    }
+    if cancel_warning:
+        set_doc["cancel_warning"] = cancel_warning
 
     lock_res = await db.shipments.update_one(
         {"id": sid, "status": {"$ne": "cancelled"}},
         {
-            "$set": {
-                "status": "cancelled",
-                "cancelled_at": now_iso(),
-                "cancelled_by_role": actor_role,
-                "cancelled_by_name": user.get("company_name", ""),
-            },
+            "$set": set_doc,
             "$push": {"tracking_events": cancel_event},
         },
     )
