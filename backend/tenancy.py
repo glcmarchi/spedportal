@@ -190,6 +190,27 @@ def _normalize_policy(pol: Optional[str]) -> str:
     return "admin_only"
 
 
+def _filter_allowed_carrier_fields(carrier_id: str, raw_vals: Dict[str, Any]) -> Dict[str, str]:
+    allowed_keys = {f["key"] for f in (CARRIER_SCHEMAS.get(carrier_id, {}).get("fields") or [])}
+    out: Dict[str, str] = {}
+    for k, v in (raw_vals or {}).items():
+        if k in allowed_keys and v is not None and str(v).strip():
+            out[k] = str(v).strip()
+    return out
+
+
+def _extract_primary_carrier_code(carrier_id: str, vals: Dict[str, str]) -> str:
+    if not vals:
+        return ""
+    if carrier_id in ("dhl", "ups", "tnt") and vals.get("account_number"):
+        return vals["account_number"]
+    if carrier_id == "gls":
+        return vals.get("contract_code") or vals.get("customer_code") or next(iter(vals.values()), "")
+    if carrier_id == "brt" and vals.get("customer_code"):
+        return vals["customer_code"]
+    return next(iter(vals.values()), "")
+
+
 from server import get_current_user, require_admin
 
 
@@ -333,6 +354,11 @@ async def _ensure_master_carriers_doc() -> Dict[str, Any]:
                 changed = True
             else:
                 entry = carriers[cid]
+                cleaned_vals = _filter_allowed_carrier_fields(cid, entry.get("values") or {})
+                if cleaned_vals != (entry.get("values") or {}):
+                    entry["values"] = cleaned_vals
+                    entry["primary_code"] = _extract_primary_carrier_code(cid, cleaned_vals)
+                    changed = True
                 if "default_markup_rule" not in entry:
                     flat_v = float(entry.get("default_markup_percent", 15.0))
                     entry["default_markup_rule"] = normalize_markup_rule(flat_v, flat_v, 0.0)
@@ -353,6 +379,8 @@ async def get_master_carriers(_=Depends(require_super)):
     for c in ALL_CARRIERS:
         cid = c["id"]
         entry = dict((doc["carriers"] or {}).get(cid) or {})
+        entry["values"] = _filter_allowed_carrier_fields(cid, entry.get("values") or {})
+        entry["primary_code"] = _extract_primary_carrier_code(cid, entry["values"])
         if cid == "gls":
             entry["rate_card"] = normalize_gls_rate_card(entry.get("rate_card"), use_empty_fallback=False)
         carriers_out[cid] = entry
@@ -368,11 +396,12 @@ async def save_master_carrier(carrier_id: str, inp: CarrierCredInput, _=Depends(
     if carrier_id not in VALID_CARRIER_IDS:
         raise HTTPException(404, "Corriere non supportato")
     await _ensure_master_carriers_doc()
-    vals = {k: v.strip() for k, v in (inp.values or {}).items() if v and v.strip()}
+    vals = _filter_allowed_carrier_fields(carrier_id, inp.values or {})
 
     cur_doc = await db.system_settings.find_one({"id": "master_carriers"}, {"_id": 0})
     prev_entry = ((cur_doc or {}).get("carriers") or {}).get(carrier_id) or {}
-    merged_vals = vals if vals else (prev_entry.get("values") or {})
+    prev_clean = _filter_allowed_carrier_fields(carrier_id, prev_entry.get("values") or {})
+    merged_vals = vals if vals else prev_clean
     if not merged_vals and inp.rate_card is None:
         raise HTTPException(400, "Inserisci almeno un codice contratto / credenziale")
 
@@ -383,12 +412,7 @@ async def save_master_carrier(carrier_id: str, inp: CarrierCredInput, _=Depends(
     else:
         rule = normalize_markup_rule(prev_entry.get("default_markup_rule") or prev_entry.get("default_markup_percent", 15.0), 15.0, 0.0)
 
-    primary = next(iter(merged_vals.values()), "")
-    if carrier_id == "gls" and merged_vals.get("contract_code"):
-        primary = merged_vals["contract_code"]
-    elif carrier_id == "gls" and merged_vals.get("customer_code"):
-        primary = merged_vals["customer_code"]
-
+    primary = _extract_primary_carrier_code(carrier_id, merged_vals)
     status_val = "verified" if merged_vals else prev_entry.get("status", "unconfigured")
 
     payload: Dict[str, Any] = {
@@ -418,13 +442,14 @@ async def authenticate_master_carrier(carrier_id: str, _=Depends(require_super))
     await _ensure_master_carriers_doc()
     cur_doc = await db.system_settings.find_one({"id": "master_carriers"}, {"_id": 0})
     entry = ((cur_doc or {}).get("carriers") or {}).get(carrier_id) or {}
-    vals = entry.get("values") or {}
+    vals = _filter_allowed_carrier_fields(carrier_id, entry.get("values") or {})
     if not vals:
         raise HTTPException(400, "Inserisci prima il codice cliente/conto del corriere")
-    primary = next(iter(vals.values()), "")
+    primary = _extract_primary_carrier_code(carrier_id, vals)
     await db.system_settings.update_one(
         {"id": "master_carriers"},
         {"$set": {
+            f"carriers.{carrier_id}.values": vals,
             f"carriers.{carrier_id}.status": "verified",
             f"carriers.{carrier_id}.primary_code": primary,
             f"carriers.{carrier_id}.verified_at": now_iso(),
@@ -1023,10 +1048,14 @@ async def get_reseller_carriers(user=Depends(require_admin)):
     policies = res.get("carrier_policies") or {}
     creds = dict(res.get("carrier_credentials") or {})
 
-    if "gls" in creds:
-        gls_entry = dict(creds["gls"])
-        gls_entry["rate_card"] = normalize_gls_rate_card(gls_entry.get("rate_card"), use_empty_fallback=True)
-        creds["gls"] = gls_entry
+    for cid, entry in list(creds.items()):
+        if isinstance(entry, dict):
+            e_copy = dict(entry)
+            e_copy["values"] = _filter_allowed_carrier_fields(cid, e_copy.get("values") or {})
+            e_copy["primary_code"] = _extract_primary_carrier_code(cid, e_copy["values"])
+            if cid == "gls":
+                e_copy["rate_card"] = normalize_gls_rate_card(e_copy.get("rate_card"), use_empty_fallback=True)
+            creds[cid] = e_copy
 
     catalog = visible_carriers_catalog()
     pol_map = {c["id"]: _normalize_policy(policies.get(c["id"])) for c in catalog}
@@ -1058,18 +1087,14 @@ async def save_reseller_carrier(carrier_id: str, inp: CarrierCredInput, user=Dep
     pol = _normalize_policy((res.get("carrier_policies") or {}).get(carrier_id))
     if pol != "reseller_only":
         raise HTTPException(403, "Questo corriere non è configurato in modalità 'Codici Propri Reseller'")
-    vals = {k: v.strip() for k, v in (inp.values or {}).items() if v and v.strip()}
+    vals = _filter_allowed_carrier_fields(carrier_id, inp.values or {})
     prev_entry = ((res.get("carrier_credentials") or {}).get(carrier_id)) or {}
-    merged_vals = vals if vals else (prev_entry.get("values") or {})
+    prev_clean = _filter_allowed_carrier_fields(carrier_id, prev_entry.get("values") or {})
+    merged_vals = vals if vals else prev_clean
     if not merged_vals and inp.rate_card is None:
         raise HTTPException(400, "Inserisci almeno un codice contratto / credenziale")
 
-    primary = next(iter(merged_vals.values()), "")
-    if carrier_id == "gls" and merged_vals.get("contract_code"):
-        primary = merged_vals["contract_code"]
-    elif carrier_id == "gls" and merged_vals.get("customer_code"):
-        primary = merged_vals["customer_code"]
-
+    primary = _extract_primary_carrier_code(carrier_id, merged_vals)
     status_val = "verified" if merged_vals else prev_entry.get("status", "unconfigured")
     payload: Dict[str, Any] = {
         "values": merged_vals,
