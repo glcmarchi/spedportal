@@ -2,26 +2,48 @@ import React, { useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import CarrierLogo from "@/components/CarrierLogo";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { StatusBadge } from "@/pages/Dashboard";
 import { toast } from "sonner";
-import { DownloadSimple, ArrowClockwise, Package, MagnifyingGlass, Printer } from "@phosphor-icons/react";
+import {
+  DownloadSimple,
+  ArrowClockwise,
+  Package,
+  MagnifyingGlass,
+  Printer,
+  ClipboardText,
+  Warning,
+  ArrowRight,
+} from "@phosphor-icons/react";
 
 export default function Shipments() {
   const { user } = useAuth();
   const isResellerOrAdmin = ["reseller_admin", "super_admin", "admin"].includes(user?.role);
+  const features = user?.features || {};
   const [params] = useSearchParams();
   const filter = params.get("filter") || "all";
   const [ships, setShips] = useState([]);
+  const [pendingManifest, setPendingManifest] = useState(null);
   const [loading, setLoading] = useState(false);
   const [q, setQ] = useState("");
   const [originFilter, setOriginFilter] = useState("all");
 
   const load = async () => {
     setLoading(true);
-    try { const r = await api.get("/shipments"); setShips(r.data); }
-    finally { setLoading(false); }
+    try {
+      const [shipsRes, pendRes] = await Promise.all([
+        api.get("/shipments"),
+        features.manifests !== false
+          ? api.get("/manifests/pending-summary").catch(() => ({ data: null }))
+          : Promise.resolve({ data: null }),
+      ]);
+      setShips(shipsRes.data);
+      setPendingManifest(pendRes.data);
+    } finally {
+      setLoading(false);
+    }
   };
   useEffect(() => { load(); }, []);
 
@@ -81,6 +103,38 @@ export default function Shipments() {
           <Link to="/shipments/new" className="inline-flex items-center gap-2 bg-orange-600 hover:bg-orange-700 text-white px-4 h-11 rounded-sm font-semibold"><Package size={16} weight="fill" /> Nuova</Link>
         </div>
       </div>
+
+      {/* Banner Remind Chiusura Borderò / Manifest (GLS / BRT differito) */}
+      {features.manifests !== false && pendingManifest?.total_pending > 0 && (
+        <div className="bg-amber-50 border-2 border-amber-300 rounded-sm p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <Warning size={22} weight="fill" className="text-amber-600 shrink-0 mt-0.5" />
+            <div className="text-xs text-amber-950 space-y-1">
+              <div className="font-bold text-sm text-amber-900">
+                Promemoria Chiusura Borderò: {pendingManifest.total_pending}{" "}
+                {pendingManifest.total_pending === 1 ? "spedizione da chiudere" : "spedizioni da chiudere"} nel Manifest
+              </div>
+              <div>
+                Hai spedizioni aperte per{" "}
+                <b>
+                  {pendingManifest.carriers
+                    .map((c) => `${c.carrier_name} (${c.count})`)
+                    .join(" · ")}
+                </b>{" "}
+                in attesa di chiusura giornata / trasmissione borderò prima del ritiro del corriere.
+              </div>
+            </div>
+          </div>
+          <Link
+            to="/manifests"
+            className="inline-flex items-center justify-center gap-1.5 bg-slate-900 hover:bg-slate-800 text-white px-4 h-9 rounded-sm text-xs font-bold shrink-0"
+          >
+            <ClipboardText size={15} weight="fill" />
+            Genera Manifest Ora
+            <ArrowRight size={13} />
+          </Link>
+        </div>
+      )}
 
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div className="relative max-w-md flex-1">
@@ -145,7 +199,12 @@ export default function Shipments() {
                     <td className="px-4 py-2.5 font-mono text-xs whitespace-nowrap">
                       <Link to={`/shipments/${s.id}`} className="text-orange-600 font-semibold hover:underline">{s.tracking_number}</Link>
                     </td>
-                    <td className="px-4 py-2.5 font-semibold">{s.carrier_name}</td>
+                    <td className="px-4 py-2.5 font-semibold">
+                      <div className="flex items-center gap-2">
+                        <CarrierLogo carrierId={s.carrier_id} carrierName={s.carrier_name} size="sm" />
+                        <span>{s.carrier_name}</span>
+                      </div>
+                    </td>
                     {isResellerOrAdmin && (
                       <td className="px-4 py-2.5 text-xs">
                         {isClientShip ? (
@@ -166,6 +225,11 @@ export default function Shipments() {
                     <td className="px-4 py-2.5">
                       <div className="flex flex-col items-start gap-1">
                         <StatusBadge status={s.status} />
+                        {s.requires_manifest_close && !s.manifest_id && s.status !== "cancelled" && (
+                          <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-sm bg-amber-100 text-amber-900">
+                            Da chiudere su Manifest
+                          </span>
+                        )}
                         {cancelNote && (
                           <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded-sm ${
                             s.cancelled_by_role === "reseller_admin"
