@@ -12,7 +12,7 @@ import {
   Buildings, Plus, Receipt, Gear, Key, CheckCircle,
   WarningCircle, ShieldCheck, Wallet, EnvelopeSimple, PaperPlaneTilt, DownloadSimple,
   Pulse, ArrowsClockwise, HardDrives, Globe, Envelope, Check, LockKey, Prohibit,
-  Table, UploadSimple, Trash
+  Table, UploadSimple, Trash, MapPin
 } from "@phosphor-icons/react";
 
 const FEATURE_KEYS = [
@@ -695,7 +695,7 @@ export default function SuperAdmin() {
             <div className="flex items-center justify-between flex-wrap gap-2">
               <div>
                 <h3 className="text-xl font-bold tracking-tight" style={{ fontFamily: "Chivo" }}>Diagnostica Infrastruttura</h3>
-                <p className="text-xs text-slate-500 mt-0.5">Stato di salute in tempo reale di Database Atlas, Corrieri, Lookup CAP, Stradario, Bandierine ed Email</p>
+                <p className="text-xs text-slate-500 mt-0.5">Stato di salute in tempo reale di Database Atlas, Corrieri, Mappe, Lookup CAP, Stradario, Bandierine ed Email</p>
               </div>
               <div className="flex items-center gap-3">
                 <span className="text-xs text-slate-400">Ultimo controllo: <b>{healthLastCheck || "Caricamento…"}</b></span>
@@ -720,7 +720,7 @@ export default function SuperAdmin() {
               </span>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 pt-2">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 pt-2">
               <div className="bg-slate-50 border border-slate-200 p-4 rounded-sm space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="font-bold text-sm text-slate-900 flex items-center gap-1.5">
@@ -754,6 +754,18 @@ export default function SuperAdmin() {
                 </div>
                 <div className="text-xs text-slate-500">
                   Modo: <b className="uppercase">{services.dhl_carrier?.mode || "sandbox"}</b> · Latenza: <b>{services.dhl_carrier?.latency_ms != null ? `${services.dhl_carrier.latency_ms} ms` : "—"}</b>
+                </div>
+              </div>
+
+              <div className="bg-slate-50 border border-slate-200 p-4 rounded-sm space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="font-bold text-sm text-slate-900 flex items-center gap-1.5">
+                    <MapPin size={16} className="text-slate-600" /> Mappe & Tile Server
+                  </span>
+                  {renderHealthBadge(services.maps_service?.status)}
+                </div>
+                <div className="text-xs text-slate-500">
+                  Provider: <b>OSM Tiles</b> · Latenza: <b>{services.maps_service?.latency_ms != null ? `${services.maps_service.latency_ms} ms` : "—"}</b>
                 </div>
               </div>
 
