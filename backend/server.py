@@ -25,6 +25,7 @@ import carriers.fedex  # noqa: F401 - registra FedExProvider nel registry
 import carriers.ups    # noqa: F401 - registra UPSProvider nel registry
 import carriers.gls    # noqa: F401 - registra GLSProvider nel registry
 import carriers.dhl    # noqa: F401 - registra DHLProvider nel registry
+import carriers.brt    # noqa: F401 - registra BRTProvider nel registry
 from carriers.fedex import is_fedex_configured, get_fedex_transit_times
 
 ROOT_DIR = Path(__file__).parent
@@ -62,7 +63,7 @@ EU_COUNTRIES = {
 EUROPE_EXTRA_COUNTRIES = {"GB", "UK", "CH", "NO", "IS", "LI", "AL", "RS", "BA", "ME", "MK", "MD", "UA", "TR"}
 NORTH_AMERICA_COUNTRIES = {"US", "CA", "MX"}
 ALL_CARRIER_IDS = ["brt", "gls", "dhl", "ups", "tnt", "poste"]
-DOMESTIC_ONLY_CARRIER_IDS = {"gls", "brt", "poste"}
+DOMESTIC_ONLY_CARRIER_IDS = {"gls", "poste"}
 VALID_BILLING_TYPES = ("instant", "prepaid", "postpaid")
 VALID_USER_STATUSES = ("pending", "approved", "suspended")
 
@@ -812,7 +813,7 @@ async def delete_rate_table(tid: str, user=Depends(require_admin)):
     return {"ok": True}
 
 MOCK_CARRIERS = [
-    {"id": "brt", "name": "BRT", "logo": "BRT", "color": "#c8102e"},
+    {"id": "brt", "name": "BRT / DPD", "logo": "BRT", "color": "#c8102e"},
     {"id": "gls", "name": "GLS", "logo": "GLS", "color": "#003366"},
     {"id": "dhl", "name": "DHL Express", "logo": "DHL", "color": "#ffcc00"},
     {"id": "ups", "name": "UPS", "logo": "UPS", "color": "#5c3317"},
@@ -916,6 +917,16 @@ async def _reseller_markup_for_carrier(user: dict, carrier_id: str, zone_macro: 
     return {"freight_pct": 20.0, "surcharge_pct": 0.0}
 
 
+def _brt_zone_allowed(carrier_values: Optional[Dict[str, Any]], zone_macro: str) -> bool:
+    vals = carrier_values or {}
+    scope = str(vals.get("service_scope") or "italy_only").strip().lower()
+    if scope == "italy_only":
+        return zone_macro == "NAZ"
+    if scope == "europe_only":
+        return zone_macro in ("UE", "EUR-EXTRA")
+    return zone_macro in ("NAZ", "UE", "EUR-EXTRA")
+
+
 async def _resolve_tenant_carrier_options(user: dict, zone_macro: str = "NAZ") -> dict:
     rid = user.get("reseller_id")
     master_doc = await db.system_settings.find_one({"id": "master_carriers"}, {"_id": 0})
@@ -936,13 +947,16 @@ async def _resolve_tenant_carrier_options(user: dict, zone_macro: str = "NAZ") -
                 continue
             m = master_carriers.get(cid) or {}
             if m.get("status") == "verified" or DEMO_MODE:
+                c_vals = m.get("values") or {}
+                if cid == "brt" and not _brt_zone_allowed(c_vals, zone_macro):
+                    continue
                 out[cid] = {
                     "owner": "admin",
                     "code": m.get("primary_code", "DEMO-CODE"),
                     "admin_markup_percent": 0.0,
                     "admin_surcharge_markup_percent": 0.0,
                     "platform_fee": 0.0,
-                    "carrier_values": m.get("values") or {},
+                    "carrier_values": c_vals,
                     "rate_card": m.get("rate_card"),
                 }
         return out
@@ -974,6 +988,9 @@ async def _resolve_tenant_carrier_options(user: dict, zone_macro: str = "NAZ") -
         if pol == "admin_only":
             m = master_carriers.get(cid) or {}
             if m.get("status") == "verified" or DEMO_MODE:
+                c_vals = m.get("values") or {}
+                if cid == "brt" and not _brt_zone_allowed(c_vals, zone_macro):
+                    continue
                 override = custom_markups.get(cid)
                 if override is not None:
                     pair = _eval_markup_pair(override, zone_macro, 0.0)
@@ -986,19 +1003,22 @@ async def _resolve_tenant_carrier_options(user: dict, zone_macro: str = "NAZ") -
                     "admin_markup_percent": pair["freight_pct"],
                     "admin_surcharge_markup_percent": pair["surcharge_pct"],
                     "platform_fee": fee_admin,
-                    "carrier_values": m.get("values") or {},
+                    "carrier_values": c_vals,
                     "rate_card": m.get("rate_card"),
                 }
         elif pol == "reseller_only":
             o = own_creds.get(cid) or {}
             if o.get("status") == "verified" or DEMO_MODE:
+                c_vals = o.get("values") or {}
+                if cid == "brt" and not _brt_zone_allowed(c_vals, zone_macro):
+                    continue
                 out[cid] = {
                     "owner": "reseller",
                     "code": o.get("primary_code", "DEMO-RESELLER"),
                     "admin_markup_percent": 0.0,
                     "admin_surcharge_markup_percent": 0.0,
                     "platform_fee": fee_own,
-                    "carrier_values": o.get("values") or {},
+                    "carrier_values": c_vals,
                     "rate_card": o.get("rate_card"),
                 }
     return out
@@ -1134,11 +1154,11 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
         reseller_mk_pair = await _reseller_markup_for_carrier(user, cid, zone_info["macro"])
         provider = get_provider(cid)
 
-        if provider and provider.is_configured() and (not DEMO_MODE or cid == "gls"):
+        if provider and provider.is_configured() and (not DEMO_MODE or cid in ("gls", "brt")):
             if not opt["code"] and not DEMO_MODE:
                 continue
 
-            if cid == "gls":
+            if cid in ("gls", "brt"):
                 try:
                     rates = await provider.get_rates(
                         account_number=opt["code"],
@@ -1178,7 +1198,7 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
                             )
                         )
                 except Exception as e:
-                    warnings.append(f"GLS Italy: {e}")
+                    warnings.append(f"{c['name']}: {e}")
                 continue
 
             attempts: List[Dict[str, Any]] = [
@@ -1375,6 +1395,23 @@ def _demo_pickup_locations(address: Address, options: dict) -> List[Dict[str, An
     prov = (address.province or ("MI" if cc == "IT" else "")).strip().upper()
 
     demo_list: List[Dict[str, Any]] = []
+    if "brt" in options:
+        demo_list.append({
+            "id": "BRT-PUDO-01",
+            "carrier_id": "brt",
+            "carrier_name": "BRT",
+            "type": "BRT Fermopoint / PUDO (Demo)",
+            "name": f"BRT Fermopoint - Edicola Centrale {city}",
+            "address": "Via Dante 15" if cc == "IT" else "10 Rue de Rivoli",
+            "postal_code": cap,
+            "city": city,
+            "province": prov,
+            "country": cc,
+            "distance_km": 0.7,
+            "hours": "Lun-Sab 08:00-19:30",
+            "lat": 45.4665 if cc == "IT" else 48.8566,
+            "lng": 9.1845 if cc == "IT" else 2.3522,
+        })
     if cc == "IT" and "gls" in options:
         demo_list.append({
             "id": "MI1",
@@ -1470,7 +1507,7 @@ async def search_pickup_locations(inp: SearchLocationsInput, user=Depends(requir
         c_vals = (options.get(cid) or {}).get("carrier_values") or {}
         if cid == "gls":
             tasks.append(provider.search_locations(inp.address.model_dump(), carrier_values=c_vals))
-        elif cid == "dhl":
+        elif cid in ("dhl", "brt"):
             tasks.append(provider.search_locations(inp.address.model_dump(), radius_km=inp.radius_km, carrier_values=c_vals))
         else:
             tasks.append(provider.search_locations(inp.address.model_dump(), radius_km=inp.radius_km))
@@ -1675,6 +1712,8 @@ async def _dispatch_shipment_to_carrier(shipment: dict, already_paid_instant: bo
     is_live_shipment = False
     paperless_ok = False
     fallback_paper = customs_needed
+    requires_manifest_close = False
+    numeric_sender_ref = None
 
     etd_docs = shipment.pop("_pending_etd_docs", None) or []
     provider = get_provider(cid)
@@ -1720,6 +1759,8 @@ async def _dispatch_shipment_to_carrier(shipment: dict, already_paid_instant: bo
             is_live_shipment = True
             paperless_ok = bool(ship_res.get("paperless_ok", False))
             fallback_paper = bool(ship_res.get("fallback_paper", False))
+            requires_manifest_close = bool(ship_res.get("requires_manifest_close", False))
+            numeric_sender_ref = ship_res.get("numeric_sender_reference")
         except Exception as e:
             logger.exception("Errore creazione spedizione %s: %s", provider.carrier_name, e)
             err_msg = str(e)
@@ -1729,6 +1770,11 @@ async def _dispatch_shipment_to_carrier(shipment: dict, already_paid_instant: bo
                     {"$set": {"status": "dispatch_failed", "dispatch_error": err_msg}},
                 )
             raise HTTPException(502, err_msg)
+
+    if cid == "gls":
+        requires_manifest_close = True
+    elif cid == "brt" and DEMO_MODE:
+        requires_manifest_close = not bool((c_vals or {}).get("autoconfirm", False))
 
     customs_saved = dict(shipment.get("customs") or {})
     customs_saved["paperless_ok"] = paperless_ok
@@ -1766,7 +1812,7 @@ async def _dispatch_shipment_to_carrier(shipment: dict, already_paid_instant: bo
                     "close_time": pk_close,
                     "remarks": pk_remarks,
                 }
-                if cid == "dhl":
+                if cid in ("dhl", "brt"):
                     pk_kwargs["carrier_values"] = c_vals
                 pk_res = await provider.schedule_pickup(**pk_kwargs)
                 pickup_doc = {
@@ -1815,11 +1861,14 @@ async def _dispatch_shipment_to_carrier(shipment: dict, already_paid_instant: bo
         "tracking_number": tracking_num,
         "label_pdf_base64": label_b64,
         "is_live": is_live_shipment,
+        "requires_manifest_close": requires_manifest_close,
         "customs": customs_saved,
         "status": "created",
         "dispatch_error": "",
         "tracking_events": events,
     }
+    if numeric_sender_ref is not None:
+        updates["numeric_sender_reference"] = numeric_sender_ref
     if pickup_doc:
         updates["pickup"] = pickup_doc
 
@@ -2088,7 +2137,7 @@ async def _sync_live_tracking(s: dict) -> dict:
         return s
 
     cid = s.get("carrier_id")
-    if cid in ("gls", "dhl"):
+    if cid in ("gls", "dhl", "brt"):
         c_vals = await _get_shipment_carrier_values(s)
         live = await provider.track_shipment(s.get("tracking_number", ""), carrier_values=c_vals)
     else:
@@ -2202,7 +2251,7 @@ async def book_shipment_pickup(sid: str, inp: PickupRequestInput, user=Depends(r
                 "close_time": inp.close_time,
                 "remarks": inp.remarks or "",
             }
-            if cid == "dhl":
+            if cid in ("dhl", "brt"):
                 pk_kwargs["carrier_values"] = await _get_shipment_carrier_values(s)
             pk = await provider.schedule_pickup(**pk_kwargs)
             pickup_doc = {
@@ -2264,7 +2313,7 @@ async def cancel_shipment_pickup(sid: str, user=Depends(require_approved)):
                 "scheduled_date": pk.get("scheduled_date", ""),
                 "location": pk.get("location", ""),
             }
-            if cid == "dhl":
+            if cid in ("dhl", "brt"):
                 cp_kwargs["carrier_values"] = await _get_shipment_carrier_values(s)
             await provider.cancel_pickup(**cp_kwargs)
         except Exception as e:
@@ -2306,12 +2355,15 @@ async def cancel_shipment(sid: str, user=Depends(require_approved)):
         sender_country = (s.get("sender") or {}).get("country", "IT")
         c_vals = await _get_shipment_carrier_values(s)
         try:
-            await provider.cancel_shipment(
-                account_number=account_num,
-                tracking_number=s.get("tracking_number", ""),
-                sender_country_code=sender_country,
-                carrier_values=c_vals,
-            )
+            cancel_kwargs: Dict[str, Any] = {
+                "account_number": account_num,
+                "tracking_number": s.get("tracking_number", ""),
+                "sender_country_code": sender_country,
+                "carrier_values": c_vals,
+            }
+            if s.get("carrier_id") == "brt" and s.get("numeric_sender_reference"):
+                cancel_kwargs["numeric_sender_reference"] = s["numeric_sender_reference"]
+            await provider.cancel_shipment(**cancel_kwargs)
         except Exception as e:
             raise HTTPException(502, str(e))
 
