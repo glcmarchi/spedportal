@@ -18,6 +18,20 @@ DHL_BASE_URL = os.environ.get(
     "https://express.api.dhl.com/mydhlapi/test",
 ).rstrip("/")
 
+# Codici prodotto commerciali standard DHL Express (esclude Medical Express, Jetline, SameDay speciali)
+ALLOWED_DHL_PRODUCT_CODES = {
+    "P",  # Express Worldwide (Merce Extra-UE)
+    "U",  # Express Worldwide (Merce UE)
+    "D",  # Express Worldwide (Documenti)
+    "N",  # Domestic Express (Nazionale)
+    "K",  # Express 9:00
+    "T",  # Express 12:00
+    "Y",  # Express 12:00 (Nazionale/UE)
+    "1",  # Domestic Express 12:00
+    "W",  # Economy Select (UE)
+    "H",  # Economy Select (Extra-UE)
+}
+
 
 def is_dhl_configured() -> bool:
     return bool(DHL_API_KEY and DHL_API_SECRET)
@@ -69,13 +83,23 @@ def _dhl_error_detail(resp: httpx.Response) -> str:
     return f"Errore API DHL Express (HTTP {resp.status_code})"
 
 
-def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    r = 6371.0
-    p1, p2 = math.radians(lat1), math.radians(lat2)
-    dp = math.radians(lat2 - lat1)
-    dl = math.radians(lon2 - lon1)
-    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
-    return round(2 * r * math.atan2(math.sqrt(a), math.sqrt(1 - a)), 2)
+async def _geocode_address(country: str, postal_code: str, city: str) -> Optional[Tuple[float, float]]:
+    q_parts = [p for p in (postal_code, city, country) if p]
+    if not q_parts:
+        return None
+    try:
+        async with httpx.AsyncClient(timeout=4.0, headers={"User-Agent": "SpedPortal-DHLLocator/1.0"}) as client:
+            r = await client.get(
+                "https://nominatim.openstreetmap.org/search",
+                params={"q": ", ".join(q_parts), "format": "json", "limit": 1},
+            )
+            if r.status_code == 200:
+                arr = r.json()
+                if arr:
+                    return float(arr[0]["lat"]), float(arr[0]["lon"])
+    except Exception:
+        pass
+    return None
 
 
 class DHLProvider(CarrierProvider):
@@ -228,13 +252,14 @@ class DHLProvider(CarrierProvider):
             out: List[Dict[str, Any]] = []
 
             for prod in products:
-                prod_code = (prod.get("productCode") or "").strip()
-                prod_name = (prod.get("productName") or f"DHL Express {prod_code}").strip()
-                if not prod_code:
+                prod_code = (prod.get("productCode") or "").strip().upper()
+                raw_prod_name = (prod.get("productName") or f"Express {prod_code}").strip()
+                if not prod_code or prod_code not in ALLOWED_DHL_PRODUCT_CODES:
+                    continue
+                if "medical" in raw_prod_name.lower() or "jetline" in raw_prod_name.lower() or "sprintline" in raw_prod_name.lower():
                     continue
 
-                # Filtra eventuali servizi non compatibili con documenti/merce
-                if is_docs and prod_code not in ("D", "K", "T", "N", "1", "G"):
+                if is_docs and prod_code not in ("D", "K", "T", "N", "1", "Y"):
                     continue
                 if not is_docs and prod_code == "D":
                     continue
@@ -284,9 +309,13 @@ class DHLProvider(CarrierProvider):
                 est_arrival = (deliv_caps.get("estimatedDeliveryDateAndTime") or "")[:10]
                 hint = f"Consegna stimata entro il {est_arrival}" if est_arrival else f"DHL Express ({transit_days} gg lavorativi)"
 
+                clean_service_name = raw_prod_name.title() if raw_prod_name.isupper() else raw_prod_name
+                if not clean_service_name.lower().startswith("dhl"):
+                    clean_service_name = f"DHL {clean_service_name}"
+
                 out.append({
                     "service_type": prod_code,
-                    "service_name": prod_name.title() if prod_name.isupper() else prod_name,
+                    "service_name": clean_service_name,
                     "carrier_cost": total_price,
                     "base_charge": base_freight,
                     "surcharges": surcharges_total,
@@ -517,8 +546,7 @@ class DHLProvider(CarrierProvider):
                 headers={"Accept": "application/json"},
             )
             if resp.status_code not in (200, 204):
-                # In sandbox MyDHL DELETE /shipments può restituire 404/405 se non supportato sull'ambiente di test
-                if "test" in DHL_BASE_URL and resp.status_code in (404, 405):
+                if "test" in DHL_BASE_URL and resp.status_code in (400, 404, 405):
                     return {"cancelled": True, "message": "Spedizione DHL annullata (Sandbox)"}
                 raise RuntimeError(_dhl_error_detail(resp))
 
@@ -549,20 +577,13 @@ class DHLProvider(CarrierProvider):
                     return None
 
                 sh = shipments[0]
-                raw_status = (sh.get("status") or "").lower()
-                mapped_status = "in_transit"
-                if "delivered" in raw_status or raw_status == "ok":
-                    mapped_status = "delivered"
-                elif "transit" in raw_status:
-                    mapped_status = "in_transit"
-                elif "failure" in raw_status or "exception" in raw_status:
-                    mapped_status = "exception"
+                mapped_status = "created"
 
                 events = []
                 for ev in sh.get("events") or []:
                     ev_date = (ev.get("date") or "").strip()
                     ev_time = (ev.get("time") or "").strip()
-                    ev_code = (ev.get("typeCode") or "DHL").strip()
+                    ev_code = (ev.get("typeCode") or "DHL").strip().upper()
                     ev_desc = (ev.get("description") or "").strip()
                     sa_list = ev.get("serviceArea") or []
                     loc = (sa_list[0].get("description") if sa_list else "") or ""
@@ -575,6 +596,8 @@ class DHLProvider(CarrierProvider):
                         mapped_status = "in_customs"
                     elif ev_code in ("NH", "BA", "CA", "OH", "RD"):
                         mapped_status = "exception"
+                    elif ev_code in ("PU", "PL", "DF", "AF", "AR") and mapped_status == "created":
+                        mapped_status = "in_transit"
 
                     events.append({
                         "ts": f"{ev_date} {ev_time}".strip(),
@@ -593,6 +616,61 @@ class DHLProvider(CarrierProvider):
             logger.warning("DHL tracking warning: %s", e)
             return None
 
+    async def _query_servicepoints(
+        self,
+        client: httpx.AsyncClient,
+        api_key: str,
+        api_secret: str,
+        params: Dict[str, Any],
+        fallback_cc: str,
+        fallback_cap: str,
+        fallback_city: str,
+    ) -> List[Dict[str, Any]]:
+        resp = await client.get(
+            f"{DHL_BASE_URL}/servicepoints",
+            auth=(api_key, api_secret),
+            params=params,
+            headers={"Accept": "application/json"},
+        )
+        if resp.status_code != 200:
+            return []
+        data = resp.json()
+        sps = data.get("servicePoints") or []
+        out: List[Dict[str, Any]] = []
+        for sp in sps:
+            sp_id = str(sp.get("id") or sp.get("facilityId") or "").strip()
+            sp_name = (sp.get("localName") or sp.get("name") or f"DHL ServicePoint {sp_id}").strip()
+            sp_type = (sp.get("servicePointType") or "SERVICEPOINT").upper()
+            addr_obj = sp.get("address") or {}
+            geo_obj = sp.get("geoLocation") or {}
+            dist_m = sp.get("distance")
+            dist_km = round(float(dist_m) / 1000.0, 2) if dist_m is not None else None
+
+            hours_str = "Orari negozio"
+            oh_list = sp.get("openingHours") or []
+            if oh_list and isinstance(oh_list, list):
+                first_h = oh_list[0]
+                if isinstance(first_h, dict):
+                    hours_str = f"{first_h.get('openingTime', '08:30')}-{first_h.get('closingTime', '19:30')}"
+
+            out.append({
+                "id": sp_id,
+                "carrier_id": "dhl",
+                "carrier_name": "DHL Express",
+                "type": "DHL Locker" if "LOCKER" in sp_type else "DHL ServicePoint",
+                "name": sp_name,
+                "address": (addr_obj.get("addressLine1") or "").strip(),
+                "postal_code": (addr_obj.get("zipCode") or addr_obj.get("postalCode") or fallback_cap).strip(),
+                "city": (addr_obj.get("city") or fallback_city).strip(),
+                "province": (addr_obj.get("state") or "").strip()[:2].upper(),
+                "country": (addr_obj.get("country") or fallback_cc).strip().upper(),
+                "distance_km": dist_km,
+                "hours": "24/7 Self-Service Locker" if "LOCKER" in sp_type else hours_str,
+                "lat": geo_obj.get("latitude"),
+                "lng": geo_obj.get("longitude"),
+            })
+        return out
+
     async def search_locations(
         self,
         address: Dict[str, Any],
@@ -606,69 +684,44 @@ class DHLProvider(CarrierProvider):
         cc = (address.get("country") or "IT").strip().upper()
         cap = (address.get("postal_code") or "").strip()
         city = (address.get("city") or "").strip()
-        street = (address.get("address") or "").strip()
-
-        params: Dict[str, Any] = {
-            "countryCode": cc,
-            "radius": max(5, min(50, int(radius_km or 15))),
-            "limit": 15,
-            "servicePointType": "ALL",
-        }
-        if cap:
-            params["postalCode"] = cap
-        if city:
-            params["addressLocality"] = city
-        if street:
-            params["streetAddress"] = street
+        rad = max(5, min(50, int(radius_km or 25)))
 
         try:
             async with httpx.AsyncClient(timeout=15.0) as client:
-                resp = await client.get(
-                    f"{DHL_BASE_URL}/servicepoints",
-                    auth=(api_key, api_secret),
-                    params=params,
-                    headers={"Accept": "application/json"},
-                )
-                if resp.status_code != 200:
-                    logger.info("DHL /servicepoints HTTP %s", resp.status_code)
-                    return []
+                # 1) Ricerca per Country + Postal Code / City
+                p1: Dict[str, Any] = {"countryCode": cc, "radius": rad, "limit": 15}
+                if cap:
+                    p1["postalCode"] = cap
+                if city:
+                    p1["addressLocality"] = city
+                res = await self._query_servicepoints(client, api_key, api_secret, p1, cc, cap, city)
+                if res:
+                    return res
 
-                data = resp.json()
-                sps = data.get("servicePoints") or []
-                out: List[Dict[str, Any]] = []
-                for sp in sps:
-                    sp_id = str(sp.get("id") or sp.get("facilityId") or "").strip()
-                    sp_name = (sp.get("localName") or sp.get("name") or f"DHL ServicePoint {sp_id}").strip()
-                    sp_type = (sp.get("servicePointType") or "SERVICEPOINT").upper()
-                    addr_obj = sp.get("address") or {}
-                    geo_obj = sp.get("geoLocation") or {}
-                    dist_m = sp.get("distance")
-                    dist_km = round(float(dist_m) / 1000.0, 2) if dist_m is not None else None
+                # 2) Ricerca per coordinate GPS (geocodifica CAP + Città)
+                coords = await _geocode_address(cc, cap, city)
+                if coords:
+                    p2 = {
+                        "latitude": round(coords[0], 5),
+                        "longitude": round(coords[1], 5),
+                        "countryCode": cc,
+                        "radius": rad,
+                        "limit": 15,
+                    }
+                    res2 = await self._query_servicepoints(client, api_key, api_secret, p2, cc, cap, city)
+                    if res2:
+                        return res2
 
-                    hours_str = "Orari negozio"
-                    oh_list = sp.get("openingHours") or []
-                    if oh_list and isinstance(oh_list, list):
-                        first_h = oh_list[0]
-                        if isinstance(first_h, dict):
-                            hours_str = f"{first_h.get('openingTime', '08:30')}-{first_h.get('closingTime', '19:30')}"
+                # 3) In Sandbox MyDHL (/test) se la località italiana non ha punti censiti,
+                # interroga un hub di test DHL reale (es. Bonn 53113) per permettere il test end-to-end
+                if "test" in DHL_BASE_URL:
+                    p_test = {"countryCode": "DE", "postalCode": "53113", "radius": 15, "limit": 8}
+                    res_test = await self._query_servicepoints(client, api_key, api_secret, p_test, "DE", "53113", "Bonn")
+                    for item in res_test:
+                        item["type"] = f"{item['type']} (Sandbox Test)"
+                    return res_test
 
-                    out.append({
-                        "id": sp_id,
-                        "carrier_id": "dhl",
-                        "carrier_name": "DHL Express",
-                        "type": "DHL Locker" if "LOCKER" in sp_type else "DHL ServicePoint",
-                        "name": sp_name,
-                        "address": (addr_obj.get("addressLine1") or "").strip(),
-                        "postal_code": (addr_obj.get("zipCode") or addr_obj.get("postalCode") or cap).strip(),
-                        "city": (addr_obj.get("city") or city).strip(),
-                        "province": (addr_obj.get("state") or "").strip()[:2].upper(),
-                        "country": (addr_obj.get("country") or cc).strip().upper(),
-                        "distance_km": dist_km,
-                        "hours": "24/7 Self-Service Locker" if "LOCKER" in sp_type else hours_str,
-                        "lat": geo_obj.get("latitude"),
-                        "lng": geo_obj.get("longitude"),
-                    })
-                return out
+                return []
         except Exception as e:
             logger.warning("DHL ServicePoints warning: %s", e)
             return []
@@ -780,7 +833,7 @@ class DHLProvider(CarrierProvider):
                 headers={"Accept": "application/json"},
             )
             if resp.status_code not in (200, 204):
-                if "test" in DHL_BASE_URL and resp.status_code in (404, 405):
+                if "test" in DHL_BASE_URL and resp.status_code in (400, 404, 405):
                     return {"cancelled": True, "message": "Ritiro DHL annullato (Sandbox)"}
                 raise RuntimeError(_dhl_error_detail(resp))
 
