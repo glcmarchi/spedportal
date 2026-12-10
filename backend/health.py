@@ -206,7 +206,24 @@ async def deep_diagnostic_check(_=Depends(require_super_admin_health)):
             "latency_ms": round((time.time() - t0) * 1000, 2),
         }
 
-    # 6. Asset Bandierine Nazioni (FlagCDN)
+    # 6. Mappe Interattive & Tile Server (OpenStreetMap Tiles)
+    t0 = time.time()
+    try:
+        async with httpx.AsyncClient(timeout=4.0, headers={"User-Agent": "SpedPortal-Diagnostics/1.0"}) as client:
+            resp = await client.get("https://tile.openstreetmap.org/12/2149/1463.png")
+            results["maps_service"] = {
+                "status": "operational" if resp.status_code == 200 else "degraded",
+                "latency_ms": round((time.time() - t0) * 1000, 2),
+            }
+    except Exception as e:
+        logger.warning("Deep health Map Tiles error: %s", e)
+        results["maps_service"] = {
+            "status": "down",
+            "error": "Server mappe OpenStreetMap non raggiungibile",
+            "latency_ms": round((time.time() - t0) * 1000, 2),
+        }
+
+    # 7. Asset Bandierine Nazioni (FlagCDN)
     t0 = time.time()
     try:
         async with httpx.AsyncClient(timeout=3.0) as client:
@@ -223,7 +240,7 @@ async def deep_diagnostic_check(_=Depends(require_super_admin_health)):
             "latency_ms": round((time.time() - t0) * 1000, 2),
         }
 
-    # 7. Servizio Email (Resend)
+    # 8. Servizio Email (Resend)
     t0 = time.time()
     resend_api_key = os.getenv("RESEND_API_KEY", "")
     if not resend_api_key:
