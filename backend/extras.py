@@ -1,19 +1,23 @@
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from typing import List, Optional
+from typing import List, Optional, Dict, Any
 from datetime import datetime, timezone
-import io, csv, base64, os, re
+import io, csv, base64, os, re, logging
 import httpx
 import stripe
 from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
 from reportlab.lib.units import mm
 from reportlab.lib import colors as rl_colors
-from server import db, require_admin, require_approved, now_iso, new_id, tenant_filter
+from server import db, require_admin, require_approved, now_iso, new_id, tenant_filter, _get_shipment_carrier_values
 from carriers.fedex import validate_fedex_postal
+from carriers.base import get_provider
 
+logger = logging.getLogger("spedportal.extras")
 extra_router = APIRouter(prefix="/api")
+DEMO_MODE = os.environ.get("DEMO_MODE", "false").strip().lower() in ("1", "true", "yes")
+
 
 class AddressBookEntry(BaseModel):
     label: Optional[str] = ""
@@ -27,9 +31,11 @@ class AddressBookEntry(BaseModel):
     email: Optional[str] = ""
     phone: Optional[str] = ""
 
+
 @extra_router.get("/addressbook")
 async def list_addresses(user=Depends(require_approved)):
     return await db.addressbook.find(tenant_filter(user), {"_id": 0}).sort("company_name", 1).to_list(2000)
+
 
 @extra_router.post("/addressbook")
 async def create_address(entry: AddressBookEntry, user=Depends(require_approved)):
@@ -40,6 +46,7 @@ async def create_address(entry: AddressBookEntry, user=Depends(require_approved)
     await db.addressbook.insert_one(doc); doc.pop("_id", None)
     return doc
 
+
 @extra_router.put("/addressbook/{aid}")
 async def update_address(aid: str, entry: AddressBookEntry, user=Depends(require_approved)):
     data = entry.model_dump()
@@ -49,10 +56,12 @@ async def update_address(aid: str, entry: AddressBookEntry, user=Depends(require
     if r.matched_count == 0: raise HTTPException(404, "Non trovato")
     return {"ok": True}
 
+
 @extra_router.delete("/addressbook/{aid}")
 async def delete_address(aid: str, user=Depends(require_approved)):
     await db.addressbook.delete_one(tenant_filter(user, {"id": aid}))
     return {"ok": True}
+
 
 @extra_router.get("/addressbook/template")
 async def address_template(_=Depends(require_approved)):
@@ -61,6 +70,7 @@ async def address_template(_=Depends(require_approved)):
     w.writerow(["Sede Milano", "Acme SRL", "Via Roma 1", "20121", "Milano", "MI", "IT", "Mario Rossi", "mario@acme.it", "+39 02 12345"])
     return StreamingResponse(io.BytesIO(buf.getvalue().encode("utf-8-sig")), media_type="text/csv",
         headers={"Content-Disposition": "attachment; filename=rubrica_template.csv"})
+
 
 @extra_router.post("/addressbook/import")
 async def import_addresses(file: UploadFile = File(...), user=Depends(require_approved)):
@@ -81,12 +91,15 @@ async def import_addresses(file: UploadFile = File(...), user=Depends(require_ap
     if docs: await db.addressbook.insert_many(docs)
     return {"imported": len(docs)}
 
+
 class SavedParcel(BaseModel):
     name: str; length: float; width: float; height: float; weight: float; is_default: bool = False
+
 
 @extra_router.get("/parcels")
 async def list_parcels(user=Depends(require_approved)):
     return await db.saved_parcels.find(tenant_filter(user), {"_id": 0}).to_list(500)
+
 
 @extra_router.post("/parcels")
 async def create_parcel(p: SavedParcel, user=Depends(require_approved)):
@@ -96,6 +109,7 @@ async def create_parcel(p: SavedParcel, user=Depends(require_approved)):
     await db.saved_parcels.insert_one(doc); doc.pop("_id", None)
     return doc
 
+
 @extra_router.put("/parcels/{pid}")
 async def update_parcel(pid: str, p: SavedParcel, user=Depends(require_approved)):
     if p.is_default:
@@ -104,10 +118,12 @@ async def update_parcel(pid: str, p: SavedParcel, user=Depends(require_approved)
     if r.matched_count == 0: raise HTTPException(404, "Non trovato")
     return {"ok": True}
 
+
 @extra_router.delete("/parcels/{pid}")
 async def delete_parcel(pid: str, user=Depends(require_approved)):
     await db.saved_parcels.delete_one(tenant_filter(user, {"id": pid}))
     return {"ok": True}
+
 
 @extra_router.post("/support/tickets")
 async def create_ticket(subject: str = Form(...), category: str = Form(...), description: str = Form(...),
@@ -125,12 +141,15 @@ async def create_ticket(subject: str = Form(...), category: str = Form(...), des
     doc["attachments"] = [{k: v for k, v in a.items() if k != "data_b64"} for a in doc["attachments"]]
     return doc
 
+
 @extra_router.get("/support/tickets")
 async def list_tickets(user=Depends(require_approved)):
     return await db.support_tickets.find(tenant_filter(user), {"_id": 0, "attachments.data_b64": 0}).sort("created_at", -1).to_list(500)
 
+
 class BroadcastInput(BaseModel):
     title: str; body: str; visible_from: Optional[str] = None; target_user_ids: Optional[List[str]] = None
+
 
 @extra_router.post("/admin/broadcasts")
 async def create_broadcast(inp: BroadcastInput, admin=Depends(require_admin)):
@@ -139,10 +158,12 @@ async def create_broadcast(inp: BroadcastInput, admin=Depends(require_admin)):
     await db.broadcasts.insert_one(doc); doc.pop("_id", None)
     return doc
 
+
 @extra_router.get("/admin/broadcasts")
 async def list_broadcasts(admin=Depends(require_admin)):
     q = {} if admin.get("role") == "super_admin" else {"reseller_id": admin.get("reseller_id")}
     return await db.broadcasts.find(q, {"_id": 0}).sort("created_at", -1).to_list(500)
+
 
 @extra_router.get("/broadcasts")
 async def my_broadcasts(user=Depends(require_approved)):
@@ -155,31 +176,139 @@ async def my_broadcasts(user=Depends(require_approved)):
     for m in msgs: m["read"] = m["id"] in read_ids
     return msgs
 
+
 @extra_router.post("/broadcasts/{bid}/read")
 async def mark_broadcast_read(bid: str, user=Depends(require_approved)):
     await db.broadcast_reads.update_one({"user_id": user["id"], "broadcast_id": bid},
         {"$set": {"user_id": user["id"], "broadcast_id": bid, "read_at": now_iso()}}, upsert=True)
     return {"ok": True}
 
+
 class ManifestInput(BaseModel):
-    carrier_id: str; shipment_ids: List[str]
+    carrier_id: str
+    shipment_ids: List[str]
+
+
+@extra_router.get("/manifests/pending-summary")
+async def pending_manifests_summary(user=Depends(require_approved)):
+    """Restituisce il riepilogo delle spedizioni che richiedono chiusura borderò (GLS e BRT in conferma differita)."""
+    q = tenant_filter(
+        user,
+        {
+            "manifest_id": {"$exists": False},
+            "status": {"$in": ["created", "in_transit"]},
+            "$or": [
+                {"requires_manifest_close": True},
+                {"carrier_id": "gls"},
+            ],
+        },
+    )
+    ships = await db.shipments.find(
+        q,
+        {"_id": 0, "id": 1, "carrier_id": 1, "carrier_name": 1, "requires_manifest_close": 1},
+    ).to_list(1000)
+
+    by_carrier: Dict[str, Dict[str, Any]] = {}
+    for s in ships:
+        cid = s.get("carrier_id", "")
+        if cid not in by_carrier:
+            label = "BRT / DPD" if cid == "brt" else ("GLS Italy" if cid == "gls" else (s.get("carrier_name") or cid.upper()))
+            by_carrier[cid] = {"carrier_id": cid, "carrier_name": label, "count": 0}
+        by_carrier[cid]["count"] += 1
+
+    carriers_list = list(by_carrier.values())
+    total_pending = sum(c["count"] for c in carriers_list)
+    return {
+        "total_pending": total_pending,
+        "carriers": carriers_list,
+    }
+
 
 @extra_router.post("/manifests")
 async def create_manifest(inp: ManifestInput, user=Depends(require_approved)):
-    ships = await db.shipments.find({"id": {"$in": inp.shipment_ids}, "user_id": user["id"], "carrier_id": inp.carrier_id}, {"_id": 0}).to_list(1000)
-    if not ships: raise HTTPException(400, "Nessuna spedizione valida per questo corriere")
+    q = tenant_filter(
+        user,
+        {
+            "id": {"$in": inp.shipment_ids},
+            "carrier_id": inp.carrier_id,
+            "manifest_id": {"$exists": False},
+            "status": {"$nin": ["cancelled", "awaiting_payment", "failed", "dispatch_failed"]},
+        },
+    )
+    ships = await db.shipments.find(q, {"_id": 0, "label_pdf_base64": 0}).to_list(1000)
+    if not ships:
+        raise HTTPException(400, "Nessuna spedizione valida selezionata per questo corriere")
+
+    provider = get_provider(inp.carrier_id)
+    carrier_confirm_warnings: List[str] = []
+
+    if not DEMO_MODE and provider:
+        if inp.carrier_id == "brt" and hasattr(provider, "confirm_shipment"):
+            for s in ships:
+                if s.get("is_live") and s.get("requires_manifest_close") and s.get("numeric_sender_reference"):
+                    try:
+                        c_vals = await _get_shipment_carrier_values(s)
+                        await provider.confirm_shipment(
+                            account_number=s.get("carrier_code_used", ""),
+                            numeric_sender_reference=int(s["numeric_sender_reference"]),
+                            carrier_values=c_vals,
+                        )
+                    except Exception as e:
+                        logger.warning("BRT confirm_shipment manifest warning (%s): %s", s.get("tracking_number"), e)
+                        carrier_confirm_warnings.append(f"{s.get('tracking_number')}: {e}")
+
+        elif inp.carrier_id == "gls" and hasattr(provider, "close_work_day"):
+            try:
+                first_s = ships[0]
+                c_vals = await _get_shipment_carrier_values(first_s)
+                if c_vals:
+                    await provider.close_work_day(
+                        account_number=first_s.get("carrier_code_used", ""),
+                        carrier_values=c_vals,
+                        shipments=ships,
+                    )
+            except Exception as e:
+                logger.warning("GLS close_work_day manifest warning: %s", e)
+                carrier_confirm_warnings.append(str(e))
+
+    valid_ids = [s["id"] for s in ships]
     number = f"MAN-{datetime.now(timezone.utc).strftime('%Y%m%d')}-{new_id()[:6].upper()}"
-    doc = {"id": new_id(), "user_id": user["id"], "reseller_id": user.get("reseller_id"),
-           "carrier_id": inp.carrier_id, "carrier_name": ships[0]["carrier_name"], "number": number,
-           "shipment_ids": inp.shipment_ids, "total_parcels": sum(len(s["parcels"]) for s in ships),
-           "total_weight": round(sum(s["billed_weight"] for s in ships), 2), "created_at": now_iso()}
-    await db.manifests.insert_one(doc); doc.pop("_id", None)
-    await db.shipments.update_many({"id": {"$in": inp.shipment_ids}}, {"$set": {"manifest_id": doc["id"]}})
+    doc = {
+        "id": new_id(),
+        "user_id": user["id"],
+        "reseller_id": user.get("reseller_id"),
+        "carrier_id": inp.carrier_id,
+        "carrier_name": ships[0]["carrier_name"],
+        "number": number,
+        "shipment_ids": valid_ids,
+        "total_parcels": sum(len(s.get("parcels") or []) for s in ships),
+        "total_weight": round(sum(float(s.get("billed_weight") or 0) for s in ships), 2),
+        "warnings": carrier_confirm_warnings,
+        "created_at": now_iso(),
+    }
+    await db.manifests.insert_one(doc)
+    doc.pop("_id", None)
+
+    close_ev = {
+        "ts": now_iso(),
+        "code": "manifest_closed",
+        "label": f"Borderò / Manifest chiuso ({number})",
+        "location": "",
+    }
+    await db.shipments.update_many(
+        {"id": {"$in": valid_ids}},
+        {
+            "$set": {"manifest_id": doc["id"], "requires_manifest_close": False},
+            "$push": {"tracking_events": close_ev},
+        },
+    )
     return doc
+
 
 @extra_router.get("/manifests")
 async def list_manifests(user=Depends(require_approved)):
     return await db.manifests.find(tenant_filter(user), {"_id": 0}).sort("created_at", -1).to_list(500)
+
 
 @extra_router.get("/manifests/{mid}/pdf")
 async def manifest_pdf(mid: str, user=Depends(require_approved)):
@@ -207,6 +336,7 @@ async def manifest_pdf(mid: str, user=Depends(require_approved)):
     c.drawString(110 * mm, y, "Firma mittente: __________________________")
     c.showPage(); c.save(); buf.seek(0)
     return StreamingResponse(buf, media_type="application/pdf", headers={"Content-Disposition": f"attachment; filename={m['number']}.pdf"})
+
 
 IT_PROV_PREFIX = {
     "00": "RM", "01": "VT", "02": "RI", "03": "FR", "04": "LT", "05": "TR", "06": "PG",
@@ -237,6 +367,7 @@ IE_EIRCODE_AREAS = {
     "T12": ["Cork"], "T23": ["Cork"], "V94": ["Limerick"], "H91": ["Galway"], "X91": ["Waterford"],
 }
 
+
 def _it_province_from_cap(cap: str) -> str:
     if len(cap) < 5 or not cap.isdigit():
         return ""
@@ -252,6 +383,7 @@ def _it_province_from_cap(cap: str) -> str:
     if p3 == "899": return "VV"
     if p3 == "090": return "SU"
     return IT_PROV_PREFIX.get(cap[:2], "")
+
 
 async def _lookup_postal_cities(country: str, cap: str) -> dict:
     country = (country or "IT").upper().strip()
@@ -308,6 +440,7 @@ async def _lookup_postal_cities(country: str, cap: str) -> dict:
         "zippo_found": zippo_found,
     }
 
+
 @extra_router.get("/geo/lookup")
 async def geo_lookup(country: str = "IT", cap: str = ""):
     if not (cap or "").strip():
@@ -316,12 +449,14 @@ async def geo_lookup(country: str = "IT", cap: str = ""):
     res.pop("zippo_found", None)
     return res
 
+
 class GeoValidateAddressInput(BaseModel):
     country: str = "IT"
     postal_code: str = ""
     city: str = ""
     province: Optional[str] = ""
     address: str = ""
+
 
 @extra_router.post("/geo/validate-address")
 async def geo_validate_address(inp: GeoValidateAddressInput, _=Depends(require_approved)):
@@ -375,7 +510,6 @@ async def geo_validate_address(inp: GeoValidateAddressInput, _=Depends(require_a
                 )
                 hits = r.json() if r.status_code == 200 else []
                 if not hits:
-                    # Seconda ricerca ampia su CAP + Città per proporre la via corretta
                     r2 = await client.get(
                         "https://nominatim.openstreetmap.org/search",
                         params={
@@ -412,8 +546,10 @@ async def geo_validate_address(inp: GeoValidateAddressInput, _=Depends(require_a
 
     return {"ok": True, "severity": "ok", "message": "Indirizzo verificato"}
 
+
 class CustomTopUpInput(BaseModel):
     amount: float = Field(gt=0, le=100000); method: str; origin_url: str
+
 
 @extra_router.post("/wallet/topup-custom")
 async def custom_topup(inp: CustomTopUpInput, user=Depends(require_approved)):
