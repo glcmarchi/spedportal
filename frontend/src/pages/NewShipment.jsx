@@ -16,7 +16,7 @@ import { toast } from "sonner";
 import {
   ArrowLeft, ArrowRight, Package, Plus, X, Printer, CheckCircle,
   User, AddressBook, Question, UploadSimple, Warning, FloppyDisk, Eraser,
-  MagnifyingGlass, FileText, Cube, ShieldWarning, CreditCard, MapPin, Truck,
+  MagnifyingGlass, FileText, Cube, ShieldWarning, CreditCard, MapPin, Truck, Info,
 } from "@phosphor-icons/react";
 
 export const COUNTRIES = [
@@ -530,11 +530,13 @@ export default function NewShipment() {
             ? "GLS Italy"
             : q.carrier_id === "dhl"
               ? "DHL Express"
-              : q.carrier_id === "brt"
-                ? (q.service_type === "BRT_DPD_EUROPE" ? "DPD / BRT" : "BRT")
-                : q.carrier_name;
+              : q.carrier_id === "poste"
+                ? "Poste Italiane"
+                : q.carrier_id === "brt"
+                  ? (q.service_type === "BRT_DPD_EUROPE" ? "DPD / BRT" : "BRT")
+                  : q.carrier_name;
     setAddrCheck(null);
-    if (!pickupPoint && ["tnt", "ups", "gls", "dhl", "brt"].includes(q.carrier_id)) {
+    if (!pickupPoint && ["tnt", "ups", "gls", "dhl", "brt", "poste"].includes(q.carrier_id)) {
       setCheckingAddr(true);
       try {
         const r = await api.post("/shipments/validate-address", {
@@ -775,6 +777,8 @@ export default function NewShipment() {
   const renderQuoteCard = (q, i, isAlt = false) => {
     const key = getOptKey(q);
     const isSelected = chosen && getOptKey(chosen) === key;
+    const notesList = Array.isArray(q.surcharge_notes) ? q.surcharge_notes : [];
+
     return (
       <div
         key={key}
@@ -820,6 +824,21 @@ export default function NewShipment() {
             <div className="text-[10px] text-slate-400">IVA esclusa</div>
           </div>
         </div>
+
+        {/* Box informativo specifico per corriere sui servizi extra selezionati */}
+        {notesList.length > 0 && (
+          <div className="mt-3 pt-2.5 border-t border-slate-100 bg-sky-50/70 border border-sky-200 rounded-sm p-2.5 text-xs text-sky-950 space-y-1.5">
+            {notesList.map((note, nIdx) => (
+              <div key={nIdx} className="flex items-start gap-2">
+                <Info size={15} weight="fill" className="text-sky-600 shrink-0 mt-0.5" />
+                <div>
+                  <span className="font-bold">{note.title}:</span>{" "}
+                  <span className="text-sky-900">{note.description}</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
 
         {isResellerOrAdmin && q.reseller_base_freight !== undefined && (
           <div className={`mt-3 pt-3 border-t text-xs text-slate-600 px-3 py-2 rounded-sm ${isSelected ? "border-orange-200 bg-white/80" : "border-slate-100 bg-slate-50/70"}`}>
@@ -961,7 +980,7 @@ export default function NewShipment() {
                   <MapPin size={16} weight="fill" className={deliveryMode === "pickup_point" ? "text-orange-600" : "text-slate-500"} />
                   Punto di Ritiro / Locker / Fermo Deposito
                 </div>
-                <div className="text-xs text-slate-500 mt-0.5">Ritiro presso BRT Fermopoint, DPD Pickup, DHL ServicePoint, UPS Access Point, FedEx o GLS</div>
+                <div className="text-xs text-slate-500 mt-0.5">Ritiro presso Punto Poste / Locker, BRT Fermopoint, DPD Pickup, DHL, UPS, FedEx o GLS</div>
               </button>
             </div>
 
@@ -1388,7 +1407,7 @@ export default function NewShipment() {
                   <Checkbox checked={services.insurance} onCheckedChange={(v) => setServices({ ...services, insurance: !!v })} className="mt-1" />
                   <div className="flex-1">
                     <div className="font-semibold text-sm">Assicurazione Merce</div>
-                    <div className="text-xs text-slate-500">Copertura assicurativa sul valore dichiarato del contenuto.</div>
+                    <div className="text-xs text-slate-500">Copertura assicurativa sul valore dichiarato del contenuto (condizioni specifiche visibili nel preventivo).</div>
                     {services.insurance && (
                       <div className="mt-2 max-w-xs">
                         <Label className="label-caps">Valore assicurato (€)*</Label>
@@ -1404,7 +1423,7 @@ export default function NewShipment() {
                   <Checkbox checked={services.cod} onCheckedChange={(v) => setServices({ ...services, cod: !!v })} className="mt-1" />
                   <div className="flex-1">
                     <div className="font-semibold text-sm">Contrassegno (COD)</div>
-                    <div className="text-xs text-slate-500">Incasso alla consegna da parte del corriere.</div>
+                    <div className="text-xs text-slate-500">Incasso alla consegna da parte del corriere (limiti e modalità indicati per singolo vettore in preventivo).</div>
                     {services.cod && (
                       <div className="mt-2 max-w-xs">
                         <Label className="label-caps">Importo da incassare (€)*</Label>
@@ -1580,7 +1599,7 @@ export default function NewShipment() {
 
             {quotes.quotes.length === 0 && (quotes.alternative_quotes || []).length === 0 && (
               <div className="text-sm text-slate-500 bg-slate-50 border border-slate-200 rounded-sm p-6 text-center">
-                Nessun servizio disponibile per questa tratta al momento.
+                Nessun servizio disponibile per questa tratta o per le dimensioni/peso inseriti.
               </div>
             )}
 
