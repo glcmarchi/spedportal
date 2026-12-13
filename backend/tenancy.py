@@ -14,12 +14,20 @@ from carriers.gls import (
     empty_gls_rate_card,
     normalize_gls_rate_card,
     parse_gls_excel_rate_card,
+    default_gls_limits,
 )
 from carriers.brt import (
     default_brt_rate_card,
     empty_brt_rate_card,
     normalize_brt_rate_card,
     parse_brt_excel_rate_card,
+    default_brt_limits,
+)
+from carriers.poste import (
+    default_poste_rate_card,
+    empty_poste_rate_card,
+    normalize_poste_rate_card,
+    parse_poste_excel_rate_card,
 )
 
 mongo_url = os.environ.get('MONGO_URL', 'mongodb://localhost:27017')
@@ -42,11 +50,91 @@ ALL_CARRIERS = [
 VALID_CARRIER_IDS = {c["id"] for c in ALL_CARRIERS}
 VALID_SCOPES = ("italy_only", "both", "europe_only")
 
+ROUTE_KEYS = (
+    "domestic",
+    "europe_export",
+    "europe_import",
+    "europe_cross",
+    "world_export",
+    "world_import",
+    "world_cross",
+)
+
+# Direttrici tecnicamente supportate da ciascun vettore
+CARRIER_CAPABILITIES: Dict[str, Dict[str, bool]] = {
+    "gls": {
+        "domestic": True,
+        "europe_export": False,
+        "europe_import": False,
+        "europe_cross": False,
+        "world_export": False,
+        "world_import": False,
+        "world_cross": False,
+    },
+    "brt": {
+        "domestic": True,
+        "europe_export": True,
+        "europe_import": True,
+        "europe_cross": True,
+        "world_export": False,
+        "world_import": False,
+        "world_cross": False,
+    },
+    "poste": {
+        "domestic": True,
+        "europe_export": True,
+        "europe_import": False,
+        "europe_cross": False,
+        "world_export": True,
+        "world_import": False,
+        "world_cross": False,
+    },
+    "dhl": {
+        "domestic": True,
+        "europe_export": True,
+        "europe_import": True,
+        "europe_cross": True,
+        "world_export": True,
+        "world_import": True,
+        "world_cross": True,
+    },
+    "ups": {
+        "domestic": True,
+        "europe_export": True,
+        "europe_import": True,
+        "europe_cross": True,
+        "world_export": True,
+        "world_import": True,
+        "world_cross": True,
+    },
+    "tnt": {
+        "domestic": True,
+        "europe_export": True,
+        "europe_import": True,
+        "europe_cross": True,
+        "world_export": True,
+        "world_import": True,
+        "world_cross": True,
+    },
+}
+
+DEFAULT_POSTE_LIMITS = {
+    "max_parcel_weight_kg": 30.0,
+    "intl_max_parcel_weight_kg": 70.0,
+    "max_side_cm": 150.0,
+    "max_sum_sides_cm": 225.0,
+    "pudo_max_weight_kg": 15.0,
+    "pudo_max_dimensions_cm": "36x37x56",
+    "allow_multicollo_it": True,
+    "allow_multicollo_intl": False,
+}
+
 CARRIER_SCHEMAS: Dict[str, Dict[str, Any]] = {
     "brt": {
         "id": "brt",
         "name": "BRT / DPD",
         "domestic_only": False,
+        "capabilities": CARRIER_CAPABILITIES["brt"],
         "auth_type": "credentials",
         "fields": [
             {"key": "customer_code", "label": "Codice Cliente BRT", "type": "text", "required": True},
@@ -58,6 +146,7 @@ CARRIER_SCHEMAS: Dict[str, Dict[str, Any]] = {
         "id": "gls",
         "name": "GLS Italy",
         "domestic_only": True,
+        "capabilities": CARRIER_CAPABILITIES["gls"],
         "auth_type": "credentials",
         "fields": [
             {"key": "sede", "label": "Sede GLS (2 lettere)", "type": "text", "required": True},
@@ -70,6 +159,7 @@ CARRIER_SCHEMAS: Dict[str, Dict[str, Any]] = {
         "id": "dhl",
         "name": "DHL Express",
         "domestic_only": False,
+        "capabilities": CARRIER_CAPABILITIES["dhl"],
         "auth_type": "account_link",
         "auth_note": "Inserisci il codice cliente DHL Express (9 cifre) collegato alle credenziali MyDHL API (DHL_API_KEY / DHL_API_SECRET) impostate su Render.",
         "fields": [
@@ -80,6 +170,7 @@ CARRIER_SCHEMAS: Dict[str, Dict[str, Any]] = {
         "id": "ups",
         "name": "UPS",
         "domestic_only": False,
+        "capabilities": CARRIER_CAPABILITIES["ups"],
         "auth_type": "account_link",
         "auth_note": "Inserisci il codice cliente UPS (6 caratteri) associato al tuo profilo UPS Developer.",
         "fields": [
@@ -90,6 +181,7 @@ CARRIER_SCHEMAS: Dict[str, Dict[str, Any]] = {
         "id": "tnt",
         "name": "FedEx",
         "domestic_only": False,
+        "capabilities": CARRIER_CAPABILITIES["tnt"],
         "auth_type": "account_link",
         "auth_note": "Inserisci il numero conto FedEx (9 cifre) collegato alle credenziali OAuth su Render.",
         "fields": [
@@ -99,11 +191,12 @@ CARRIER_SCHEMAS: Dict[str, Dict[str, Any]] = {
     "poste": {
         "id": "poste",
         "name": "Poste Italiane",
-        "domestic_only": True,
+        "domestic_only": False,
+        "capabilities": CARRIER_CAPABILITIES["poste"],
         "auth_type": "credentials",
         "fields": [
-            {"key": "client_id", "label": "Client ID", "type": "text", "required": True},
-            {"key": "secret_key", "label": "Secret Key", "type": "password", "required": True},
+            {"key": "client_id", "label": "Client ID (PDB)", "type": "text", "required": True},
+            {"key": "secret_key", "label": "Secret ID (PDB)", "type": "password", "required": True},
             {"key": "cdc", "label": "Centro di Costo (CDC)", "type": "text", "required": True},
         ],
     },
@@ -135,6 +228,61 @@ DEFAULT_SURCHARGES = {
 }
 
 VALID_AUTO_PICKUP_MODES = ("manual", "external_sender", "always")
+
+
+def default_carrier_routes(cid: str, legacy_brt_scope: Optional[str] = None) -> Dict[str, bool]:
+    caps = CARRIER_CAPABILITIES.get(cid) or {k: False for k in ROUTE_KEYS}
+    out = {k: bool(caps.get(k, False)) for k in ROUTE_KEYS}
+    if cid == "brt" and legacy_brt_scope in VALID_SCOPES:
+        if legacy_brt_scope == "italy_only":
+            out["domestic"] = True
+            out["europe_export"] = False
+            out["europe_import"] = False
+            out["europe_cross"] = False
+        elif legacy_brt_scope == "europe_only":
+            out["domestic"] = False
+            out["europe_export"] = True
+            out["europe_import"] = True
+            out["europe_cross"] = True
+    return out
+
+
+def normalize_carrier_routes(
+    cid: str,
+    raw: Any,
+    legacy_brt_scope: Optional[str] = None,
+) -> Dict[str, bool]:
+    caps = CARRIER_CAPABILITIES.get(cid) or {k: False for k in ROUTE_KEYS}
+    if not isinstance(raw, dict):
+        return default_carrier_routes(cid, legacy_brt_scope)
+    return {
+        k: bool(raw.get(k, False)) and bool(caps.get(k, False))
+        for k in ROUTE_KEYS
+    }
+
+
+def intersect_carrier_routes(
+    cid: str,
+    parent_routes: Dict[str, bool],
+    child_routes: Optional[Dict[str, bool]],
+) -> Dict[str, bool]:
+    p = normalize_carrier_routes(cid, parent_routes)
+    if not isinstance(child_routes, dict):
+        return p
+    return {
+        k: bool(p.get(k, False)) and bool(child_routes.get(k, False))
+        for k in ROUTE_KEYS
+    }
+
+
+def routes_to_legacy_brt_scope(brt_routes: Dict[str, bool]) -> str:
+    has_it = bool(brt_routes.get("domestic"))
+    has_eu = any(brt_routes.get(k) for k in ("europe_export", "europe_import", "europe_cross"))
+    if has_it and has_eu:
+        return "both"
+    if has_eu and not has_it:
+        return "europe_only"
+    return "italy_only"
 
 
 def normalize_service_scope(raw: Optional[str], fallback: str = "both") -> str:
@@ -229,6 +377,10 @@ def _filter_allowed_carrier_fields(carrier_id: str, raw_vals: Dict[str, Any]) ->
         raw_sc = str((raw_vals or {}).get("service_scope") or "").strip().lower()
         if raw_sc in VALID_SCOPES:
             out["service_scope"] = raw_sc
+    if carrier_id == "poste":
+        raw_env = str((raw_vals or {}).get("environment") or "").strip().lower()
+        if raw_env in ("collaudo", "production", "prod"):
+            out["environment"] = "production" if raw_env in ("production", "prod") else "collaudo"
     return out
 
 
@@ -241,8 +393,10 @@ def _extract_primary_carrier_code(carrier_id: str, vals: Dict[str, Any]) -> str:
         return str(vals.get("contract_code") or vals.get("customer_code") or "")
     if carrier_id == "brt" and vals.get("customer_code"):
         return str(vals["customer_code"])
+    if carrier_id == "poste":
+        return str(vals.get("cdc") or vals.get("client_id") or "")
     for k, v in vals.items():
-        if k not in ("autoconfirm", "service_scope") and v:
+        if k not in ("autoconfirm", "service_scope", "environment") and v:
             return str(v)
     return ""
 
@@ -279,6 +433,7 @@ class CreateResellerInput(BaseModel):
     fee_on_admin_codes: float = 0.50
     carrier_policies: Dict[str, str] = {}
     carrier_scopes: Dict[str, str] = {}
+    carrier_routes: Dict[str, Dict[str, bool]] = {}
     admin_carrier_markups: Dict[str, Any] = {}
     features: Dict[str, bool] = {}
     enabled_surcharges: Dict[str, bool] = {}
@@ -301,6 +456,7 @@ class UpdateResellerInput(BaseModel):
     fee_on_admin_codes: Optional[float] = None
     carrier_policies: Optional[Dict[str, str]] = None
     carrier_scopes: Optional[Dict[str, str]] = None
+    carrier_routes: Optional[Dict[str, Dict[str, bool]]] = None
     admin_carrier_markups: Optional[Dict[str, Any]] = None
     features: Optional[Dict[str, bool]] = None
     enabled_surcharges: Optional[Dict[str, bool]] = None
@@ -343,9 +499,22 @@ def _enrich_reseller_doc(r: Dict[str, Any]) -> Dict[str, Any]:
     raw_pol = r.get("carrier_policies") or {}
     r["carrier_policies"] = {c["id"]: _normalize_policy(raw_pol.get(c["id"])) for c in ALL_CARRIERS}
     raw_scopes = r.get("carrier_scopes") or {}
+    legacy_brt = normalize_service_scope(raw_scopes.get("brt"), "both")
+
+    raw_routes = r.get("carrier_routes") or {}
+    norm_routes: Dict[str, Dict[str, bool]] = {}
+    for c in ALL_CARRIERS:
+        cid = c["id"]
+        norm_routes[cid] = normalize_carrier_routes(
+            cid,
+            raw_routes.get(cid),
+            legacy_brt_scope=legacy_brt if cid == "brt" else None,
+        )
+    r["carrier_routes"] = norm_routes
     r["carrier_scopes"] = {
-        "brt": normalize_service_scope(raw_scopes.get("brt"), "both"),
+        "brt": routes_to_legacy_brt_scope(norm_routes["brt"]),
     }
+
     raw_mk = r.get("admin_carrier_markups") or {}
     r["admin_carrier_markups"] = {
         k: normalize_markup_rule(v, 0.0, 0.0)
@@ -369,7 +538,17 @@ def _default_rate_card_for(cid: str):
         return default_gls_rate_card()
     if cid == "brt":
         return default_brt_rate_card()
+    if cid == "poste":
+        return default_poste_rate_card()
     return None
+
+
+def _default_values_for(cid: str) -> Dict[str, Any]:
+    if cid == "brt":
+        return {"autoconfirm": False, "service_scope": "both"}
+    if cid == "poste":
+        return {"environment": "collaudo"}
+    return {}
 
 
 async def _ensure_master_carriers_doc() -> Dict[str, Any]:
@@ -379,7 +558,7 @@ async def _ensure_master_carriers_doc() -> Dict[str, Any]:
             "id": "master_carriers",
             "carriers": {
                 c["id"]: {
-                    "values": {"autoconfirm": False, "service_scope": "both"} if c["id"] == "brt" else {},
+                    "values": _default_values_for(c["id"]),
                     "status": "unconfigured",
                     "primary_code": "",
                     "default_markup_percent": 15.0,
@@ -398,7 +577,7 @@ async def _ensure_master_carriers_doc() -> Dict[str, Any]:
             cid = c["id"]
             if cid not in carriers:
                 carriers[cid] = {
-                    "values": {"autoconfirm": False, "service_scope": "both"} if cid == "brt" else {},
+                    "values": _default_values_for(cid),
                     "status": "unconfigured",
                     "primary_code": "",
                     "default_markup_percent": 15.0,
@@ -412,6 +591,8 @@ async def _ensure_master_carriers_doc() -> Dict[str, Any]:
                 if cid == "brt":
                     cleaned_vals.setdefault("autoconfirm", False)
                     cleaned_vals.setdefault("service_scope", "both")
+                elif cid == "poste":
+                    cleaned_vals.setdefault("environment", "collaudo")
                 if cleaned_vals != (entry.get("values") or {}):
                     entry["values"] = cleaned_vals
                     entry["primary_code"] = _extract_primary_carrier_code(cid, cleaned_vals)
@@ -420,7 +601,7 @@ async def _ensure_master_carriers_doc() -> Dict[str, Any]:
                     flat_v = float(entry.get("default_markup_percent", 15.0))
                     entry["default_markup_rule"] = normalize_markup_rule(flat_v, flat_v, 0.0)
                     changed = True
-                if cid in ("gls", "brt") and not entry.get("rate_card"):
+                if cid in ("gls", "brt", "poste") and not entry.get("rate_card"):
                     entry["rate_card"] = _default_rate_card_for(cid)
                     changed = True
         if changed:
@@ -440,11 +621,15 @@ async def get_master_carriers(_=Depends(require_super)):
         if cid == "brt":
             entry["values"].setdefault("autoconfirm", False)
             entry["values"].setdefault("service_scope", "both")
+        elif cid == "poste":
+            entry["values"].setdefault("environment", "collaudo")
         entry["primary_code"] = _extract_primary_carrier_code(cid, entry["values"])
         if cid == "gls":
             entry["rate_card"] = normalize_gls_rate_card(entry.get("rate_card"), use_empty_fallback=False)
         elif cid == "brt":
             entry["rate_card"] = normalize_brt_rate_card(entry.get("rate_card"), use_empty_fallback=False)
+        elif cid == "poste":
+            entry["rate_card"] = normalize_poste_rate_card(entry.get("rate_card"), use_empty_fallback=False)
         carriers_out[cid] = entry
     return {
         "schemas": CARRIER_SCHEMAS,
@@ -467,6 +652,8 @@ async def save_master_carrier(carrier_id: str, inp: CarrierCredInput, _=Depends(
     if carrier_id == "brt":
         merged_vals.setdefault("autoconfirm", False)
         merged_vals.setdefault("service_scope", "both")
+    elif carrier_id == "poste":
+        merged_vals.setdefault("environment", "collaudo")
 
     if not _has_real_carrier_credentials(carrier_id, merged_vals) and inp.rate_card is None:
         raise HTTPException(400, "Inserisci almeno un codice contratto / credenziale")
@@ -496,6 +683,9 @@ async def save_master_carrier(carrier_id: str, inp: CarrierCredInput, _=Depends(
     elif carrier_id == "brt":
         raw_rc = inp.rate_card if inp.rate_card is not None else prev_entry.get("rate_card")
         payload["rate_card"] = normalize_brt_rate_card(raw_rc, use_empty_fallback=False)
+    elif carrier_id == "poste":
+        raw_rc = inp.rate_card if inp.rate_card is not None else prev_entry.get("rate_card")
+        payload["rate_card"] = normalize_poste_rate_card(raw_rc, use_empty_fallback=False)
 
     await db.system_settings.update_one(
         {"id": "master_carriers"},
@@ -583,6 +773,34 @@ async def upload_master_brt_rate_card(file: UploadFile = File(...), _=Depends(re
     return {"ok": True, "rate_card": parsed_rc}
 
 
+@super_router.put("/master-carriers/poste/rate-card")
+async def save_master_poste_rate_card_endpoint(inp: RateCardInput, _=Depends(require_super)):
+    await _ensure_master_carriers_doc()
+    norm_rc = normalize_poste_rate_card(inp.rate_card, use_empty_fallback=False)
+    await db.system_settings.update_one(
+        {"id": "master_carriers"},
+        {"$set": {"carriers.poste.rate_card": norm_rc}},
+    )
+    return {"ok": True, "rate_card": norm_rc}
+
+
+@super_router.post("/master-carriers/poste/import-xlsx")
+@super_router.post("/master-carriers/poste/upload-rate-card")
+async def upload_master_poste_rate_card(file: UploadFile = File(...), _=Depends(require_super)):
+    content = await file.read()
+    try:
+        parsed_rc = parse_poste_excel_rate_card(content)
+    except Exception as e:
+        raise HTTPException(400, f"Impossibile leggere il file Excel Poste: {e}")
+
+    await _ensure_master_carriers_doc()
+    await db.system_settings.update_one(
+        {"id": "master_carriers"},
+        {"$set": {"carriers.poste.rate_card": parsed_rc}},
+    )
+    return {"ok": True, "rate_card": parsed_rc}
+
+
 @super_router.delete("/master-carriers/{carrier_id}")
 async def clear_master_carrier(carrier_id: str, _=Depends(require_super)):
     if carrier_id not in VALID_CARRIER_IDS:
@@ -591,7 +809,7 @@ async def clear_master_carrier(carrier_id: str, _=Depends(require_super)):
     await db.system_settings.update_one(
         {"id": "master_carriers"},
         {"$set": {f"carriers.{carrier_id}": {
-            "values": {"autoconfirm": False, "service_scope": "both"} if carrier_id == "brt" else {},
+            "values": _default_values_for(carrier_id),
             "status": "unconfigured",
             "primary_code": "",
             "default_markup_percent": 15.0,
@@ -634,7 +852,18 @@ async def create_reseller(inp: CreateResellerInput, _=Depends(require_super)):
         raise HTTPException(400, "Questa email amministratore è già registrata in questo ambiente")
     plan_info = PLANS.get(inp.plan, PLANS["basic"])
     policies = {c["id"]: _normalize_policy(inp.carrier_policies.get(c["id"])) for c in ALL_CARRIERS}
-    scopes = {"brt": normalize_service_scope((inp.carrier_scopes or {}).get("brt"), "both")}
+    legacy_brt = normalize_service_scope((inp.carrier_scopes or {}).get("brt"), "both")
+
+    routes_map: Dict[str, Dict[str, bool]] = {}
+    for c in ALL_CARRIERS:
+        cid = c["id"]
+        routes_map[cid] = normalize_carrier_routes(
+            cid,
+            (inp.carrier_routes or {}).get(cid),
+            legacy_brt_scope=legacy_brt if cid == "brt" else None,
+        )
+    scopes = {"brt": routes_to_legacy_brt_scope(routes_map["brt"])}
+
     clean_admin_mk = {
         k: normalize_markup_rule(v, 0.0, 0.0)
         for k, v in (inp.admin_carrier_markups or {}).items()
@@ -667,6 +896,7 @@ async def create_reseller(inp: CreateResellerInput, _=Depends(require_super)):
         "credit_balance": 0.0,
         "carrier_policies": policies,
         "carrier_scopes": scopes,
+        "carrier_routes": routes_map,
         "admin_carrier_markups": clean_admin_mk,
         "carrier_credentials": {},
         "features": features,
@@ -725,11 +955,26 @@ async def update_reseller(rid: str, inp: UpdateResellerInput, _=Depends(require_
         for k, v in upd["carrier_policies"].items():
             merged_pol[k] = _normalize_policy(v)
         upd["carrier_policies"] = merged_pol
-    if "carrier_scopes" in upd and upd["carrier_scopes"] is not None:
+
+    if "carrier_routes" in upd and upd["carrier_routes"] is not None:
+        enriched_cur = _enrich_reseller_doc(dict(cur))
+        merged_routes = dict(enriched_cur.get("carrier_routes") or {})
+        for cid, r_obj in upd["carrier_routes"].items():
+            if cid in VALID_CARRIER_IDS:
+                merged_routes[cid] = normalize_carrier_routes(cid, r_obj)
+        upd["carrier_routes"] = merged_routes
+        upd["carrier_scopes"] = {"brt": routes_to_legacy_brt_scope(merged_routes.get("brt", {}))}
+    elif "carrier_scopes" in upd and upd["carrier_scopes"] is not None:
         merged_sc = dict(cur.get("carrier_scopes") or {})
         for k, v in upd["carrier_scopes"].items():
             merged_sc[k] = normalize_service_scope(v, "both")
         upd["carrier_scopes"] = merged_sc
+        if "brt" in merged_sc:
+            enriched_cur = _enrich_reseller_doc(dict(cur))
+            merged_routes = dict(enriched_cur.get("carrier_routes") or {})
+            merged_routes["brt"] = default_carrier_routes("brt", merged_sc["brt"])
+            upd["carrier_routes"] = merged_routes
+
     if "admin_carrier_markups" in upd and upd["admin_carrier_markups"] is not None:
         merged_mk = dict(cur.get("admin_carrier_markups") or {})
         for k, v in upd["admin_carrier_markups"].items():
@@ -1143,29 +1388,49 @@ async def update_reseller_profile(inp: ResellerProfileInput, user=Depends(requir
     return {"ok": True}
 
 
+def _extract_limits_summary(master_doc: Dict[str, Any]) -> Dict[str, Any]:
+    m_carriers = (master_doc or {}).get("carriers") or {}
+    gls_rc = normalize_gls_rate_card((m_carriers.get("gls") or {}).get("rate_card"), use_empty_fallback=False)
+    brt_rc = normalize_brt_rate_card((m_carriers.get("brt") or {}).get("rate_card"), use_empty_fallback=False)
+    poste_rc = normalize_poste_rate_card((m_carriers.get("poste") or {}).get("rate_card"), use_empty_fallback=False)
+    return {
+        "gls": gls_rc.get("limits") or default_gls_limits(),
+        "brt": brt_rc.get("limits") or default_brt_limits(),
+        "poste": poste_rc.get("limits") or DEFAULT_POSTE_LIMITS,
+        "dhl": {"note": "Limiti standard DHL Express (max 70 kg/collo, 300 cm)"},
+        "ups": {"note": "Limiti standard UPS (max 70 kg/collo, 274 cm lato lungo)"},
+        "tnt": {"note": "Limiti standard FedEx Express/Economy (max 68 kg/collo)"},
+    }
+
+
 @reseller_router.get("/carriers")
 async def get_reseller_carriers(user=Depends(require_admin)):
     rid = user.get("reseller_id")
+    master_doc = await _ensure_master_carriers_doc()
+    limits_map = _extract_limits_summary(master_doc)
+
     if not rid:
-        master_doc = await _ensure_master_carriers_doc()
         m_brt_scope = normalize_service_scope(
             (((master_doc.get("carriers") or {}).get("brt") or {}).get("values") or {}).get("service_scope"),
             "both",
         )
+        all_routes = {c["id"]: default_carrier_routes(c["id"], m_brt_scope if c["id"] == "brt" else None) for c in ALL_CARRIERS}
         return {
             "schemas": CARRIER_SCHEMAS,
             "catalog": visible_carriers_catalog(),
             "policies": {},
             "carrier_scopes": {"brt": m_brt_scope},
+            "carrier_routes": all_routes,
+            "carrier_limits": limits_map,
             "credentials": {},
         }
 
     res = await db.resellers.find_one({"id": rid}, {"_id": 0})
+    _enrich_reseller_doc(res)
     policies = res.get("carrier_policies") or {}
-    res_scopes = res.get("carrier_scopes") or {}
+    res_routes = res.get("carrier_routes") or {}
     creds = dict(res.get("carrier_credentials") or {})
 
-    master_doc = await _ensure_master_carriers_doc()
     master_brt_scope = normalize_service_scope(
         (((master_doc.get("carriers") or {}).get("brt") or {}).get("values") or {}).get("service_scope"),
         "both",
@@ -1178,19 +1443,31 @@ async def get_reseller_carriers(user=Depends(require_admin)):
             if cid == "brt":
                 e_copy["values"].setdefault("autoconfirm", False)
                 e_copy["values"].setdefault("service_scope", "both")
+            elif cid == "poste":
+                e_copy["values"].setdefault("environment", "collaudo")
             e_copy["primary_code"] = _extract_primary_carrier_code(cid, e_copy["values"])
             if cid == "gls":
                 e_copy["rate_card"] = normalize_gls_rate_card(e_copy.get("rate_card"), use_empty_fallback=True)
             elif cid == "brt":
                 e_copy["rate_card"] = normalize_brt_rate_card(e_copy.get("rate_card"), use_empty_fallback=True)
+            elif cid == "poste":
+                e_copy["rate_card"] = normalize_poste_rate_card(e_copy.get("rate_card"), use_empty_fallback=True)
             creds[cid] = e_copy
 
-    brt_pol = _normalize_policy(policies.get("brt"))
-    if brt_pol == "reseller_only":
-        own_brt_scope = normalize_service_scope(((creds.get("brt") or {}).get("values") or {}).get("service_scope"), "both")
-        effective_brt_scope = intersect_service_scopes(own_brt_scope, res_scopes.get("brt"))
-    else:
-        effective_brt_scope = intersect_service_scopes(master_brt_scope, res_scopes.get("brt"))
+    effective_routes: Dict[str, Dict[str, bool]] = {}
+    for c in ALL_CARRIERS:
+        cid = c["id"]
+        pol = _normalize_policy(policies.get(cid))
+        r_rt = normalize_carrier_routes(cid, res_routes.get(cid))
+        if cid == "brt":
+            if pol == "reseller_only":
+                own_sc = normalize_service_scope(((creds.get("brt") or {}).get("values") or {}).get("service_scope"), "both")
+                r_rt = intersect_carrier_routes("brt", default_carrier_routes("brt", own_sc), r_rt)
+            else:
+                r_rt = intersect_carrier_routes("brt", default_carrier_routes("brt", master_brt_scope), r_rt)
+        effective_routes[cid] = r_rt
+
+    effective_brt_scope = routes_to_legacy_brt_scope(effective_routes.get("brt", {}))
 
     catalog = visible_carriers_catalog()
     pol_map = {c["id"]: _normalize_policy(policies.get(c["id"])) for c in catalog}
@@ -1206,6 +1483,8 @@ async def get_reseller_carriers(user=Depends(require_admin)):
         "carriers": carriers_list,
         "policies": pol_map,
         "carrier_scopes": {"brt": effective_brt_scope},
+        "carrier_routes": effective_routes,
+        "carrier_limits": limits_map,
         "credentials": creds,
         "fee_on_admin_codes": res.get("fee_on_admin_codes", 0.50),
         "per_shipment_fee": res.get("per_shipment_fee", 0.25),
@@ -1230,6 +1509,8 @@ async def save_reseller_carrier(carrier_id: str, inp: CarrierCredInput, user=Dep
     if carrier_id == "brt":
         merged_vals.setdefault("autoconfirm", False)
         merged_vals.setdefault("service_scope", "both")
+    elif carrier_id == "poste":
+        merged_vals.setdefault("environment", "collaudo")
 
     if not _has_real_carrier_credentials(carrier_id, merged_vals) and inp.rate_card is None:
         raise HTTPException(400, "Inserisci almeno un codice contratto / credenziale")
@@ -1248,6 +1529,9 @@ async def save_reseller_carrier(carrier_id: str, inp: CarrierCredInput, user=Dep
     elif carrier_id == "brt":
         raw_rc = inp.rate_card if inp.rate_card is not None else prev_entry.get("rate_card")
         payload["rate_card"] = normalize_brt_rate_card(raw_rc, use_empty_fallback=True)
+    elif carrier_id == "poste":
+        raw_rc = inp.rate_card if inp.rate_card is not None else prev_entry.get("rate_card")
+        payload["rate_card"] = normalize_poste_rate_card(raw_rc, use_empty_fallback=True)
 
     await db.resellers.update_one(
         {"id": rid},
@@ -1302,6 +1586,29 @@ async def upload_reseller_brt_rate_card(file: UploadFile = File(...), user=Depen
     return {"ok": True, "rate_card": parsed_rc}
 
 
+@reseller_router.post("/carriers/poste/upload-rate-card")
+async def upload_reseller_poste_rate_card(file: UploadFile = File(...), user=Depends(require_admin)):
+    rid = user.get("reseller_id")
+    if not rid:
+        raise HTTPException(400, "Reseller non associato")
+    res = await db.resellers.find_one({"id": rid})
+    pol = _normalize_policy((res.get("carrier_policies") or {}).get("poste"))
+    if pol != "reseller_only":
+        raise HTTPException(403, "Poste Italiane non è configurato in modalità 'Codici Propri Reseller'")
+
+    content = await file.read()
+    try:
+        parsed_rc = parse_poste_excel_rate_card(content)
+    except Exception as e:
+        raise HTTPException(400, f"Impossibile leggere il file Excel Poste: {e}")
+
+    await db.resellers.update_one(
+        {"id": rid},
+        {"$set": {"carrier_credentials.poste.rate_card": parsed_rc}},
+    )
+    return {"ok": True, "rate_card": parsed_rc}
+
+
 @reseller_router.delete("/carriers/{carrier_id}")
 async def delete_reseller_carrier(carrier_id: str, user=Depends(require_admin)):
     rid = user.get("reseller_id")
@@ -1320,6 +1627,7 @@ async def bootstrap_multitenant():
         return
 
     demo_policies = {c["id"]: "admin_only" for c in ALL_CARRIERS}
+    demo_routes = {c["id"]: default_carrier_routes(c["id"]) for c in ALL_CARRIERS}
     demo_features = dict(DEFAULT_FEATURES)
     demo_surcharges = dict(DEFAULT_SURCHARGES)
 
@@ -1346,6 +1654,7 @@ async def bootstrap_multitenant():
             "credit_balance": 0.0,
             "carrier_policies": demo_policies,
             "carrier_scopes": {"brt": "both"},
+            "carrier_routes": demo_routes,
             "admin_carrier_markups": {},
             "carrier_credentials": {},
             "features": demo_features,
@@ -1388,6 +1697,7 @@ async def bootstrap_multitenant():
                 "billing_type": "postpaid",
                 "carrier_policies": demo_policies,
                 "carrier_scopes": {"brt": "both"},
+                "carrier_routes": demo_routes,
                 "features": demo_features,
                 "enabled_surcharges": demo_surcharges,
                 "allow_ddp": True,
