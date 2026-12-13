@@ -76,6 +76,32 @@ DEFAULT_REMOTE_AREA_CAPS = [
 ]
 
 
+def default_gls_limits() -> Dict[str, Any]:
+    return {
+        "max_parcel_weight_kg": 70.0,
+        "max_shipment_weight_kg": 500.0,
+        "max_side_cm": 200.0,
+        "max_sum_sides_cm": 300.0,
+        "allow_multicollo": True,
+    }
+
+
+def normalize_gls_limits(raw: Any) -> Dict[str, Any]:
+    base = default_gls_limits()
+    if not isinstance(raw, dict):
+        return base
+    out = dict(base)
+    for k in ("max_parcel_weight_kg", "max_shipment_weight_kg", "max_side_cm", "max_sum_sides_cm"):
+        if k in raw and raw[k] is not None:
+            try:
+                out[k] = round(max(1.0, float(raw[k])), 1)
+            except Exception:
+                pass
+    if "allow_multicollo" in raw:
+        out["allow_multicollo"] = bool(raw["allow_multicollo"])
+    return out
+
+
 def default_gls_rate_card() -> Dict[str, Any]:
     """Listino precompilato per il Super Admin (codice Master)."""
     return {
@@ -98,12 +124,14 @@ def default_gls_rate_card() -> Dict[str, Any]:
         "sardinia_first_tier_override": 3.50,
         "remote_area_fixed": 0.0,
         "remote_area_caps": list(DEFAULT_REMOTE_AREA_CAPS),
+        "oversize_fixed": 5.00,
         "insurance_min": 0.0,
         "insurance_percent": 0.0,
         "residential_fixed": 0.0,
         "saturday_fixed": 0.0,
         "neutral_fixed": 0.0,
         "pickup_fixed": 0.0,
+        "limits": default_gls_limits(),
     }
 
 
@@ -122,12 +150,14 @@ def empty_gls_rate_card() -> Dict[str, Any]:
         "sardinia_first_tier_override": None,
         "remote_area_fixed": 0.0,
         "remote_area_caps": list(DEFAULT_REMOTE_AREA_CAPS),
+        "oversize_fixed": 0.0,
         "insurance_min": 0.0,
         "insurance_percent": 0.0,
         "residential_fixed": 0.0,
         "saturday_fixed": 0.0,
         "neutral_fixed": 0.0,
         "pickup_fixed": 0.0,
+        "limits": default_gls_limits(),
     }
 
 
@@ -191,12 +221,14 @@ def normalize_gls_rate_card(raw: Optional[Dict[str, Any]], use_empty_fallback: b
         "sardinia_first_tier_override": sard_val,
         "remote_area_fixed": round(max(0.0, float(raw.get("remote_area_fixed", 0.0) or 0.0)), 2),
         "remote_area_caps": _normalize_caps_list(raw.get("remote_area_caps")),
+        "oversize_fixed": round(max(0.0, float(raw.get("oversize_fixed", base["oversize_fixed"]) or 0.0)), 2),
         "insurance_min": round(max(0.0, float(raw.get("insurance_min", 0.0) or 0.0)), 2),
         "insurance_percent": round(max(0.0, float(raw.get("insurance_percent", 0.0) or 0.0)), 2),
         "residential_fixed": round(max(0.0, float(raw.get("residential_fixed", 0.0) or 0.0)), 2),
         "saturday_fixed": round(max(0.0, float(raw.get("saturday_fixed", 0.0) or 0.0)), 2),
         "neutral_fixed": round(max(0.0, float(raw.get("neutral_fixed", 0.0) or 0.0)), 2),
         "pickup_fixed": round(max(0.0, float(raw.get("pickup_fixed", 0.0) or 0.0)), 2),
+        "limits": normalize_gls_limits(raw.get("limits")),
     }
 
 
@@ -257,6 +289,11 @@ def parse_gls_excel_rate_card(file_bytes: bytes) -> Dict[str, Any]:
                     card["remote_area_fixed"] = round(float(str(next_val).replace("€", "").replace(",", ".").strip()), 2)
                 except Exception:
                     pass
+            elif ("fuori misura" in s_low or "voluminos" in s_low or "oversize" in s_low) and next_val is not None:
+                try:
+                    card["oversize_fixed"] = round(float(str(next_val).replace("€", "").replace(",", ".").strip()), 2)
+                except Exception:
+                    pass
             elif ("ritiro" in s_low or "presa" in s_low or "pickup" in s_low) and next_val is not None:
                 try:
                     card["pickup_fixed"] = round(float(str(next_val).replace("€", "").replace(",", ".").strip()), 2)
@@ -301,6 +338,63 @@ def _detect_italian_island_zone(postal_code: str, province: str) -> Tuple[str, s
     return "TERRAFERMA", "Italia Terraferma"
 
 
+def check_gls_technical_feasibility(parcels: List[Dict[str, Any]], limits: Dict[str, Any]) -> bool:
+    lim = normalize_gls_limits(limits)
+    if not lim["allow_multicollo"] and len(parcels) > 1:
+        return False
+    tot_w = sum(max(0.1, float(p.get("weight", 0.1))) for p in parcels)
+    if tot_w > lim["max_shipment_weight_kg"]:
+        return False
+    for p in parcels:
+        w = float(p.get("weight", 0))
+        l_s = float(p.get("length", 0))
+        w_s = float(p.get("width", 0))
+        h_s = float(p.get("height", 0))
+        if w > lim["max_parcel_weight_kg"]:
+            return False
+        if max(l_s, w_s, h_s) > lim["max_side_cm"]:
+            return False
+        if (l_s + w_s + h_s) > lim["max_sum_sides_cm"]:
+            return False
+    return True
+
+
+def _build_gls_surcharge_notes(
+    insured_value: float,
+    cod_amount: float,
+    saturday_delivery: bool,
+    neutral_delivery: bool,
+) -> List[Dict[str, str]]:
+    notes: List[Dict[str, str]] = []
+    if insured_value > 0:
+        notes.append({
+            "title": "Assicurazione All-Risk GLS Italy",
+            "description": (
+                "Copertura assicurativa sul valore documentato della merce (fattura o documento fiscale). "
+                "Eventuali riserve devono essere apposte al momento della firma alla consegna."
+            ),
+        })
+    if cod_amount > 0:
+        notes.append({
+            "title": "Contrassegno GLS Italy (COD)",
+            "description": (
+                "Incasso alla consegna in contanti entro i limiti di legge (€ 4.999,99) oppure tramite "
+                "assegno bancario/circolare intestato al mittente."
+            ),
+        })
+    if saturday_delivery:
+        notes.append({
+            "title": "Servizio Sabato GLS (Sprinter 16)",
+            "description": "Consegna nella giornata di sabato presso le località servite dalle sedi GLS abilitate.",
+        })
+    if neutral_delivery:
+        notes.append({
+            "title": "Consegna Neutra GLS",
+            "description": "Spedizione in porto franco senza indicazione dei riferimenti commerciali sul documento di trasporto.",
+        })
+    return notes
+
+
 def calculate_gls_cost_from_rate_card(
     rate_card: Optional[Dict[str, Any]],
     recipient: Dict[str, Any],
@@ -316,6 +410,8 @@ def calculate_gls_cost_from_rate_card(
         return {"carrier_cost": 0.0}
 
     card = normalize_gls_rate_card(rate_card, use_empty_fallback=True)
+    if not check_gls_technical_feasibility(parcels, card["limits"]):
+        return {"carrier_cost": 0.0}
     if not any(float(t.get("base_cost") or 0) > 0 for t in card["tiers"]):
         return {"carrier_cost": 0.0}
 
@@ -377,6 +473,19 @@ def calculate_gls_cost_from_rate_card(
             "type": "REMOTE_AREA",
             "label": f"Supplemento Località Disagiata ({rec_cap})" if is_remote_cap else "Supplemento Località Disagiata",
             "amount": round(card["remote_area_fixed"], 2),
+        })
+
+    # Fuori Misura / Collo Pesante (lato > 120 cm o collo > 35 kg)
+    is_oversize = any(
+        float(p.get("weight", 0)) > 35.0
+        or max(float(p.get("length", 0)), float(p.get("width", 0)), float(p.get("height", 0))) > 120.0
+        for p in parcels
+    )
+    if is_oversize and card["oversize_fixed"] > 0:
+        surcharge_items.append({
+            "type": "OVERSIZE",
+            "label": "Supplemento Fuori Misura / Non Sovrapponibile",
+            "amount": round(card["oversize_fixed"], 2),
         })
 
     if card["fuel_percent"] > 0:
@@ -442,6 +551,7 @@ def calculate_gls_cost_from_rate_card(
         "base_charge": base_freight,
         "surcharges": surcharges_total,
         "surcharge_list": surcharge_items,
+        "surcharge_notes": _build_gls_surcharge_notes(insured_value, cod_amount, saturday_delivery, neutral_delivery),
         "carrier_cost": total_cost,
         "zone_label": zone_label,
         "transit_days": 2 if (island_zone != "TERRAFERMA" or is_remote_cap) else 1,
@@ -702,6 +812,10 @@ class GLSProvider(CarrierProvider):
         if s_cc != "IT" or r_cc != "IT":
             return []
 
+        norm_rc = normalize_gls_rate_card(rate_card, use_empty_fallback=True)
+        if not check_gls_technical_feasibility(parcels, norm_rc["limits"]):
+            return []
+
         island_zone, zone_label = _detect_italian_island_zone(
             recipient.get("postal_code", ""),
             recipient.get("province", ""),
@@ -712,6 +826,7 @@ class GLSProvider(CarrierProvider):
             if transit_days == 1
             else f"Consegna isole 48/72h ({zone_label})"
         )
+        surcharge_notes = _build_gls_surcharge_notes(insured_value, cod_amount, saturday_delivery, neutral_delivery)
 
         if carrier_values:
             api_quote = await _try_gls_api_quotation(
@@ -731,6 +846,7 @@ class GLSProvider(CarrierProvider):
                         "base_charge": api_quote["base_charge"],
                         "surcharges": api_quote["surcharges"],
                         "surcharge_list": api_quote["surcharge_list"],
+                        "surcharge_notes": surcharge_notes,
                         "currency": "EUR",
                         "transit_days": transit_days,
                         "commit_hint": hint,
@@ -760,6 +876,7 @@ class GLSProvider(CarrierProvider):
                 "base_charge": calc["base_charge"],
                 "surcharges": calc["surcharges"],
                 "surcharge_list": calc["surcharge_list"],
+                "surcharge_notes": calc.get("surcharge_notes", surcharge_notes),
                 "currency": "EUR",
                 "transit_days": calc["transit_days"],
                 "commit_hint": hint,
