@@ -31,12 +31,66 @@ const EMPTY_GLS_RATE_CARD = {
   islands_surcharge: 0,
   sardinia_first_tier_override: null,
   remote_area_fixed: 0,
+  oversize_fixed: 0,
   insurance_min: 0,
   insurance_percent: 0,
   residential_fixed: 0,
   saturday_fixed: 0,
   neutral_fixed: 0,
   pickup_fixed: 0,
+};
+
+const EMPTY_BRT_RATE_CARD = {
+  volumetric_kg_per_mc: 300,
+  europe_volumetric_kg_per_mc: 200,
+  tiers: [
+    { min_kg: 0, max_kg: 5, base_cost: 0, extra_cost: 0 },
+  ],
+  over_max_per_kg: 0,
+  europe_tiers: [
+    { min_kg: 0, max_kg: 5, base_cost: 0, extra_cost: 0 },
+  ],
+  europe_over_max_per_kg: 0,
+  fuel_percent: 0,
+  cod_fixed: 0,
+  cod_percent: 0,
+  islands_surcharge: 0,
+  remote_area_fixed: 0,
+  pickup_fixed: 0,
+  insurance_min: 0,
+  insurance_percent: 0,
+  residential_fixed: 0,
+  saturday_fixed: 0,
+  neutral_fixed: 0,
+};
+
+const EMPTY_POSTE_RATE_CARD = {
+  volumetric_kg_per_mc: 300,
+  europe_volumetric_kg_per_mc: 200,
+  tiers: [
+    { min_kg: 0, max_kg: 5, base_cost: 0, extra_cost: 0 },
+  ],
+  express_surcharge_it: 0,
+  over_max_per_kg: 0,
+  europe_tiers: [
+    { min_kg: 0, max_kg: 5, base_cost: 0, extra_cost: 0 },
+  ],
+  europe_over_max_per_kg: 0,
+  world_tiers: [
+    { min_kg: 0, max_kg: 5, base_cost: 0, extra_cost: 0 },
+  ],
+  world_over_max_per_kg: 0,
+  fuel_percent: 0,
+  cod_fixed: 0,
+  cod_percent: 0,
+  islands_surcharge: 0,
+  oversize_fixed: 0,
+  pickup_fixed: 0,
+  insurance_min: 0,
+  insurance_percent: 0,
+  residential_fixed: 0,
+  saturday_fixed: 0,
+  neutral_fixed: 0,
 };
 
 function renderCarrierLimitsBox(cid, limitsObj) {
@@ -110,6 +164,14 @@ export default function ResellerCarriers() {
   const [glsCardDraft, setGlsCardDraft] = useState(EMPTY_GLS_RATE_CARD);
   const [savingGlsCard, setSavingGlsCard] = useState(false);
 
+  const [brtCardOpen, setBrtCardOpen] = useState(false);
+  const [brtCardDraft, setBrtCardDraft] = useState(EMPTY_BRT_RATE_CARD);
+  const [savingBrtCard, setSavingBrtCard] = useState(false);
+
+  const [posteCardOpen, setPosteCardOpen] = useState(false);
+  const [posteCardDraft, setPosteCardDraft] = useState(EMPTY_POSTE_RATE_CARD);
+  const [savingPosteCard, setSavingPosteCard] = useState(false);
+
   const [pickupRule, setPickupRule] = useState({
     auto_pickup_mode: "manual",
     default_pickup_ready: "10:00",
@@ -163,6 +225,18 @@ export default function ResellerCarriers() {
               ? { ...EMPTY_GLS_RATE_CARD, ...c.own_config.rate_card }
               : { ...EMPTY_GLS_RATE_CARD }
           );
+        } else if (c.carrier_id === "brt") {
+          setBrtCardDraft(
+            c.own_config?.rate_card
+              ? { ...EMPTY_BRT_RATE_CARD, ...c.own_config.rate_card }
+              : { ...EMPTY_BRT_RATE_CARD }
+          );
+        } else if (c.carrier_id === "poste") {
+          setPosteCardDraft(
+            c.own_config?.rate_card
+              ? { ...EMPTY_POSTE_RATE_CARD, ...c.own_config.rate_card }
+              : { ...EMPTY_POSTE_RATE_CARD }
+          );
         }
       });
       setDrafts(d);
@@ -206,9 +280,10 @@ export default function ResellerCarriers() {
   const save = async (c) => {
     try {
       const payload = { values: drafts[c.carrier_id] || {} };
-      if (c.carrier_id === "gls") {
-        payload.rate_card = glsCardDraft;
-      }
+      if (c.carrier_id === "gls") payload.rate_card = glsCardDraft;
+      else if (c.carrier_id === "brt") payload.rate_card = brtCardDraft;
+      else if (c.carrier_id === "poste") payload.rate_card = posteCardDraft;
+
       await api.put(`/reseller/carriers/${c.carrier_id}`, payload);
       toast.success(`Credenziali ${c.name} salvate`);
       load();
@@ -233,6 +308,18 @@ export default function ResellerCarriers() {
     setGlsCardOpen(true);
   };
 
+  const openBrtRateCard = (c) => {
+    const savedCard = c.own_config?.rate_card;
+    setBrtCardDraft(savedCard ? { ...EMPTY_BRT_RATE_CARD, ...savedCard } : { ...EMPTY_BRT_RATE_CARD });
+    setBrtCardOpen(true);
+  };
+
+  const openPosteRateCard = (c) => {
+    const savedCard = c.own_config?.rate_card;
+    setPosteCardDraft(savedCard ? { ...EMPTY_POSTE_RATE_CARD, ...savedCard } : { ...EMPTY_POSTE_RATE_CARD });
+    setPosteCardOpen(true);
+  };
+
   const saveGlsRateCard = async () => {
     setSavingGlsCard(true);
     try {
@@ -251,6 +338,42 @@ export default function ResellerCarriers() {
     }
   };
 
+  const saveBrtRateCard = async () => {
+    setSavingBrtCard(true);
+    try {
+      const r = await api.put("/reseller/carriers/brt", {
+        values: drafts.brt || {},
+        rate_card: brtCardDraft,
+      });
+      if (r.data?.rate_card) setBrtCardDraft(r.data.rate_card);
+      toast.success("Listino costi BRT / DPD salvato!");
+      setBrtCardOpen(false);
+      load();
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || "Errore salvataggio listino BRT");
+    } finally {
+      setSavingBrtCard(false);
+    }
+  };
+
+  const savePosteRateCard = async () => {
+    setSavingPosteCard(true);
+    try {
+      const r = await api.put("/reseller/carriers/poste", {
+        values: drafts.poste || {},
+        rate_card: posteCardDraft,
+      });
+      if (r.data?.rate_card) setPosteCardDraft(r.data.rate_card);
+      toast.success("Listino costi Poste Italiane salvato!");
+      setPosteCardOpen(false);
+      load();
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || "Errore salvataggio listino Poste");
+    } finally {
+      setSavingPosteCard(false);
+    }
+  };
+
   const handleImportGlsXlsx = async (file) => {
     if (!file) return;
     const fd = new FormData();
@@ -261,7 +384,7 @@ export default function ResellerCarriers() {
       });
       if (r.data?.rate_card) {
         setGlsCardDraft(r.data.rate_card);
-        toast.success(`Listino importato da "${file.name}" (${r.data.rate_card.tiers?.length || 0} fasce peso)!`);
+        toast.success(`Listino GLS importato da "${file.name}" (${r.data.rate_card.tiers?.length || 0} fasce peso)!`);
         load();
       }
     } catch (err) {
@@ -269,31 +392,67 @@ export default function ResellerCarriers() {
     }
   };
 
-  const updateGlsTier = (idx, field, val) => {
-    setGlsCardDraft((prev) => {
-      const nextTiers = [...(prev.tiers || [])];
+  const handleImportBrtXlsx = async (file) => {
+    if (!file) return;
+    const fd = new FormData();
+    fd.append("file", file);
+    try {
+      const r = await api.post("/reseller/carriers/brt/upload-rate-card", fd, {
+        headers: { "Content-Type": "multipart/form-data" },
+      });
+      if (r.data?.rate_card) {
+        setBrtCardDraft(r.data.rate_card);
+        toast.success(`Listino BRT / DPD importato da "${file.name}"!`);
+        load();
+      }
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || "Errore importazione file Excel BRT");
+    }
+  };
+
+  const handleImportPosteXlsx = async (file) => {
+    if (!file) return;
+    const fd = new FormData();
+    fd.append("file", file);
+    try {
+      const r = await api.post("/reseller/carriers/poste/upload-rate-card", fd, {
+        headers: { "Content-Type": "multipart/form-data" },
+      });
+      if (r.data?.rate_card) {
+        setPosteCardDraft(r.data.rate_card);
+        toast.success(`Listino Poste importato da "${file.name}"!`);
+        load();
+      }
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || "Errore importazione file Excel Poste");
+    }
+  };
+
+  const updateTierGeneric = (setter, listKey, idx, field, val) => {
+    setter((prev) => {
+      const nextTiers = [...(prev[listKey] || [])];
       nextTiers[idx] = { ...nextTiers[idx], [field]: parseFloat(val) || 0 };
-      return { ...prev, tiers: nextTiers };
+      return { ...prev, [listKey]: nextTiers };
     });
   };
 
-  const addGlsTier = () => {
-    setGlsCardDraft((prev) => {
-      const list = prev.tiers || [];
+  const addTierGeneric = (setter, listKey, stepKg = 5, stepCost = 0) => {
+    setter((prev) => {
+      const list = prev[listKey] || [];
       const last = list[list.length - 1] || { max_kg: 0, base_cost: 0 };
       const nextMin = Number(last.max_kg || 0);
       return {
         ...prev,
-        tiers: [...list, { min_kg: nextMin, max_kg: nextMin + 5, base_cost: 0, extra_cost: 0 }],
+        [listKey]: [...list, { min_kg: nextMin, max_kg: nextMin + stepKg, base_cost: stepCost, extra_cost: 0 }],
       };
     });
   };
 
-  const removeGlsTier = (idx) => {
-    setGlsCardDraft((prev) => {
-      const list = prev.tiers || [];
+  const removeTierGeneric = (setter, listKey, idx) => {
+    setter((prev) => {
+      const list = prev[listKey] || [];
       if (list.length <= 1) return prev;
-      return { ...prev, tiers: list.filter((_, i) => i !== idx) };
+      return { ...prev, [listKey]: list.filter((_, i) => i !== idx) };
     });
   };
 
@@ -415,6 +574,8 @@ export default function ResellerCarriers() {
           const draft = drafts[c.carrier_id] || {};
           const isVerified = own.status === "verified";
           const hasConfiguredGlsRates = (own.rate_card?.tiers || []).some(t => Number(t.base_cost || 0) > 0);
+          const hasConfiguredBrtRates = (own.rate_card?.tiers || []).some(t => Number(t.base_cost || 0) > 0) || (own.rate_card?.europe_tiers || []).some(t => Number(t.base_cost || 0) > 0);
+          const hasConfiguredPosteRates = (own.rate_card?.tiers || []).some(t => Number(t.base_cost || 0) > 0) || (own.rate_card?.europe_tiers || []).some(t => Number(t.base_cost || 0) > 0) || (own.rate_card?.world_tiers || []).some(t => Number(t.base_cost || 0) > 0);
           const routesObj = carrierRoutes[c.carrier_id] || {};
           const activeRouteBadges = ROUTE_LABELS.filter(([rk]) => !!routesObj[rk]);
           const limitsObj = carrierLimits[c.carrier_id];
@@ -497,6 +658,38 @@ export default function ResellerCarriers() {
                     </div>
                   )}
 
+                  {c.carrier_id === "brt" && (
+                    <div className="bg-red-50/60 border border-red-200 rounded-sm p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div className="text-xs text-red-950">
+                        <div className="font-bold">Il Tuo Listino Costi BRT / DPD</div>
+                        <div className="text-[11px] text-red-800">
+                          {hasConfiguredBrtRates
+                            ? `${(own.rate_card?.tiers || []).length} fasce IT · ${(own.rate_card?.europe_tiers || []).length} fasce UE · Fuel ${own.rate_card?.fuel_percent ?? 0}%`
+                            : "Nessuna tariffa inserita (compila manualmente o importa Excel)"}
+                        </div>
+                      </div>
+                      <Button type="button" size="sm" variant="outline" onClick={() => openBrtRateCard(c)} className="bg-white border-red-300 text-red-900 hover:bg-red-100 rounded-sm h-8 text-xs shrink-0">
+                        <Table size={14} className="mr-1.5" /> Configura Listino Costi
+                      </Button>
+                    </div>
+                  )}
+
+                  {c.carrier_id === "poste" && (
+                    <div className="bg-amber-50/70 border border-amber-200 rounded-sm p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div className="text-xs text-amber-950">
+                        <div className="font-bold">Il Tuo Listino Costi Poste Italiane</div>
+                        <div className="text-[11px] text-amber-800">
+                          {hasConfiguredPosteRates
+                            ? `${(own.rate_card?.tiers || []).length} fasce IT · ${(own.rate_card?.europe_tiers || []).length} fasce UE · ${(own.rate_card?.world_tiers || []).length} fasce Mondo · Fuel ${own.rate_card?.fuel_percent ?? 0}%`
+                            : "Nessuna tariffa inserita (compila manualmente o importa Excel)"}
+                        </div>
+                      </div>
+                      <Button type="button" size="sm" variant="outline" onClick={() => openPosteRateCard(c)} className="bg-white border-amber-300 text-amber-950 hover:bg-amber-100 rounded-sm h-8 text-xs shrink-0">
+                        <Table size={14} className="mr-1.5" /> Configura Listino Costi
+                      </Button>
+                    </div>
+                  )}
+
                   <div className="flex justify-end pt-1">
                     {c.auth_type === "account_link" ? (
                       <Button onClick={() => authenticate(c)} className="bg-slate-900 hover:bg-slate-800 rounded-sm h-9 text-xs">
@@ -518,6 +711,329 @@ export default function ResellerCarriers() {
           );
         })}
       </div>
+
+      {/* DIALOG LISTINO COSTI POSTE ITALIANE RESELLER */}
+      <Dialog open={posteCardOpen} onOpenChange={setPosteCardOpen}>
+        <DialogContent className="max-w-4xl max-h-[90vh] overflow-y-auto rounded-sm">
+          <DialogHeader>
+            <div className="flex items-center justify-between gap-2 flex-wrap pr-6">
+              <DialogTitle style={{ fontFamily: "Chivo" }}>Il Tuo Listino Costi · Poste Italiane (PDB)</DialogTitle>
+              <label className="inline-flex items-center gap-1.5 bg-slate-900 hover:bg-slate-800 text-white px-3 py-1.5 rounded-sm text-xs font-semibold cursor-pointer">
+                <UploadSimple size={14} /> Importa da Excel Poste (.xlsx)
+                <input
+                  type="file"
+                  accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                  className="hidden"
+                  onChange={(e) => handleImportPosteXlsx(e.target.files?.[0])}
+                />
+              </label>
+            </div>
+          </DialogHeader>
+
+          <div className="space-y-5 text-xs">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+              <div className="lg:col-span-7 space-y-4">
+                <div className="border border-slate-200 rounded-sm overflow-hidden bg-white">
+                  <div className="px-3.5 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+                    <span className="label-caps text-slate-800">Scaglioni Peso Italia Standard (€)</span>
+                    <Button type="button" size="sm" variant="outline" onClick={() => addTierGeneric(setPosteCardDraft, "tiers", 5, 0)} className="h-7 rounded-sm text-[11px]">
+                      <Plus size={12} className="mr-1" /> Fascia IT
+                    </Button>
+                  </div>
+                  <table className="w-full text-left">
+                    <thead className="bg-slate-50/70 border-b border-slate-200 text-[10px] uppercase text-slate-500">
+                      <tr>
+                        <th className="p-2">Da (kg)</th>
+                        <th className="p-2">A (kg)</th>
+                        <th className="p-2">Costo Base (€)</th>
+                        <th className="p-2 w-8"></th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(posteCardDraft.tiers || []).map((t, idx) => (
+                        <tr key={idx} className="border-b border-slate-100">
+                          <td className="p-1.5"><Input type="number" step="0.5" min="0" value={t.min_kg} onChange={(e) => updateTierGeneric(setPosteCardDraft, "tiers", idx, "min_kg", e.target.value)} className="h-8 rounded-sm font-mono text-xs" /></td>
+                          <td className="p-1.5"><Input type="number" step="0.5" min="0.1" value={t.max_kg} onChange={(e) => updateTierGeneric(setPosteCardDraft, "tiers", idx, "max_kg", e.target.value)} className="h-8 rounded-sm font-mono text-xs" /></td>
+                          <td className="p-1.5"><Input type="number" step="0.01" min="0" value={t.base_cost} onChange={(e) => updateTierGeneric(setPosteCardDraft, "tiers", idx, "base_cost", e.target.value)} className="h-8 rounded-sm font-mono text-xs font-bold" /></td>
+                          <td className="p-1.5 text-center"><button type="button" onClick={() => removeTierGeneric(setPosteCardDraft, "tiers", idx)} className="text-slate-400 hover:text-red-600 p-1"><Trash size={14} /></button></td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+
+                <div className="border border-slate-200 rounded-sm overflow-hidden bg-white">
+                  <div className="px-3.5 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+                    <span className="label-caps text-slate-800">Scaglioni Peso Europa International Plus (€)</span>
+                    <Button type="button" size="sm" variant="outline" onClick={() => addTierGeneric(setPosteCardDraft, "europe_tiers", 5, 0)} className="h-7 rounded-sm text-[11px]">
+                      <Plus size={12} className="mr-1" /> Fascia UE
+                    </Button>
+                  </div>
+                  <table className="w-full text-left">
+                    <thead className="bg-slate-50/70 border-b border-slate-200 text-[10px] uppercase text-slate-500">
+                      <tr>
+                        <th className="p-2">Da (kg)</th>
+                        <th className="p-2">A (kg)</th>
+                        <th className="p-2">Costo Base (€)</th>
+                        <th className="p-2 w-8"></th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(posteCardDraft.europe_tiers || []).map((t, idx) => (
+                        <tr key={idx} className="border-b border-slate-100">
+                          <td className="p-1.5"><Input type="number" step="0.5" min="0" value={t.min_kg} onChange={(e) => updateTierGeneric(setPosteCardDraft, "europe_tiers", idx, "min_kg", e.target.value)} className="h-8 rounded-sm font-mono text-xs" /></td>
+                          <td className="p-1.5"><Input type="number" step="0.5" min="0.1" value={t.max_kg} onChange={(e) => updateTierGeneric(setPosteCardDraft, "europe_tiers", idx, "max_kg", e.target.value)} className="h-8 rounded-sm font-mono text-xs" /></td>
+                          <td className="p-1.5"><Input type="number" step="0.01" min="0" value={t.base_cost} onChange={(e) => updateTierGeneric(setPosteCardDraft, "europe_tiers", idx, "base_cost", e.target.value)} className="h-8 rounded-sm font-mono text-xs font-bold" /></td>
+                          <td className="p-1.5 text-center"><button type="button" onClick={() => removeTierGeneric(setPosteCardDraft, "europe_tiers", idx)} className="text-slate-400 hover:text-red-600 p-1"><Trash size={14} /></button></td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+
+                <div className="border border-slate-200 rounded-sm overflow-hidden bg-white">
+                  <div className="px-3.5 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+                    <span className="label-caps text-slate-800">Scaglioni Peso Mondo Extra-UE (€)</span>
+                    <Button type="button" size="sm" variant="outline" onClick={() => addTierGeneric(setPosteCardDraft, "world_tiers", 5, 0)} className="h-7 rounded-sm text-[11px]">
+                      <Plus size={12} className="mr-1" /> Fascia Mondo
+                    </Button>
+                  </div>
+                  <table className="w-full text-left">
+                    <thead className="bg-slate-50/70 border-b border-slate-200 text-[10px] uppercase text-slate-500">
+                      <tr>
+                        <th className="p-2">Da (kg)</th>
+                        <th className="p-2">A (kg)</th>
+                        <th className="p-2">Costo Base (€)</th>
+                        <th className="p-2 w-8"></th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(posteCardDraft.world_tiers || []).map((t, idx) => (
+                        <tr key={idx} className="border-b border-slate-100">
+                          <td className="p-1.5"><Input type="number" step="0.5" min="0" value={t.min_kg} onChange={(e) => updateTierGeneric(setPosteCardDraft, "world_tiers", idx, "min_kg", e.target.value)} className="h-8 rounded-sm font-mono text-xs" /></td>
+                          <td className="p-1.5"><Input type="number" step="0.5" min="0.1" value={t.max_kg} onChange={(e) => updateTierGeneric(setPosteCardDraft, "world_tiers", idx, "max_kg", e.target.value)} className="h-8 rounded-sm font-mono text-xs" /></td>
+                          <td className="p-1.5"><Input type="number" step="0.01" min="0" value={t.base_cost} onChange={(e) => updateTierGeneric(setPosteCardDraft, "world_tiers", idx, "base_cost", e.target.value)} className="h-8 rounded-sm font-mono text-xs font-bold" /></td>
+                          <td className="p-1.5 text-center"><button type="button" onClick={() => removeTierGeneric(setPosteCardDraft, "world_tiers", idx)} className="text-slate-400 hover:text-red-600 p-1"><Trash size={14} /></button></td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div className="lg:col-span-5 space-y-3 bg-slate-50 border border-slate-200 rounded-sm p-3.5">
+                <div className="label-caps text-orange-700">Parametri & Supplementi Contrattuali Poste</div>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <Label className="label-caps text-[10px]">Supplemento Express IT (€)</Label>
+                    <Input type="number" step="0.1" min="0" value={posteCardDraft.express_surcharge_it ?? 0} onChange={(e) => setPosteCardDraft({ ...posteCardDraft, express_surcharge_it: parseFloat(e.target.value) || 0 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Carburante (%)</Label>
+                    <Input type="number" step="0.5" min="0" value={posteCardDraft.fuel_percent ?? 0} onChange={(e) => setPosteCardDraft({ ...posteCardDraft, fuel_percent: parseFloat(e.target.value) || 0 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Peso/Vol IT (kg/m³)</Label>
+                    <Input type="number" step="10" min="50" value={posteCardDraft.volumetric_kg_per_mc ?? 300} onChange={(e) => setPosteCardDraft({ ...posteCardDraft, volumetric_kg_per_mc: parseFloat(e.target.value) || 300 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Peso/Vol Estero (kg/m³)</Label>
+                    <Input type="number" step="10" min="50" value={posteCardDraft.europe_volumetric_kg_per_mc ?? 200} onChange={(e) => setPosteCardDraft({ ...posteCardDraft, europe_volumetric_kg_per_mc: parseFloat(e.target.value) || 200 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Addizionale Isole (€)</Label>
+                    <Input type="number" step="0.5" min="0" value={posteCardDraft.islands_surcharge ?? 0} onChange={(e) => setPosteCardDraft({ ...posteCardDraft, islands_surcharge: parseFloat(e.target.value) || 0 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Collo Voluminoso (€)</Label>
+                    <Input type="number" step="0.5" min="0" value={posteCardDraft.oversize_fixed ?? 0} onChange={(e) => setPosteCardDraft({ ...posteCardDraft, oversize_fixed: parseFloat(e.target.value) || 0 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Contrassegno Fisso (€)</Label>
+                    <Input type="number" step="0.1" min="0" value={posteCardDraft.cod_fixed ?? 0} onChange={(e) => setPosteCardDraft({ ...posteCardDraft, cod_fixed: parseFloat(e.target.value) || 0 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Contrassegno (%)</Label>
+                    <Input type="number" step="0.1" min="0" value={posteCardDraft.cod_percent ?? 0} onChange={(e) => setPosteCardDraft({ ...posteCardDraft, cod_percent: parseFloat(e.target.value) || 0 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Copertura Full Min (€)</Label>
+                    <Input type="number" step="0.5" min="0" value={posteCardDraft.insurance_min ?? 0} onChange={(e) => setPosteCardDraft({ ...posteCardDraft, insurance_min: parseFloat(e.target.value) || 0 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Copertura Full (%)</Label>
+                    <Input type="number" step="0.1" min="0" value={posteCardDraft.insurance_percent ?? 0} onChange={(e) => setPosteCardDraft({ ...posteCardDraft, insurance_percent: parseFloat(e.target.value) || 0 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Consegna Sabato (€)</Label>
+                    <Input type="number" step="0.5" min="0" value={posteCardDraft.saturday_fixed ?? 0} onChange={(e) => setPosteCardDraft({ ...posteCardDraft, saturday_fixed: parseFloat(e.target.value) || 0 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Ritiro a Domicilio (€)</Label>
+                    <Input type="number" step="0.5" min="0" value={posteCardDraft.pickup_fixed ?? 0} onChange={(e) => setPosteCardDraft({ ...posteCardDraft, pickup_fixed: parseFloat(e.target.value) || 0 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-3 border-t border-slate-200">
+              <Button variant="outline" onClick={() => setPosteCardOpen(false)} className="rounded-sm">Annulla</Button>
+              <Button onClick={savePosteRateCard} disabled={savingPosteCard} className="bg-orange-600 hover:bg-orange-700 rounded-sm">
+                {savingPosteCard ? "Salvataggio…" : "Salva Listino Costi Poste"}
+              </Button>
+            </div>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* DIALOG LISTINO COSTI BRT / DPD RESELLER */}
+      <Dialog open={brtCardOpen} onOpenChange={setBrtCardOpen}>
+        <DialogContent className="max-w-4xl max-h-[90vh] overflow-y-auto rounded-sm">
+          <DialogHeader>
+            <div className="flex items-center justify-between gap-2 flex-wrap pr-6">
+              <DialogTitle style={{ fontFamily: "Chivo" }}>Il Tuo Listino Costi · BRT Italia & DPD Europa</DialogTitle>
+              <label className="inline-flex items-center gap-1.5 bg-slate-900 hover:bg-slate-800 text-white px-3 py-1.5 rounded-sm text-xs font-semibold cursor-pointer">
+                <UploadSimple size={14} /> Importa da Excel BRT (.xlsx)
+                <input
+                  type="file"
+                  accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                  className="hidden"
+                  onChange={(e) => handleImportBrtXlsx(e.target.files?.[0])}
+                />
+              </label>
+            </div>
+          </DialogHeader>
+
+          <div className="space-y-5 text-xs">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+              <div className="lg:col-span-7 space-y-4">
+                <div className="border border-slate-200 rounded-sm overflow-hidden bg-white">
+                  <div className="px-3.5 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+                    <span className="label-caps text-slate-800">Scaglioni Peso Italia BRT (€)</span>
+                    <Button type="button" size="sm" variant="outline" onClick={() => addTierGeneric(setBrtCardDraft, "tiers", 5, 0)} className="h-7 rounded-sm text-[11px]">
+                      <Plus size={12} className="mr-1" /> Fascia IT
+                    </Button>
+                  </div>
+                  <table className="w-full text-left">
+                    <thead className="bg-slate-50/70 border-b border-slate-200 text-[10px] uppercase text-slate-500">
+                      <tr>
+                        <th className="p-2">Da (kg)</th>
+                        <th className="p-2">A (kg)</th>
+                        <th className="p-2">Costo Base (€)</th>
+                        <th className="p-2 w-8"></th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(brtCardDraft.tiers || []).map((t, idx) => (
+                        <tr key={idx} className="border-b border-slate-100">
+                          <td className="p-1.5"><Input type="number" step="0.5" min="0" value={t.min_kg} onChange={(e) => updateTierGeneric(setBrtCardDraft, "tiers", idx, "min_kg", e.target.value)} className="h-8 rounded-sm font-mono text-xs" /></td>
+                          <td className="p-1.5"><Input type="number" step="0.5" min="0.1" value={t.max_kg} onChange={(e) => updateTierGeneric(setBrtCardDraft, "tiers", idx, "max_kg", e.target.value)} className="h-8 rounded-sm font-mono text-xs" /></td>
+                          <td className="p-1.5"><Input type="number" step="0.01" min="0" value={t.base_cost} onChange={(e) => updateTierGeneric(setBrtCardDraft, "tiers", idx, "base_cost", e.target.value)} className="h-8 rounded-sm font-mono text-xs font-bold" /></td>
+                          <td className="p-1.5 text-center"><button type="button" onClick={() => removeTierGeneric(setBrtCardDraft, "tiers", idx)} className="text-slate-400 hover:text-red-600 p-1"><Trash size={14} /></button></td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+
+                <div className="border border-slate-200 rounded-sm overflow-hidden bg-white">
+                  <div className="px-3.5 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+                    <span className="label-caps text-slate-800">Scaglioni Peso Europa DPD (€)</span>
+                    <Button type="button" size="sm" variant="outline" onClick={() => addTierGeneric(setBrtCardDraft, "europe_tiers", 5, 0)} className="h-7 rounded-sm text-[11px]">
+                      <Plus size={12} className="mr-1" /> Fascia UE
+                    </Button>
+                  </div>
+                  <table className="w-full text-left">
+                    <thead className="bg-slate-50/70 border-b border-slate-200 text-[10px] uppercase text-slate-500">
+                      <tr>
+                        <th className="p-2">Da (kg)</th>
+                        <th className="p-2">A (kg)</th>
+                        <th className="p-2">Costo Base (€)</th>
+                        <th className="p-2 w-8"></th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(brtCardDraft.europe_tiers || []).map((t, idx) => (
+                        <tr key={idx} className="border-b border-slate-100">
+                          <td className="p-1.5"><Input type="number" step="0.5" min="0" value={t.min_kg} onChange={(e) => updateTierGeneric(setBrtCardDraft, "europe_tiers", idx, "min_kg", e.target.value)} className="h-8 rounded-sm font-mono text-xs" /></td>
+                          <td className="p-1.5"><Input type="number" step="0.5" min="0.1" value={t.max_kg} onChange={(e) => updateTierGeneric(setBrtCardDraft, "europe_tiers", idx, "max_kg", e.target.value)} className="h-8 rounded-sm font-mono text-xs" /></td>
+                          <td className="p-1.5"><Input type="number" step="0.01" min="0" value={t.base_cost} onChange={(e) => updateTierGeneric(setBrtCardDraft, "europe_tiers", idx, "base_cost", e.target.value)} className="h-8 rounded-sm font-mono text-xs font-bold" /></td>
+                          <td className="p-1.5 text-center"><button type="button" onClick={() => removeTierGeneric(setBrtCardDraft, "europe_tiers", idx)} className="text-slate-400 hover:text-red-600 p-1"><Trash size={14} /></button></td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div className="lg:col-span-5 space-y-3 bg-slate-50 border border-slate-200 rounded-sm p-3.5">
+                <div className="label-caps text-orange-700">Parametri & Supplementi Contrattuali BRT / DPD</div>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <Label className="label-caps text-[10px]">Peso/Vol IT (kg/m³)</Label>
+                    <Input type="number" step="10" min="50" value={brtCardDraft.volumetric_kg_per_mc ?? 300} onChange={(e) => setBrtCardDraft({ ...brtCardDraft, volumetric_kg_per_mc: parseFloat(e.target.value) || 300 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Peso/Vol DPD UE (kg/m³)</Label>
+                    <Input type="number" step="10" min="50" value={brtCardDraft.europe_volumetric_kg_per_mc ?? 200} onChange={(e) => setBrtCardDraft({ ...brtCardDraft, europe_volumetric_kg_per_mc: parseFloat(e.target.value) || 200 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Eccedenza IT (€/kg)</Label>
+                    <Input type="number" step="0.01" min="0" value={brtCardDraft.over_max_per_kg ?? 0} onChange={(e) => setBrtCardDraft({ ...brtCardDraft, over_max_per_kg: parseFloat(e.target.value) || 0 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Eccedenza UE (€/kg)</Label>
+                    <Input type="number" step="0.01" min="0" value={brtCardDraft.europe_over_max_per_kg ?? 0} onChange={(e) => setBrtCardDraft({ ...brtCardDraft, europe_over_max_per_kg: parseFloat(e.target.value) || 0 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Carburante (%)</Label>
+                    <Input type="number" step="0.5" min="0" value={brtCardDraft.fuel_percent ?? 0} onChange={(e) => setBrtCardDraft({ ...brtCardDraft, fuel_percent: parseFloat(e.target.value) || 0 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Addizionale Isole (€)</Label>
+                    <Input type="number" step="0.5" min="0" value={brtCardDraft.islands_surcharge ?? 0} onChange={(e) => setBrtCardDraft({ ...brtCardDraft, islands_surcharge: parseFloat(e.target.value) || 0 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Ritiro / Presa (€)</Label>
+                    <Input type="number" step="0.5" min="0" value={brtCardDraft.pickup_fixed ?? 0} onChange={(e) => setBrtCardDraft({ ...brtCardDraft, pickup_fixed: parseFloat(e.target.value) || 0 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Contrassegno Fisso (€)</Label>
+                    <Input type="number" step="0.1" min="0" value={brtCardDraft.cod_fixed ?? 0} onChange={(e) => setBrtCardDraft({ ...brtCardDraft, cod_fixed: parseFloat(e.target.value) || 0 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Contrassegno (%)</Label>
+                    <Input type="number" step="0.1" min="0" value={brtCardDraft.cod_percent ?? 0} onChange={(e) => setBrtCardDraft({ ...brtCardDraft, cod_percent: parseFloat(e.target.value) || 0 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Assicurazione Min (€)</Label>
+                    <Input type="number" step="0.5" min="0" value={brtCardDraft.insurance_min ?? 0} onChange={(e) => setBrtCardDraft({ ...brtCardDraft, insurance_min: parseFloat(e.target.value) || 0 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Assicurazione (%)</Label>
+                    <Input type="number" step="0.1" min="0" value={brtCardDraft.insurance_percent ?? 0} onChange={(e) => setBrtCardDraft({ ...brtCardDraft, insurance_percent: parseFloat(e.target.value) || 0 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Consegna Privato (€)</Label>
+                    <Input type="number" step="0.1" min="0" value={brtCardDraft.residential_fixed ?? 0} onChange={(e) => setBrtCardDraft({ ...brtCardDraft, residential_fixed: parseFloat(e.target.value) || 0 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                  </div>
+                  <div className="col-span-2">
+                    <Label className="label-caps text-[10px]">Consegna Sabato (€)</Label>
+                    <Input type="number" step="0.5" min="0" value={brtCardDraft.saturday_fixed ?? 0} onChange={(e) => setBrtCardDraft({ ...brtCardDraft, saturday_fixed: parseFloat(e.target.value) || 0 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-3 border-t border-slate-200">
+              <Button variant="outline" onClick={() => setBrtCardOpen(false)} className="rounded-sm">Annulla</Button>
+              <Button onClick={saveBrtRateCard} disabled={savingBrtCard} className="bg-orange-600 hover:bg-orange-700 rounded-sm">
+                {savingBrtCard ? "Salvataggio…" : "Salva Listino Costi BRT / DPD"}
+              </Button>
+            </div>
+          </div>
+        </DialogContent>
+      </Dialog>
 
       {/* DIALOG LISTINO COSTI GLS RESELLER */}
       <Dialog open={glsCardOpen} onOpenChange={setGlsCardOpen}>
@@ -542,7 +1058,7 @@ export default function ResellerCarriers() {
               <div className="lg:col-span-7 border border-slate-200 rounded-sm overflow-hidden bg-white">
                 <div className="px-3.5 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
                   <span className="label-caps text-slate-800">Scaglioni Peso Italia Terraferma (€)</span>
-                  <Button type="button" size="sm" variant="outline" onClick={addGlsTier} className="h-7 rounded-sm text-[11px]">
+                  <Button type="button" size="sm" variant="outline" onClick={() => addTierGeneric(setGlsCardDraft, "tiers", 5, 0)} className="h-7 rounded-sm text-[11px]">
                     <Plus size={12} className="mr-1" /> Aggiungi Fascia
                   </Button>
                 </div>
@@ -560,19 +1076,19 @@ export default function ResellerCarriers() {
                     {(glsCardDraft.tiers || []).map((t, idx) => (
                       <tr key={idx} className="border-b border-slate-100">
                         <td className="p-1.5">
-                          <Input type="number" step="0.5" min="0" value={t.min_kg} onChange={(e) => updateGlsTier(idx, "min_kg", e.target.value)} className="h-8 rounded-sm font-mono text-xs" />
+                          <Input type="number" step="0.5" min="0" value={t.min_kg} onChange={(e) => updateTierGeneric(setGlsCardDraft, "tiers", idx, "min_kg", e.target.value)} className="h-8 rounded-sm font-mono text-xs" />
                         </td>
                         <td className="p-1.5">
-                          <Input type="number" step="0.5" min="0.1" value={t.max_kg} onChange={(e) => updateGlsTier(idx, "max_kg", e.target.value)} className="h-8 rounded-sm font-mono text-xs" />
+                          <Input type="number" step="0.5" min="0.1" value={t.max_kg} onChange={(e) => updateTierGeneric(setGlsCardDraft, "tiers", idx, "max_kg", e.target.value)} className="h-8 rounded-sm font-mono text-xs" />
                         </td>
                         <td className="p-1.5">
-                          <Input type="number" step="0.01" min="0" value={t.base_cost} onChange={(e) => updateGlsTier(idx, "base_cost", e.target.value)} className="h-8 rounded-sm font-mono text-xs font-bold" />
+                          <Input type="number" step="0.01" min="0" value={t.base_cost} onChange={(e) => updateTierGeneric(setGlsCardDraft, "tiers", idx, "base_cost", e.target.value)} className="h-8 rounded-sm font-mono text-xs font-bold" />
                         </td>
                         <td className="p-1.5">
-                          <Input type="number" step="0.01" min="0" value={t.extra_cost ?? 0} onChange={(e) => updateGlsTier(idx, "extra_cost", e.target.value)} className="h-8 rounded-sm font-mono text-xs" />
+                          <Input type="number" step="0.01" min="0" value={t.extra_cost ?? 0} onChange={(e) => updateTierGeneric(setGlsCardDraft, "tiers", idx, "extra_cost", e.target.value)} className="h-8 rounded-sm font-mono text-xs" />
                         </td>
                         <td className="p-1.5 text-center">
-                          <button type="button" onClick={() => removeGlsTier(idx)} className="text-slate-400 hover:text-red-600 p-1">
+                          <button type="button" onClick={() => removeTierGeneric(setGlsCardDraft, "tiers", idx)} className="text-slate-400 hover:text-red-600 p-1">
                             <Trash size={14} />
                           </button>
                         </td>
@@ -596,7 +1112,6 @@ export default function ResellerCarriers() {
                       onChange={(e) => setGlsCardDraft({ ...glsCardDraft, volumetric_kg_per_mc: parseFloat(e.target.value) || 250 })}
                       className="mt-1 h-8 rounded-sm bg-white font-mono text-xs"
                     />
-                    <div className="text-[10px] text-slate-500 mt-0.5">250 = /4000 · 300 = /3333</div>
                   </div>
                   <div>
                     <Label className="label-caps text-[10px]">Eccedenza oltre max kg (€/kg)</Label>
@@ -628,6 +1143,28 @@ export default function ResellerCarriers() {
                       min="0"
                       value={glsCardDraft.islands_surcharge ?? 0}
                       onChange={(e) => setGlsCardDraft({ ...glsCardDraft, islands_surcharge: parseFloat(e.target.value) || 0 })}
+                      className="mt-1 h-8 rounded-sm bg-white font-mono text-xs"
+                    />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Località Disagiate (€)</Label>
+                    <Input
+                      type="number"
+                      step="0.5"
+                      min="0"
+                      value={glsCardDraft.remote_area_fixed ?? 0}
+                      onChange={(e) => setGlsCardDraft({ ...glsCardDraft, remote_area_fixed: parseFloat(e.target.value) || 0 })}
+                      className="mt-1 h-8 rounded-sm bg-white font-mono text-xs"
+                    />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Fuori Misura (&gt;120cm/35kg) (€)</Label>
+                    <Input
+                      type="number"
+                      step="0.5"
+                      min="0"
+                      value={glsCardDraft.oversize_fixed ?? 0}
+                      onChange={(e) => setGlsCardDraft({ ...glsCardDraft, oversize_fixed: parseFloat(e.target.value) || 0 })}
                       className="mt-1 h-8 rounded-sm bg-white font-mono text-xs"
                     />
                   </div>
