@@ -16,6 +16,18 @@ def get_database():
     return getattr(server, "db", None)
 
 
+def _detect_runtime_env() -> str:
+    env_var = os.getenv("ENVIRONMENT", "").strip().lower()
+    if env_var:
+        return env_var
+    render_url = os.getenv("RENDER_EXTERNAL_URL", "").strip().lower()
+    if "demo" in render_url:
+        return "demo"
+    if "dev" in render_url:
+        return "dev"
+    return "prod"
+
+
 async def require_super_admin_health(user=Depends(get_current_user)):
     if user.get("role") != "super_admin":
         raise HTTPException(403, "Accesso riservato al Super Admin")
@@ -42,7 +54,7 @@ async def liveness_check():
 
     return {
         "status": overall_status,
-        "environment": os.getenv("ENVIRONMENT", "prod"),
+        "environment": _detect_runtime_env(),
         "latency_ms": total_latency_ms,
         "database": db_status,
     }
@@ -52,6 +64,7 @@ async def liveness_check():
 async def deep_diagnostic_check(_=Depends(require_super_admin_health)):
     results: Dict[str, Any] = {}
     is_degraded = False
+    runtime_env = _detect_runtime_env()
 
     # 1. MongoDB Atlas
     t0 = time.time()
@@ -207,26 +220,29 @@ async def deep_diagnostic_check(_=Depends(require_super_admin_health)):
 
     # 5. Connettore Poste Italiane (Poste Delivery Business API)
     t0 = time.time()
+    poste_custom_url = os.getenv("POSTE_BASE_URL", "").strip().rstrip("/")
     poste_env = os.getenv("POSTE_ENV", "collaudo").strip().lower()
-    poste_url = (
-        "https://apiw.gp.posteitaliane.it/gp/internet/user/sessions"
-        if poste_env in ("production", "prod")
-        else "https://apid.gp.posteitaliane.it/dev/kindergarden/user/sessions"
+    is_poste_prod = poste_env in ("production", "prod") or ("apiw.gp.posteitaliane.it" in poste_custom_url)
+    poste_base = poste_custom_url or (
+        "https://apiw.gp.posteitaliane.it/gp/internet"
+        if is_poste_prod
+        else "https://apid.gp.posteitaliane.it/dev/kindergarden"
     )
+    poste_url = f"{poste_base}/user/sessions"
     try:
         async with httpx.AsyncClient(timeout=4.0) as client:
             resp = await client.post(poste_url, json={})
             if resp.status_code in [200, 400, 401, 403, 405, 415]:
                 results["poste_carrier"] = {
                     "status": "operational",
-                    "mode": "production" if poste_env in ("production", "prod") else "sandbox",
+                    "mode": "production" if is_poste_prod else "sandbox",
                     "latency_ms": round((time.time() - t0) * 1000, 2),
                     "http_status": resp.status_code,
                 }
             else:
                 results["poste_carrier"] = {
                     "status": "degraded",
-                    "mode": "production" if poste_env in ("production", "prod") else "sandbox",
+                    "mode": "production" if is_poste_prod else "sandbox",
                     "http_status": resp.status_code,
                     "latency_ms": round((time.time() - t0) * 1000, 2),
                 }
@@ -234,7 +250,7 @@ async def deep_diagnostic_check(_=Depends(require_super_admin_health)):
         logger.warning("Deep health Poste error: %s", e)
         results["poste_carrier"] = {
             "status": "unreachable",
-            "mode": "production" if poste_env in ("production", "prod") else "sandbox",
+            "mode": "production" if is_poste_prod else "sandbox",
             "error": "Endpoint Poste Delivery Business non raggiungibile",
             "latency_ms": round((time.time() - t0) * 1000, 2),
         }
@@ -340,7 +356,7 @@ async def deep_diagnostic_check(_=Depends(require_super_admin_health)):
 
     return {
         "status": "operational" if not is_degraded else "degraded",
-        "environment": os.getenv("ENVIRONMENT", "prod"),
+        "environment": runtime_env,
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "services": results,
     }
