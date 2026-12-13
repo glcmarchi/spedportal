@@ -26,6 +26,7 @@ import carriers.ups    # noqa: F401 - registra UPSProvider nel registry
 import carriers.gls    # noqa: F401 - registra GLSProvider nel registry
 import carriers.dhl    # noqa: F401 - registra DHLProvider nel registry
 import carriers.brt    # noqa: F401 - registra BRTProvider nel registry
+import carriers.poste  # noqa: F401 - registra PosteProvider nel registry
 from carriers.fedex import is_fedex_configured, get_fedex_transit_times
 
 ROOT_DIR = Path(__file__).parent
@@ -61,12 +62,32 @@ EU_COUNTRIES = {
     "SI", "ES", "SE",
 }
 EUROPE_EXTRA_COUNTRIES = {"GB", "UK", "CH", "NO", "IS", "LI", "AL", "RS", "BA", "ME", "MK", "MD", "UA", "TR"}
+ALL_EUROPE_SET = EU_COUNTRIES | EUROPE_EXTRA_COUNTRIES
 NORTH_AMERICA_COUNTRIES = {"US", "CA", "MX"}
 ALL_CARRIER_IDS = ["brt", "gls", "dhl", "ups", "tnt", "poste"]
-DOMESTIC_ONLY_CARRIER_IDS = {"gls", "poste"}
+DOMESTIC_ONLY_CARRIER_IDS = {"gls"}
 VALID_BILLING_TYPES = ("instant", "prepaid", "postpaid")
 VALID_USER_STATUSES = ("pending", "approved", "suspended")
 VALID_SCOPES = ("italy_only", "both", "europe_only")
+
+ROUTE_KEYS = (
+    "domestic",
+    "europe_export",
+    "europe_import",
+    "europe_cross",
+    "world_export",
+    "world_import",
+    "world_cross",
+)
+
+CARRIER_CAPABILITIES: Dict[str, Dict[str, bool]] = {
+    "gls": {"domestic": True, "europe_export": False, "europe_import": False, "europe_cross": False, "world_export": False, "world_import": False, "world_cross": False},
+    "brt": {"domestic": True, "europe_export": True, "europe_import": True, "europe_cross": True, "world_export": False, "world_import": False, "world_cross": False},
+    "poste": {"domestic": True, "europe_export": True, "europe_import": False, "europe_cross": False, "world_export": True, "world_import": False, "world_cross": False},
+    "dhl": {"domestic": True, "europe_export": True, "europe_import": True, "europe_cross": True, "world_export": True, "world_import": True, "world_cross": True},
+    "ups": {"domestic": True, "europe_export": True, "europe_import": True, "europe_cross": True, "world_export": True, "world_import": True, "world_cross": True},
+    "tnt": {"domestic": True, "europe_export": True, "europe_import": True, "europe_cross": True, "world_export": True, "world_import": True, "world_cross": True},
+}
 
 
 def _norm_scope(raw: Optional[str], fallback: str = "both") -> str:
@@ -74,18 +95,63 @@ def _norm_scope(raw: Optional[str], fallback: str = "both") -> str:
     return sc if sc in VALID_SCOPES else fallback
 
 
-def _intersect_scopes(parent_sc: str, child_sc: Optional[str]) -> str:
-    p = _norm_scope(parent_sc, "both")
-    if not child_sc:
+def _default_routes_for(cid: str, legacy_brt_scope: Optional[str] = None) -> Dict[str, bool]:
+    caps = CARRIER_CAPABILITIES.get(cid) or {k: False for k in ROUTE_KEYS}
+    out = {k: bool(caps.get(k, False)) for k in ROUTE_KEYS}
+    if cid == "brt" and legacy_brt_scope in VALID_SCOPES:
+        if legacy_brt_scope == "italy_only":
+            out["domestic"] = True
+            out["europe_export"] = False
+            out["europe_import"] = False
+            out["europe_cross"] = False
+        elif legacy_brt_scope == "europe_only":
+            out["domestic"] = False
+            out["europe_export"] = True
+            out["europe_import"] = True
+            out["europe_cross"] = True
+    return out
+
+
+def _normalize_routes(cid: str, raw: Any, legacy_brt_scope: Optional[str] = None) -> Dict[str, bool]:
+    caps = CARRIER_CAPABILITIES.get(cid) or {k: False for k in ROUTE_KEYS}
+    if not isinstance(raw, dict):
+        return _default_routes_for(cid, legacy_brt_scope)
+    return {k: bool(raw.get(k, False)) and bool(caps.get(k, False)) for k in ROUTE_KEYS}
+
+
+def _intersect_routes(cid: str, parent_rt: Dict[str, bool], child_rt: Optional[Dict[str, bool]]) -> Dict[str, bool]:
+    p = _normalize_routes(cid, parent_rt)
+    if not isinstance(child_rt, dict):
         return p
-    c = _norm_scope(child_sc, p)
-    if p == "both":
-        return c
-    if p == "italy_only":
-        return "italy_only"
-    if p == "europe_only":
+    return {k: bool(p.get(k, False)) and bool(child_rt.get(k, False)) for k in ROUTE_KEYS}
+
+
+def _routes_to_legacy_brt(brt_routes: Dict[str, bool]) -> str:
+    has_it = bool(brt_routes.get("domestic"))
+    has_eu = any(brt_routes.get(k) for k in ("europe_export", "europe_import", "europe_cross"))
+    if has_it and has_eu:
+        return "both"
+    if has_eu and not has_it:
         return "europe_only"
-    return p
+    return "italy_only"
+
+
+def _classify_route_key(sender_country: str, recipient_country: str) -> str:
+    s = (sender_country or "IT").strip().upper()
+    r = (recipient_country or "IT").strip().upper()
+    if s == "IT" and r == "IT":
+        return "domestic"
+    if s == "IT" and r in ALL_EUROPE_SET:
+        return "europe_export"
+    if s in ALL_EUROPE_SET and r == "IT":
+        return "europe_import"
+    if s in ALL_EUROPE_SET and r in ALL_EUROPE_SET:
+        return "europe_cross"
+    if s == "IT":
+        return "world_export"
+    if r == "IT":
+        return "world_import"
+    return "world_cross"
 
 
 def now_iso():
@@ -242,29 +308,48 @@ async def _get_reseller_enabled_carrier_ids(reseller_id: Optional[str]) -> List[
     return enabled
 
 
-async def _get_reseller_effective_brt_scope(reseller_id: Optional[str]) -> str:
+async def _get_reseller_effective_routes(reseller_id: Optional[str]) -> Dict[str, Dict[str, bool]]:
     master_doc = await db.system_settings.find_one({"id": "master_carriers"}, {"_id": 0})
     master_brt_vals = (((master_doc or {}).get("carriers") or {}).get("brt") or {}).get("values") or {}
-    master_scope = _norm_scope(master_brt_vals.get("service_scope"), "both")
+    master_brt_scope = _norm_scope(master_brt_vals.get("service_scope"), "both")
+
+    base_map = {
+        cid: _default_routes_for(cid, master_brt_scope if cid == "brt" else None)
+        for cid in ALL_CARRIER_IDS
+    }
     if not reseller_id:
-        return master_scope
+        return base_map
 
     res = await db.resellers.find_one(
         {"id": reseller_id},
-        {"_id": 0, "carrier_policies": 1, "carrier_scopes": 1, "carrier_credentials": 1},
+        {"_id": 0, "carrier_policies": 1, "carrier_scopes": 1, "carrier_routes": 1, "carrier_credentials": 1},
     )
     if not res:
-        return master_scope
+        return base_map
 
-    pol = (res.get("carrier_policies") or {}).get("brt", "admin_only")
-    if pol == "hybrid":
-        pol = "reseller_only"
-    res_scope = (res.get("carrier_scopes") or {}).get("brt")
-    if pol == "reseller_only":
-        own_vals = (((res.get("carrier_credentials") or {}).get("brt") or {}).get("values") or {})
-        own_scope = _norm_scope(own_vals.get("service_scope"), "both")
-        return _intersect_scopes(own_scope, res_scope)
-    return _intersect_scopes(master_scope, res_scope)
+    policies = res.get("carrier_policies") or {}
+    res_routes = res.get("carrier_routes") or {}
+    legacy_brt_sc = (res.get("carrier_scopes") or {}).get("brt")
+
+    out: Dict[str, Dict[str, bool]] = {}
+    for cid in ALL_CARRIER_IDS:
+        pol = policies.get(cid, "admin_only")
+        if pol == "hybrid":
+            pol = "reseller_only"
+        r_rt = _normalize_routes(
+            cid,
+            res_routes.get(cid),
+            legacy_brt_scope=legacy_brt_sc if cid == "brt" else None,
+        )
+        if cid == "brt":
+            if pol == "reseller_only":
+                own_vals = (((res.get("carrier_credentials") or {}).get("brt") or {}).get("values") or {})
+                own_sc = _norm_scope(own_vals.get("service_scope"), "both")
+                r_rt = _intersect_routes("brt", _default_routes_for("brt", own_sc), r_rt)
+            else:
+                r_rt = _intersect_routes("brt", base_map["brt"], r_rt)
+        out[cid] = r_rt
+    return out
 
 
 async def _validate_client_billing_allowed(reseller_id: Optional[str], requested_billing: str):
@@ -312,6 +397,7 @@ class CreateClientInput(BaseModel):
     rate_table_id: Optional[str] = None
     allowed_carriers: Optional[List[str]] = None
     carrier_scopes: Optional[Dict[str, str]] = None
+    carrier_routes: Optional[Dict[str, Dict[str, bool]]] = None
 
 class LoginInput(BaseModel):
     email: EmailStr
@@ -427,6 +513,7 @@ class UpdateUserInput(BaseModel):
     rate_table_id: Optional[str] = None
     allowed_carriers: Optional[List[str]] = None
     carrier_scopes: Optional[Dict[str, str]] = None
+    carrier_routes: Optional[Dict[str, Dict[str, bool]]] = None
     status: Optional[str] = None
 
 class ClientTopUpInput(BaseModel):
@@ -465,7 +552,8 @@ async def register(inp: RegisterInput):
     reseller_id = reseller["id"] if reseller else None
     std_rt = await ensure_reseller_standard_rate_table(reseller_id)
     reseller_carriers = await _get_reseller_enabled_carrier_ids(reseller_id)
-    eff_brt_scope = await _get_reseller_effective_brt_scope(reseller_id)
+    eff_routes = await _get_reseller_effective_routes(reseller_id)
+    eff_brt_scope = _routes_to_legacy_brt(eff_routes.get("brt", {}))
     user = {
         "id": new_id(),
         "email": email_norm,
@@ -484,6 +572,7 @@ async def register(inp: RegisterInput):
         "rate_table_id": std_rt["id"] if std_rt else None,
         "allowed_carriers": reseller_carriers,
         "carrier_scopes": {"brt": eff_brt_scope},
+        "carrier_routes": eff_routes,
         "credit_balance": 0.0,
         "created_at": now_iso(),
     }
@@ -539,7 +628,8 @@ async def change_password(inp: ChangePasswordInput, user=Depends(get_current_use
 @api_router.get("/auth/me")
 async def me(user=Depends(get_current_user)):
     rid = user.get("reseller_id")
-    eff_brt_scope = await _get_reseller_effective_brt_scope(rid)
+    eff_routes = await _get_reseller_effective_routes(rid)
+    eff_brt_scope = _routes_to_legacy_brt(eff_routes.get("brt", {}))
     if user.get("role") == "super_admin":
         user["features"] = {
             "address_book": True, "manifests": True, "parcels": True,
@@ -556,6 +646,7 @@ async def me(user=Depends(get_current_user)):
         user["default_pickup_ready"] = "10:00"
         user["default_pickup_close"] = "18:00"
         user["carrier_scopes"] = {"brt": eff_brt_scope}
+        user["carrier_routes"] = eff_routes
     elif rid:
         res = await db.resellers.find_one({"id": rid}, {"_id": 0})
         res_billing = (res or {}).get("billing_type", "prepaid")
@@ -592,8 +683,17 @@ async def me(user=Depends(get_current_user)):
             else:
                 user["allowed_carriers"] = [c for c in raw_allowed if c in reseller_carriers]
 
-            u_brt_scope = _intersect_scopes(eff_brt_scope, (user.get("carrier_scopes") or {}).get("brt"))
-            user["carrier_scopes"] = {"brt": u_brt_scope}
+            raw_u_routes = user.get("carrier_routes") or {}
+            legacy_u_brt = (user.get("carrier_scopes") or {}).get("brt")
+            u_routes_map: Dict[str, Dict[str, bool]] = {}
+            for cid in ALL_CARRIER_IDS:
+                child_rt = raw_u_routes.get(cid)
+                if child_rt is None and cid == "brt" and legacy_u_brt:
+                    child_rt = _default_routes_for("brt", legacy_u_brt)
+                u_routes_map[cid] = _intersect_routes(cid, eff_routes[cid], child_rt)
+
+            user["carrier_routes"] = u_routes_map
+            user["carrier_scopes"] = {"brt": _routes_to_legacy_brt(u_routes_map["brt"])}
 
             user["reseller_address"] = {
                 "company_name": user.get("company_name", ""),
@@ -606,6 +706,7 @@ async def me(user=Depends(get_current_user)):
                 "email": user.get("email", ""),
             }
         else:
+            user["carrier_routes"] = eff_routes
             user["carrier_scopes"] = {"brt": eff_brt_scope}
             user["reseller_address"] = {
                 "company_name": (res or {}).get("company_name", ""),
@@ -620,8 +721,8 @@ async def me(user=Depends(get_current_user)):
         if user.get("role") == "reseller_admin":
             user["billing_type"] = res_billing
             user["credit_balance"] = float((res or {}).get("credit_balance") or user.get("credit_balance") or 0.0)
-        policies = (res or {}).get("carrier_policies") or {}
-        user["can_manage_own_carriers"] = any(p in ("reseller_only", "hybrid") for p in policies.values())
+        # Menu "I miei corrieri" sempre visibile al Reseller per consultare tratte e limiti tecnici
+        user["can_manage_own_carriers"] = True
     return user
 
 @api_router.post("/super/test-email")
@@ -660,27 +761,36 @@ async def list_users(user=Depends(require_admin)):
     std_rt = await ensure_reseller_standard_rate_table(rid)
     items = await db.users.find(q, {"_id": 0, "password": 0}).to_list(1000)
     reseller_cache: Dict[str, List[str]] = {}
-    scope_cache: Dict[str, str] = {}
+    routes_cache: Dict[str, Dict[str, Dict[str, bool]]] = {}
     for it in items:
         it_rid = it.get("reseller_id") or rid
         if it_rid:
             if it_rid not in reseller_cache:
                 reseller_cache[it_rid] = await _get_reseller_enabled_carrier_ids(it_rid)
-            if it_rid not in scope_cache:
-                scope_cache[it_rid] = await _get_reseller_effective_brt_scope(it_rid)
+            if it_rid not in routes_cache:
+                routes_cache[it_rid] = await _get_reseller_effective_routes(it_rid)
             allowed_for_res = reseller_cache[it_rid]
-            parent_brt_scope = scope_cache[it_rid]
+            parent_routes = routes_cache[it_rid]
         else:
             allowed_for_res = list(ALL_CARRIER_IDS)
-            parent_brt_scope = await _get_reseller_effective_brt_scope(None)
+            parent_routes = await _get_reseller_effective_routes(None)
 
         if "allowed_carriers" not in it or it["allowed_carriers"] is None:
             it["allowed_carriers"] = list(allowed_for_res)
         else:
             it["allowed_carriers"] = [c for c in it["allowed_carriers"] if c in allowed_for_res]
 
-        raw_u_sc = (it.get("carrier_scopes") or {}).get("brt")
-        it["carrier_scopes"] = {"brt": _intersect_scopes(parent_brt_scope, raw_u_sc)}
+        raw_u_routes = it.get("carrier_routes") or {}
+        legacy_u_brt = (it.get("carrier_scopes") or {}).get("brt")
+        u_routes_map: Dict[str, Dict[str, bool]] = {}
+        for cid in ALL_CARRIER_IDS:
+            child_rt = raw_u_routes.get(cid)
+            if child_rt is None and cid == "brt" and legacy_u_brt:
+                child_rt = _default_routes_for("brt", legacy_u_brt)
+            u_routes_map[cid] = _intersect_routes(cid, parent_routes[cid], child_rt)
+
+        it["carrier_routes"] = u_routes_map
+        it["carrier_scopes"] = {"brt": _routes_to_legacy_brt(u_routes_map["brt"])}
 
         if not it.get("rate_table_id") and std_rt:
             it["rate_table_id"] = std_rt["id"]
@@ -700,11 +810,18 @@ async def create_client_user(inp: CreateClientInput, admin=Depends(require_admin
     std_rt = await ensure_reseller_standard_rate_table(rid)
     rt_id = inp.rate_table_id if inp.rate_table_id else (std_rt["id"] if std_rt else None)
     reseller_carriers = await _get_reseller_enabled_carrier_ids(rid)
-    parent_brt_scope = await _get_reseller_effective_brt_scope(rid)
+    parent_routes = await _get_reseller_effective_routes(rid)
     requested_carriers = inp.allowed_carriers if inp.allowed_carriers is not None else reseller_carriers
     clean_carriers = [c for c in requested_carriers if c in reseller_carriers]
-    req_brt_scope = (inp.carrier_scopes or {}).get("brt")
-    clean_brt_scope = _intersect_scopes(parent_brt_scope, req_brt_scope)
+
+    req_routes = inp.carrier_routes or {}
+    legacy_brt = (inp.carrier_scopes or {}).get("brt")
+    clean_routes: Dict[str, Dict[str, bool]] = {}
+    for cid in ALL_CARRIER_IDS:
+        child_rt = req_routes.get(cid)
+        if child_rt is None and cid == "brt" and legacy_brt:
+            child_rt = _default_routes_for("brt", legacy_brt)
+        clean_routes[cid] = _intersect_routes(cid, parent_routes[cid], child_rt)
 
     doc = {
         "id": new_id(),
@@ -723,7 +840,8 @@ async def create_client_user(inp: CreateClientInput, admin=Depends(require_admin
         "billing_type": b_type,
         "rate_table_id": rt_id,
         "allowed_carriers": clean_carriers,
-        "carrier_scopes": {"brt": clean_brt_scope},
+        "carrier_routes": clean_routes,
+        "carrier_scopes": {"brt": _routes_to_legacy_brt(clean_routes["brt"])},
         "credit_balance": 0.0,
         "created_at": now_iso(),
     }
@@ -749,10 +867,23 @@ async def update_user(user_id: str, inp: UpdateUserInput, admin=Depends(require_
     if "allowed_carriers" in update and update["allowed_carriers"] is not None:
         reseller_carriers = await _get_reseller_enabled_carrier_ids(target.get("reseller_id"))
         update["allowed_carriers"] = [c for c in update["allowed_carriers"] if c in reseller_carriers]
-    if "carrier_scopes" in update and update["carrier_scopes"] is not None:
-        parent_brt_scope = await _get_reseller_effective_brt_scope(target.get("reseller_id"))
+
+    if "carrier_routes" in update and update["carrier_routes"] is not None:
+        parent_routes = await _get_reseller_effective_routes(target.get("reseller_id"))
+        clean_routes: Dict[str, Dict[str, bool]] = {}
+        for cid in ALL_CARRIER_IDS:
+            clean_routes[cid] = _intersect_routes(cid, parent_routes[cid], update["carrier_routes"].get(cid))
+        update["carrier_routes"] = clean_routes
+        update["carrier_scopes"] = {"brt": _routes_to_legacy_brt(clean_routes["brt"])}
+    elif "carrier_scopes" in update and update["carrier_scopes"] is not None:
+        parent_routes = await _get_reseller_effective_routes(target.get("reseller_id"))
         req_brt_sc = (update["carrier_scopes"] or {}).get("brt")
-        update["carrier_scopes"] = {"brt": _intersect_scopes(parent_brt_scope, req_brt_sc)}
+        brt_rt = _intersect_routes("brt", parent_routes["brt"], _default_routes_for("brt", req_brt_sc))
+        cur_u_routes = dict(target.get("carrier_routes") or {})
+        cur_u_routes["brt"] = brt_rt
+        update["carrier_routes"] = cur_u_routes
+        update["carrier_scopes"] = {"brt": _routes_to_legacy_brt(brt_rt)}
+
     if "rate_table_id" in update:
         await _validate_rate_table_ownership(
             target.get("reseller_id") if admin.get("role") != "super_admin" else None,
@@ -917,7 +1048,7 @@ def _zone_of(sender: Address, recipient: Address) -> dict:
             fd = 0
         sub = "NAZ-A" if fd <= 3 else ("NAZ-B" if fd <= 6 else "NAZ-C")
         return {"macro": "NAZ", "sub": sub, "is_extra_eu": False}
-    if r in EU_COUNTRIES:
+    if r in EU_COUNTRIES and (s in EU_COUNTRIES or s == "IT"):
         return {"macro": "UE", "sub": f"INT-{r}", "is_extra_eu": False}
     if r in EUROPE_EXTRA_COUNTRIES:
         return {"macro": "EUR-EXTRA", "sub": f"INT-{r}", "is_extra_eu": True}
@@ -991,45 +1122,38 @@ async def _reseller_markup_for_carrier(user: dict, carrier_id: str, zone_macro: 
     return {"freight_pct": 20.0, "surcharge_pct": 0.0}
 
 
-def _brt_zone_allowed(effective_scope: str, zone_macro: str) -> bool:
-    scope = _norm_scope(effective_scope, "both")
-    if scope == "italy_only":
-        return zone_macro == "NAZ"
-    if scope == "europe_only":
-        return zone_macro in ("UE", "EUR-EXTRA")
-    return zone_macro in ("NAZ", "UE", "EUR-EXTRA")
-
-
-async def _resolve_tenant_carrier_options(user: dict, zone_macro: str = "NAZ") -> dict:
+async def _resolve_tenant_carrier_options(
+    user: dict,
+    zone_macro: str = "NAZ",
+    route_key: str = "domestic",
+) -> dict:
     rid = user.get("reseller_id")
     master_doc = await db.system_settings.find_one({"id": "master_carriers"}, {"_id": 0})
     master_carriers = (master_doc or {}).get("carriers") or {}
     live_ids = get_live_carrier_ids()
+    eff_reseller_routes = await _get_reseller_effective_routes(rid)
 
     user_allowed = None
     if user.get("role") == "user" and user.get("allowed_carriers") is not None:
         user_allowed = set(user.get("allowed_carriers") or [])
 
-    user_brt_override = None
-    if user.get("role") == "user":
-        user_brt_override = (user.get("carrier_scopes") or {}).get("brt")
+    user_routes_raw = user.get("carrier_routes") or {} if user.get("role") == "user" else {}
+    user_brt_legacy = (user.get("carrier_scopes") or {}).get("brt") if user.get("role") == "user" else None
 
     if not rid:
         out = {}
         for c in MOCK_CARRIERS:
             cid = c["id"]
-            if cid in DOMESTIC_ONLY_CARRIER_IDS and zone_macro != "NAZ":
-                continue
             if not DEMO_MODE and cid not in live_ids:
                 continue
             m = master_carriers.get(cid) or {}
             if m.get("status") == "verified" or DEMO_MODE:
                 c_vals = dict(m.get("values") or {})
+                rt_map = eff_reseller_routes.get(cid) or _default_routes_for(cid)
+                if not rt_map.get(route_key, False):
+                    continue
                 if cid == "brt":
-                    eff_sc = _norm_scope(c_vals.get("service_scope"), "both")
-                    c_vals["service_scope"] = eff_sc
-                    if not _brt_zone_allowed(eff_sc, zone_macro):
-                        continue
+                    c_vals["service_scope"] = _routes_to_legacy_brt(rt_map)
                 out[cid] = {
                     "owner": "admin",
                     "code": m.get("primary_code", "DEMO-CODE"),
@@ -1045,7 +1169,6 @@ async def _resolve_tenant_carrier_options(user: dict, zone_macro: str = "NAZ") -
     if not res:
         return {}
     policies = res.get("carrier_policies") or {}
-    res_scopes = res.get("carrier_scopes") or {}
     custom_markups = res.get("admin_carrier_markups") or {}
     own_creds = res.get("carrier_credentials") or {}
     fee_admin = round(float(res.get("fee_on_admin_codes") or 0.0), 2)
@@ -1054,8 +1177,6 @@ async def _resolve_tenant_carrier_options(user: dict, zone_macro: str = "NAZ") -
 
     for c in MOCK_CARRIERS:
         cid = c["id"]
-        if cid in DOMESTIC_ONLY_CARRIER_IDS and zone_macro != "NAZ":
-            continue
         if not DEMO_MODE and cid not in live_ids:
             continue
         pol = policies.get(cid, "admin_only")
@@ -1066,17 +1187,23 @@ async def _resolve_tenant_carrier_options(user: dict, zone_macro: str = "NAZ") -
         if user_allowed is not None and cid not in user_allowed:
             continue
 
+        # Verifica autorizzazione direttrice (Domestico / Europa Exp-Imp-Cross / Mondo Exp-Imp-Cross)
+        rt_map = eff_reseller_routes.get(cid) or _default_routes_for(cid)
+        if user.get("role") == "user":
+            child_rt = user_routes_raw.get(cid)
+            if child_rt is None and cid == "brt" and user_brt_legacy:
+                child_rt = _default_routes_for("brt", user_brt_legacy)
+            rt_map = _intersect_routes(cid, rt_map, child_rt)
+
+        if not rt_map.get(route_key, False):
+            continue
+
         if pol == "admin_only":
             m = master_carriers.get(cid) or {}
             if m.get("status") == "verified" or DEMO_MODE:
                 c_vals = dict(m.get("values") or {})
                 if cid == "brt":
-                    m_sc = _norm_scope(c_vals.get("service_scope"), "both")
-                    r_sc = _intersect_scopes(m_sc, res_scopes.get("brt"))
-                    eff_sc = _intersect_scopes(r_sc, user_brt_override)
-                    c_vals["service_scope"] = eff_sc
-                    if not _brt_zone_allowed(eff_sc, zone_macro):
-                        continue
+                    c_vals["service_scope"] = _routes_to_legacy_brt(rt_map)
                 override = custom_markups.get(cid)
                 if override is not None:
                     pair = _eval_markup_pair(override, zone_macro, 0.0)
@@ -1097,12 +1224,7 @@ async def _resolve_tenant_carrier_options(user: dict, zone_macro: str = "NAZ") -
             if o.get("status") == "verified" or DEMO_MODE:
                 c_vals = dict(o.get("values") or {})
                 if cid == "brt":
-                    own_sc = _norm_scope(c_vals.get("service_scope"), "both")
-                    r_sc = _intersect_scopes(own_sc, res_scopes.get("brt"))
-                    eff_sc = _intersect_scopes(r_sc, user_brt_override)
-                    c_vals["service_scope"] = eff_sc
-                    if not _brt_zone_allowed(eff_sc, zone_macro):
-                        continue
+                    c_vals["service_scope"] = _routes_to_legacy_brt(rt_map)
                 out[cid] = {
                     "owner": "reseller",
                     "code": o.get("primary_code", "DEMO-RESELLER"),
@@ -1143,6 +1265,7 @@ def _build_quote_option(
     reseller_mk_pair: Dict[str, float],
     missing_surcharges: Optional[List[str]] = None,
     rate_source: str = "api",
+    surcharge_notes: Optional[List[Dict[str, str]]] = None,
 ) -> dict:
     admin_freight_pct = opt["admin_markup_percent"] if opt["owner"] == "admin" else 0.0
     admin_surch_pct = opt.get("admin_surcharge_markup_percent", 0.0) if opt["owner"] == "admin" else 0.0
@@ -1176,6 +1299,7 @@ def _build_quote_option(
         "rate_source": rate_source,
         "is_alternative": bool(missing_surcharges),
         "missing_surcharges": list(missing_surcharges or []),
+        "surcharge_notes": list(surcharge_notes or []),
         "carrier_cost": carrier_cost,
         "admin_markup_percent": admin_freight_pct,
         "admin_surcharge_markup_percent": admin_surch_pct,
@@ -1210,15 +1334,36 @@ def _requested_optional_surcharge_labels(svc: OptionalServices) -> List[str]:
     return labels
 
 
+def _default_live_surcharge_notes(cid: str, svc: OptionalServices) -> List[Dict[str, str]]:
+    notes: List[Dict[str, str]] = []
+    if svc.insurance and svc.insurance_value > 0:
+        notes.append({
+            "title": f"Assicurazione Merce ({cid.upper()})",
+            "description": "Copertura sul valore dichiarato della merce (richiede fattura/documento fiscale comprovante il valore).",
+        })
+    if svc.cod and svc.cod_amount > 0:
+        notes.append({
+            "title": f"Contrassegno ({cid.upper()})",
+            "description": "Incasso alla consegna secondo le modalità e i massimali previsti dal vettore.",
+        })
+    if svc.saturday_delivery:
+        notes.append({
+            "title": f"Consegna al Sabato ({cid.upper()})",
+            "description": "Consegna nella giornata di sabato nei CAP serviti dal network.",
+        })
+    return notes
+
+
 async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
     await _ensure_ddp_allowed(q, user)
     total_weight = sum(p.weight for p in q.parcels)
     vol_weight = sum((p.length * p.width * p.height) / 5000.0 for p in q.parcels)
     billed_weight = max(total_weight, vol_weight)
     zone_info = _zone_of(q.sender, q.recipient)
+    route_key = _classify_route_key(q.sender.country, q.recipient.country)
     is_docs = q.shipment_category == "documents" or q.parcel_type in ("documenti", "busta_documenti")
     customs_needed = zone_info["is_extra_eu"] and not is_docs
-    options = await _resolve_tenant_carrier_options(user, zone_info["macro"])
+    options = await _resolve_tenant_carrier_options(user, zone_info["macro"], route_key)
 
     effective_recipient = q.recipient.model_dump()
     if q.pickup_point:
@@ -1247,11 +1392,11 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
         reseller_mk_pair = await _reseller_markup_for_carrier(user, cid, zone_info["macro"])
         provider = get_provider(cid)
 
-        if provider and provider.is_configured() and (not DEMO_MODE or cid in ("gls", "brt")):
+        if provider and provider.is_configured() and (not DEMO_MODE or cid in ("gls", "brt", "poste")):
             if not opt["code"] and not DEMO_MODE:
                 continue
 
-            if cid in ("gls", "brt"):
+            if cid in ("gls", "brt", "poste"):
                 try:
                     rates = await provider.get_rates(
                         account_number=opt["code"],
@@ -1288,6 +1433,7 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
                                 reseller_mk_pair=reseller_mk_pair,
                                 missing_surcharges=None,
                                 rate_source=r_src,
+                                surcharge_notes=lr.get("surcharge_notes") or _default_live_surcharge_notes(cid, q.services),
                             )
                         )
                 except Exception as e:
@@ -1402,6 +1548,7 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
                             reseller_mk_pair=reseller_mk_pair,
                             missing_surcharges=matched_cfg["missing"] if is_alt else None,
                             rate_source="api",
+                            surcharge_notes=_default_live_surcharge_notes(cid, q.services) if not is_alt else [],
                         )
                     )
             elif last_err:
@@ -1428,6 +1575,7 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
                     reseller_mk_pair=reseller_mk_pair,
                     missing_surcharges=None,
                     rate_source="demo" if DEMO_MODE else "rate_card",
+                    surcharge_notes=_default_live_surcharge_notes(cid, q.services),
                 )
             )
 
@@ -1440,6 +1588,7 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
         "warnings": warnings,
         "billed_weight": round(billed_weight, 2),
         "zone": zone_info["macro"],
+        "route_key": route_key,
         "is_extra_eu": customs_needed,
     }
 
@@ -1454,6 +1603,7 @@ def _sanitize_quote_list_for_user(items: List[Dict[str, Any]]) -> List[Dict[str,
             "color": item["color"],
             "is_alternative": item.get("is_alternative", False),
             "missing_surcharges": item.get("missing_surcharges", []),
+            "surcharge_notes": item.get("surcharge_notes", []),
             "price": item["price"],
             "transit_days": item["transit_days"],
             "commit_hint": item.get("commit_hint", ""),
@@ -1475,6 +1625,7 @@ async def quote_shipment(q: QuoteRequest, user=Depends(require_approved)):
             "warnings": [],
             "billed_weight": full["billed_weight"],
             "zone": full["zone"],
+            "route_key": full["route_key"],
             "is_extra_eu": full["is_extra_eu"],
         }
     return full
@@ -1521,6 +1672,23 @@ def _demo_pickup_locations(address: Address, options: dict) -> List[Dict[str, An
             "hours": "Lun-Ven 08:30-18:30 · Sab 09:00-12:00",
             "lat": 45.4642,
             "lng": 9.1900,
+        })
+    if "poste" in options:
+        demo_list.append({
+            "id": "Z1625",
+            "carrier_id": "poste",
+            "carrier_name": "Poste Italiane",
+            "type": "Punto Poste Locker (Demo)" if cc == "IT" else "Locker Estero Poste (Demo)",
+            "name": f"Punto Poste / Locker {city}",
+            "address": "Via Roma 22" if cc == "IT" else "25 Avenue Mozart",
+            "postal_code": cap,
+            "city": city,
+            "province": prov,
+            "country": cc,
+            "distance_km": 0.5,
+            "hours": "24/7 Self-Service Locker",
+            "lat": 45.4650 if cc == "IT" else 48.8540,
+            "lng": 9.1890 if cc == "IT" else 2.2750,
         })
     if "dhl" in options:
         demo_list.append({
@@ -1581,7 +1749,8 @@ async def search_pickup_locations(inp: SearchLocationsInput, user=Depends(requir
     """Cerca punti di ritiro / locker / fermo deposito per tutti i corrieri attivi sulla tratta."""
     cc = (inp.address.country or "IT").strip().upper()
     zone_macro = "NAZ" if cc == "IT" else ("UE" if cc in EU_COUNTRIES else "WORLD")
-    options = await _resolve_tenant_carrier_options(user, zone_macro)
+    route_key = "domestic" if cc == "IT" else ("europe_export" if cc in ALL_EUROPE_SET else "world_export")
+    options = await _resolve_tenant_carrier_options(user, zone_macro, route_key)
 
     if DEMO_MODE:
         demo_locs = _demo_pickup_locations(inp.address, options)
@@ -1601,7 +1770,7 @@ async def search_pickup_locations(inp: SearchLocationsInput, user=Depends(requir
         c_vals = (options.get(cid) or {}).get("carrier_values") or {}
         if cid == "gls":
             tasks.append(provider.search_locations(inp.address.model_dump(), carrier_values=c_vals))
-        elif cid in ("dhl", "brt"):
+        elif cid in ("dhl", "brt", "poste"):
             tasks.append(provider.search_locations(inp.address.model_dump(), radius_km=inp.radius_km, carrier_values=c_vals))
         else:
             tasks.append(provider.search_locations(inp.address.model_dump(), radius_km=inp.radius_km))
@@ -1685,13 +1854,13 @@ async def _validate_generic_address_osm(addr: Address) -> Dict[str, Any]:
 async def validate_shipment_address(inp: ValidateAddressInput, user=Depends(require_approved)):
     if DEMO_MODE:
         return {"supported": False}
-    if inp.carrier_id in ("brt", "dhl"):
+    if inp.carrier_id in ("brt", "dhl", "poste"):
         return await _validate_generic_address_osm(inp.address)
     provider = get_provider(inp.carrier_id)
     if not provider or not provider.is_configured():
         return {"supported": False}
     if inp.carrier_id == "gls":
-        opts = await _resolve_tenant_carrier_options(user, "NAZ")
+        opts = await _resolve_tenant_carrier_options(user, "NAZ", "domestic")
         gls_vals = (opts.get("gls") or {}).get("carrier_values") or {}
         return await provider.validate_address(inp.address.model_dump(), carrier_values=gls_vals)
     return await provider.validate_address(inp.address.model_dump())
@@ -1960,7 +2129,7 @@ async def _dispatch_shipment_to_carrier(shipment: dict, already_paid_instant: bo
                     "close_time": pk_close,
                     "remarks": pk_remarks,
                 }
-                if cid in ("dhl", "brt"):
+                if cid in ("dhl", "brt", "poste"):
                     pk_kwargs["carrier_values"] = c_vals
                 pk_res = await provider.schedule_pickup(**pk_kwargs)
                 pickup_doc = {
@@ -2078,7 +2247,8 @@ async def create_shipment(inp: CreateShipmentInput, user=Depends(require_approve
         raise HTTPException(400, "Servizio corriere non disponibile o non più quotabile per questa tratta")
 
     zone_info = _zone_of(effective_quote.sender, effective_quote.recipient)
-    options = await _resolve_tenant_carrier_options(user, zone_info["macro"])
+    route_key = _classify_route_key(effective_quote.sender.country, effective_quote.recipient.country)
+    options = await _resolve_tenant_carrier_options(user, zone_info["macro"], route_key)
     opt = options.get(inp.carrier_id)
     if not opt:
         raise HTTPException(400, "Configurazione corriere non trovata")
@@ -2287,7 +2457,7 @@ async def _sync_live_tracking(s: dict) -> dict:
         return s
 
     cid = s.get("carrier_id")
-    if cid in ("gls", "dhl", "brt"):
+    if cid in ("gls", "dhl", "brt", "poste"):
         c_vals = await _get_shipment_carrier_values(s)
         live = await provider.track_shipment(s.get("tracking_number", ""), carrier_values=c_vals)
     else:
@@ -2401,7 +2571,7 @@ async def book_shipment_pickup(sid: str, inp: PickupRequestInput, user=Depends(r
                 "close_time": inp.close_time,
                 "remarks": inp.remarks or "",
             }
-            if cid in ("dhl", "brt"):
+            if cid in ("dhl", "brt", "poste"):
                 pk_kwargs["carrier_values"] = await _get_shipment_carrier_values(s)
             pk = await provider.schedule_pickup(**pk_kwargs)
             pickup_doc = {
@@ -2463,7 +2633,7 @@ async def cancel_shipment_pickup(sid: str, user=Depends(require_approved)):
                 "scheduled_date": pk.get("scheduled_date", ""),
                 "location": pk.get("location", ""),
             }
-            if cid in ("dhl", "brt"):
+            if cid in ("dhl", "brt", "poste"):
                 cp_kwargs["carrier_values"] = await _get_shipment_carrier_values(s)
             await provider.cancel_pickup(**cp_kwargs)
         except Exception as e:
