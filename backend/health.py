@@ -205,7 +205,41 @@ async def deep_diagnostic_check(_=Depends(require_super_admin_health)):
             "latency_ms": round((time.time() - t0) * 1000, 2),
         }
 
-    # 5. Lookup CAP (Zippopotam)
+    # 5. Connettore Poste Italiane (Poste Delivery Business API)
+    t0 = time.time()
+    poste_env = os.getenv("POSTE_ENV", "collaudo").strip().lower()
+    poste_url = (
+        "https://apiw.gp.posteitaliane.it/gp/internet/user/sessions"
+        if poste_env in ("production", "prod")
+        else "https://apid.gp.posteitaliane.it/dev/kindergarden/user/sessions"
+    )
+    try:
+        async with httpx.AsyncClient(timeout=4.0) as client:
+            resp = await client.post(poste_url, json={})
+            if resp.status_code in [200, 400, 401, 403, 405, 415]:
+                results["poste_carrier"] = {
+                    "status": "operational",
+                    "mode": "production" if poste_env in ("production", "prod") else "sandbox",
+                    "latency_ms": round((time.time() - t0) * 1000, 2),
+                    "http_status": resp.status_code,
+                }
+            else:
+                results["poste_carrier"] = {
+                    "status": "degraded",
+                    "mode": "production" if poste_env in ("production", "prod") else "sandbox",
+                    "http_status": resp.status_code,
+                    "latency_ms": round((time.time() - t0) * 1000, 2),
+                }
+    except Exception as e:
+        logger.warning("Deep health Poste error: %s", e)
+        results["poste_carrier"] = {
+            "status": "unreachable",
+            "mode": "production" if poste_env in ("production", "prod") else "sandbox",
+            "error": "Endpoint Poste Delivery Business non raggiungibile",
+            "latency_ms": round((time.time() - t0) * 1000, 2),
+        }
+
+    # 6. Lookup CAP (Zippopotam)
     t0 = time.time()
     try:
         async with httpx.AsyncClient(timeout=3.5) as client:
@@ -222,7 +256,7 @@ async def deep_diagnostic_check(_=Depends(require_super_admin_health)):
             "latency_ms": round((time.time() - t0) * 1000, 2),
         }
 
-    # 6. Validazione Vie & Civici (OpenStreetMap Nominatim)
+    # 7. Validazione Vie & Civici (OpenStreetMap Nominatim)
     t0 = time.time()
     try:
         async with httpx.AsyncClient(timeout=4.0, headers={"User-Agent": "SpedPortal-Diagnostics/1.0"}) as client:
@@ -242,7 +276,7 @@ async def deep_diagnostic_check(_=Depends(require_super_admin_health)):
             "latency_ms": round((time.time() - t0) * 1000, 2),
         }
 
-    # 7. Mappe Interattive & Tile Server (OpenStreetMap Tiles)
+    # 8. Mappe Interattive & Tile Server (OpenStreetMap Tiles)
     t0 = time.time()
     try:
         async with httpx.AsyncClient(timeout=4.0, headers={"User-Agent": "SpedPortal-Diagnostics/1.0"}) as client:
@@ -259,7 +293,7 @@ async def deep_diagnostic_check(_=Depends(require_super_admin_health)):
             "latency_ms": round((time.time() - t0) * 1000, 2),
         }
 
-    # 8. Asset Bandierine Nazioni (FlagCDN)
+    # 9. Asset Bandierine Nazioni (FlagCDN)
     t0 = time.time()
     try:
         async with httpx.AsyncClient(timeout=3.0) as client:
@@ -276,7 +310,7 @@ async def deep_diagnostic_check(_=Depends(require_super_admin_health)):
             "latency_ms": round((time.time() - t0) * 1000, 2),
         }
 
-    # 9. Servizio Email (Resend)
+    # 10. Servizio Email (Resend)
     t0 = time.time()
     resend_api_key = os.getenv("RESEND_API_KEY", "")
     if not resend_api_key:
