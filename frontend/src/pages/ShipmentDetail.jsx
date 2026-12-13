@@ -67,7 +67,7 @@ export default function ShipmentDetail() {
       setS(r.data);
       await refresh();
       if (r.data?.cancel_warning) {
-        toast.warning("Spedizione annullata su SpedPortal. Leggi l'avviso operativo BRT.", { duration: 8000 });
+        toast.warning(`Spedizione annullata su SpedPortal. Leggi l'avviso operativo ${s.carrier_name}.`, { duration: 8000 });
       } else {
         toast.success("Spedizione annullata con successo");
       }
@@ -190,12 +190,14 @@ export default function ShipmentDetail() {
         </div>
       </div>
 
-      {/* Avviso Operativo Cancellazione BRT (-151 / Autoconferma lato filiale) */}
+      {/* Avviso Operativo Cancellazione Corriere */}
       {s.cancel_warning && (
         <div className="bg-amber-50 border-2 border-amber-300 rounded-sm p-4 flex items-start gap-3 text-amber-950">
           <Warning size={22} weight="fill" className="text-amber-600 shrink-0 mt-0.5" />
           <div className="text-xs space-y-1">
-            <div className="font-bold text-sm text-amber-900">Avviso Operativo Corriere (Annullamento BRT)</div>
+            <div className="font-bold text-sm text-amber-900">
+              Avviso Operativo Corriere (Annullamento {s.carrier_name})
+            </div>
             <p className="leading-relaxed">{s.cancel_warning}</p>
           </div>
         </div>
