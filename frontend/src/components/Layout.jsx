@@ -35,7 +35,6 @@ export default function Layout({ children }) {
   const nav = useNavigate();
   const [open, setOpen] = useState(false);
 
-  // Modale Cambio Password
   const [pwOpen, setPwOpen] = useState(false);
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
@@ -70,7 +69,7 @@ export default function Layout({ children }) {
   const adminNav = [
     { to: "/admin/users", icon: Users, label: "Sub-Clienti & Contabilità", ok: show("sub_clients") },
     { to: "/admin/rates", icon: CurrencyEur, label: "Margini Clienti", ok: show("rate_tables") },
-    { to: "/admin/carriers", icon: Key, label: "I Miei Corrieri", ok: !!user?.can_manage_own_carriers },
+    { to: "/admin/carriers", icon: Key, label: "I Miei Corrieri", ok: isReseller || !!user?.can_manage_own_carriers },
     { to: "/admin/preferences", icon: Sliders, label: "Le Mie Preferenze", ok: isReseller },
     { to: "/admin/broadcasts", icon: Megaphone, label: "Comunicazioni", ok: show("broadcasts") },
   ].filter((x) => x.ok);
@@ -214,7 +213,6 @@ export default function Layout({ children }) {
         <main className="flex-1 p-6 lg:p-10 max-w-7xl w-full mx-auto">{children}</main>
       </div>
 
-      {/* Dialog Cambio Password */}
       <Dialog open={pwOpen} onOpenChange={setPwOpen}>
         <DialogContent className="max-w-md rounded-sm">
           <DialogHeader>
