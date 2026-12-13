@@ -8,10 +8,11 @@ import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { toast } from "sonner";
-import { MapPin, MagnifyingGlass, Clock, Storefront } from "@phosphor-icons/react";
+import { MapPin, MagnifyingGlass, Clock } from "@phosphor-icons/react";
 
 const CARRIER_TABS = [
   { id: "all", label: "Tutti i corrieri" },
+  { id: "poste", label: "Poste / Punto Poste / Locker" },
   { id: "brt", label: "BRT Fermopoint / PUDO" },
   { id: "dpd", label: "DPD Pickup" },
   { id: "dhl", label: "DHL ServicePoint / Locker" },
@@ -21,6 +22,7 @@ const CARRIER_TABS = [
 ];
 
 const CARRIER_PIN_COLORS = {
+  poste: "#003399",
   brt: "#C8102E",
   dpd: "#DC0032",
   dhl: "#D40511",
@@ -131,7 +133,7 @@ export default function PickupPointModal({
   }, [open]);
 
   const countsByCarrier = useMemo(() => {
-    const counts = { all: locations.length, brt: 0, dpd: 0, dhl: 0, ups: 0, tnt: 0, gls: 0 };
+    const counts = { all: locations.length, poste: 0, brt: 0, dpd: 0, dhl: 0, ups: 0, tnt: 0, gls: 0 };
     locations.forEach((loc) => {
       const cid = (loc.carrier_id || "").toLowerCase();
       if (counts[cid] !== undefined) counts[cid] += 1;
@@ -149,7 +151,6 @@ export default function PickupPointModal({
     [filteredLocations]
   );
 
-  // Mappa interattiva bidirezionale tramite Leaflet CDN
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
@@ -264,7 +265,6 @@ export default function PickupPointModal({
         </DialogHeader>
 
         <div className="space-y-4 text-xs">
-          {/* Barra di ricerca */}
           <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 bg-slate-50 border border-slate-200 p-3.5 rounded-sm items-end">
             <div className="sm:col-span-3">
               <Label className="label-caps text-[10px]">Nazione</Label>
@@ -324,13 +324,9 @@ export default function PickupPointModal({
             </div>
           </div>
 
-          {/* Tab Corrieri con contatori */}
           <div className="flex flex-wrap gap-2">
             {CARRIER_TABS.map((t) => {
               const cnt = countsByCarrier[t.id] ?? 0;
-              if (t.id !== "all" && cnt === 0 && (t.id === "brt" || t.id === "dpd")) {
-                // Mostra comunque i tab principali oppure nascondi quelli a 0 se non rilevanti
-              }
               const isAct = activeTab === t.id;
               return (
                 <button
@@ -349,7 +345,6 @@ export default function PickupPointModal({
             })}
           </div>
 
-          {/* Lista punti a sinistra + Mappa interattiva a destra */}
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
             <div className="lg:col-span-6 space-y-2.5 max-h-96 overflow-y-auto pr-1">
               {loading && (
