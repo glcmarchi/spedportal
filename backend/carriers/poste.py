@@ -5,7 +5,7 @@ import math
 import time
 import base64
 import logging
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional, Tuple
 import httpx
 import openpyxl
@@ -20,7 +20,6 @@ POSTE_PROD_BASE = "https://apiw.gp.posteitaliane.it/gp/internet"
 POSTE_COLLAUDO_SCOPE = "api://8f0f2c58-19a8-45ef-9f9e-8bcb0acc7657/.default"
 POSTE_PROD_SCOPE = "https://postemarketplace.onmicrosoft.com/d6a78063-5570-4a87-bbd7-07326e6855d1/.default"
 
-# Cache token OAuth2 per client_id + environment
 _TOKEN_CACHE: Dict[str, Dict[str, Any]] = {}
 
 EU_POSTE_COUNTRIES = {
@@ -40,7 +39,6 @@ ITALY_MINOR_ISLANDS_CAPS = {
     "80079", "80081", "90010", "91017", "91023", "92010", "98050", "98055",
 }
 
-# Mappatura ISO2 -> ISO4 richiesta dalle API Poste Delivery Business
 ISO2_TO_ISO4: Dict[str, str] = {
     "IT": "ITA1", "SM": "SMR1", "VA": "VAT1",
     "AT": "AUT1", "BE": "BEL1", "BG": "BGR1", "HR": "HRV1", "CY": "CYP1",
@@ -70,10 +68,50 @@ def _is_italian_island(postal_code: str) -> bool:
     return cap[:2] in ITALY_ISLAND_PREFIXES or cap in ITALY_MINOR_ISLANDS_CAPS
 
 
+def default_poste_limits() -> Dict[str, Any]:
+    return {
+        "max_parcel_weight_kg": 30.0,
+        "intl_max_parcel_weight_kg": 70.0,
+        "max_side_cm": 150.0,
+        "max_sum_sides_cm": 225.0,
+        "intl_max_side_cm": 200.0,
+        "intl_max_sum_sides_cm": 330.0,
+        "pudo_max_weight_kg": 15.0,
+        "pudo_max_dimensions_cm": "36x37x56",
+        "allow_multicollo_it": True,
+        "allow_multicollo_intl": False,
+    }
+
+
+def normalize_poste_limits(raw: Any) -> Dict[str, Any]:
+    base = default_poste_limits()
+    if not isinstance(raw, dict):
+        return base
+    out = dict(base)
+    for k in (
+        "max_parcel_weight_kg", "intl_max_parcel_weight_kg",
+        "max_side_cm", "max_sum_sides_cm",
+        "intl_max_side_cm", "intl_max_sum_sides_cm",
+        "pudo_max_weight_kg",
+    ):
+        if k in raw and raw[k] is not None:
+            try:
+                out[k] = round(max(1.0, float(raw[k])), 1)
+            except Exception:
+                pass
+    if "pudo_max_dimensions_cm" in raw and raw["pudo_max_dimensions_cm"]:
+        out["pudo_max_dimensions_cm"] = str(raw["pudo_max_dimensions_cm"]).strip()[:20]
+    if "allow_multicollo_it" in raw:
+        out["allow_multicollo_it"] = bool(raw["allow_multicollo_it"])
+    if "allow_multicollo_intl" in raw:
+        out["allow_multicollo_intl"] = bool(raw["allow_multicollo_intl"])
+    return out
+
+
 def default_poste_rate_card() -> Dict[str, Any]:
     return {
-        "volumetric_kg_per_mc": 300.0,         # Nazionale: 300 kg/m3 (/3333)
-        "europe_volumetric_kg_per_mc": 200.0,  # Internazionale: 200 kg/m3 (/5000)
+        "volumetric_kg_per_mc": 300.0,
+        "europe_volumetric_kg_per_mc": 200.0,
         "tiers": [
             {"min_kg": 0.0, "max_kg": 2.0, "base_cost": 4.50, "extra_cost": 0.0},
             {"min_kg": 2.0, "max_kg": 5.0, "base_cost": 5.20, "extra_cost": 0.0},
@@ -110,6 +148,7 @@ def default_poste_rate_card() -> Dict[str, Any]:
         "residential_fixed": 0.0,
         "saturday_fixed": 6.00,
         "neutral_fixed": 0.0,
+        "limits": default_poste_limits(),
     }
 
 
@@ -135,6 +174,7 @@ def empty_poste_rate_card() -> Dict[str, Any]:
         "residential_fixed": 0.0,
         "saturday_fixed": 0.0,
         "neutral_fixed": 0.0,
+        "limits": default_poste_limits(),
     }
 
 
@@ -190,6 +230,7 @@ def normalize_poste_rate_card(raw: Any, use_empty_fallback: bool = False) -> Dic
                 out[num_key] = round(max(0.0, float(raw[num_key])), 2)
             except Exception:
                 pass
+    out["limits"] = normalize_poste_limits(raw.get("limits"))
     return out
 
 
@@ -263,10 +304,14 @@ def _poste_env_config(carrier_values: Optional[Dict[str, Any]]) -> Tuple[str, st
     client_id = (vals.get("client_id") or os.environ.get("POSTE_CLIENT_ID") or "").strip()
     secret_key = (vals.get("secret_key") or os.environ.get("POSTE_SECRET_KEY") or "").strip()
     cdc = (vals.get("cdc") or os.environ.get("POSTE_CDC") or "").strip()
-    env_mode = str(vals.get("environment") or os.environ.get("POSTE_ENV") or "collaudo").strip().lower()
-    if env_mode == "production" or env_mode == "prod":
-        return client_id, secret_key, cdc, POSTE_PROD_BASE, POSTE_PROD_SCOPE
-    return client_id, secret_key, cdc, POSTE_COLLAUDO_BASE, POSTE_COLLAUDO_SCOPE
+
+    custom_base = os.environ.get("POSTE_BASE_URL", "").strip().rstrip("/")
+    env_mode = os.environ.get("POSTE_ENV", "collaudo").strip().lower()
+    is_prod = env_mode in ("production", "prod") or ("apiw.gp.posteitaliane.it" in custom_base)
+
+    base_url = custom_base or (POSTE_PROD_BASE if is_prod else POSTE_COLLAUDO_BASE)
+    scope = POSTE_PROD_SCOPE if is_prod else POSTE_COLLAUDO_SCOPE
+    return client_id, secret_key, cdc, base_url, scope
 
 
 async def _get_poste_token(client_id: str, secret_key: str, base_url: str, scope: str) -> str:
@@ -414,7 +459,14 @@ class PosteProvider(CarrierProvider):
         is_domestic = r_cc == "IT"
         is_europe = (not is_domestic) and (r_cc in EU_POSTE_COUNTRIES or r_cc in ("GB", "UK", "CH", "NO"))
 
-        # Vincoli tecnici Poste Delivery Business (Manuale v1.9 par. 5.7.2 & InfoNazioni)
+        rc = normalize_poste_rate_card(rate_card, use_empty_fallback=False)
+        lim = normalize_poste_limits(rc.get("limits"))
+
+        if is_domestic and not lim["allow_multicollo_it"] and len(parcels) > 1:
+            return []
+        if not is_domestic and not lim["allow_multicollo_intl"] and len(parcels) > 1:
+            return []
+
         for p in parcels:
             w = float(p.get("weight", 0))
             l_side = float(p.get("length", 0))
@@ -423,17 +475,12 @@ class PosteProvider(CarrierProvider):
             max_side = max(l_side, w_side, h_side)
             sum_sides = l_side + w_side + h_side
             if is_domestic:
-                if w > 30.0 or max_side > 150.0 or sum_sides > 225.0:
+                if w > lim["max_parcel_weight_kg"] or max_side > lim["max_side_cm"] or sum_sides > lim["max_sum_sides_cm"]:
                     return []
             else:
-                # Estero B2C/B2B: limite max 30 kg per retail / 70 kg per business e somma lati 300 cm
-                if w > 70.0 or max_side > 200.0 or sum_sides > 330.0:
-                    return []
-                if len(parcels) > 1:
-                    # PDB Internazionale standard/plus è monocollo
+                if w > lim["intl_max_parcel_weight_kg"] or max_side > lim["intl_max_side_cm"] or sum_sides > lim["intl_max_sum_sides_cm"]:
                     return []
 
-        rc = normalize_poste_rate_card(rate_card, use_empty_fallback=False)
         kg_mc = rc["volumetric_kg_per_mc"] if is_domestic else rc["europe_volumetric_kg_per_mc"]
         billed_w = self._compute_billed_weight(parcels, kg_mc)
 
@@ -459,7 +506,6 @@ class PosteProvider(CarrierProvider):
             extra_kg = math.ceil(max(0.0, billed_w - float(last["max_kg"])))
             base_freight = round(float(last["base_cost"]) + float(last.get("extra_cost") or 0.0) + extra_kg * over_per_kg, 2)
 
-        # Supplementi nativi & accessori Poste
         surcharge_list: List[Dict[str, Any]] = []
         surcharge_notes: List[Dict[str, str]] = []
 
@@ -471,7 +517,6 @@ class PosteProvider(CarrierProvider):
                 "amount": round(rc["islands_surcharge"], 2),
             })
 
-        # Collo fuori misura / voluminoso (lato > 100 cm o somma 3 lati > 150 cm)
         is_oversize = any(
             max(float(p.get("length", 0)), float(p.get("width", 0)), float(p.get("height", 0))) > 100.0
             or (float(p.get("length", 0)) + float(p.get("width", 0)) + float(p.get("height", 0))) > 150.0
@@ -486,9 +531,9 @@ class PosteProvider(CarrierProvider):
 
         if cod_amount and cod_amount > 0:
             if not is_domestic and not is_europe:
-                return []  # Contrassegno Poste non disponibile Extra-UE
+                return []
             if cod_amount > 12499.0:
-                return []  # Massimale assegno Poste € 12.499
+                return []
             cod_fee = round(rc["cod_fixed"] + (cod_amount * (rc["cod_percent"] / 100.0)), 2)
             if cod_fee > 0:
                 surcharge_list.append({
@@ -506,7 +551,7 @@ class PosteProvider(CarrierProvider):
 
         if insured_value and insured_value > 0:
             if insured_value > 50000.0:
-                return []  # Massimale Copertura Full Poste € 50.000
+                return []
             ins_fee = round(max(rc["insurance_min"], insured_value * (rc["insurance_percent"] / 100.0)), 2)
             if ins_fee > 0:
                 surcharge_list.append({
@@ -703,7 +748,6 @@ class PosteProvider(CarrierProvider):
                 item_obj["nationality"] = s_cc
             declared_list.append(item_obj)
 
-        # Accessori Poste (Manuale v1.9 par. 5.1 & 5.6)
         services_map: Dict[str, Any] = {}
         if cod_amount and cod_amount > 0:
             pay_mode = "CON" if cod_amount <= 2999.0 else "ABM"
@@ -866,8 +910,6 @@ class PosteProvider(CarrierProvider):
         carrier_values: Optional[Dict[str, Any]] = None,
         **kwargs,
     ) -> Dict[str, Any]:
-        # Le API REST Poste Delivery Business v1.9 non espongono un endpoint deleteWaybill:
-        # Poste fattura esclusivamente le LdV effettivamente accettate/lette a sistema.
         notice = (
             f"Spedizione {tracking_number} annullata su SpedPortal. Nota operativa Poste Italiane: "
             "le API Poste Delivery Business non richiedono cancellazione telematica della lettera di vettura "
@@ -955,7 +997,6 @@ class PosteProvider(CarrierProvider):
         radius_km: int = 15,
         carrier_values: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
-        """Cerca Punto Poste (RTZ), Punto Poste Locker (APT) e Ufficio Postale / Fermo Posta (FMP)."""
         client_id, secret_key, _, base_url, scope = _poste_env_config(carrier_values)
         cc = (address.get("country") or "IT").strip().upper()
         cap = re.sub(r"\D", "", str(address.get("postal_code") or ""))[:5]
@@ -996,7 +1037,6 @@ class PosteProvider(CarrierProvider):
                             if not ocode or ocode in seen_codes:
                                 continue
                             seen_codes.add(ocode)
-                            # Nota Manuale Poste v1.9 par. 12: YDegree = Latitudine, XDegree = Longitudine
                             try:
                                 lat_v = float(str(dp.get("YDegree") or "").strip())
                                 lng_v = float(str(dp.get("XDegree") or "").strip())
@@ -1034,7 +1074,6 @@ class PosteProvider(CarrierProvider):
                 logger.warning("Poste deliveryPoint warning: %s", e)
                 return []
 
-        # Estero (PDB International Plus via /locationFinder)
         try:
             token = await _get_poste_token(client_id, secret_key, base_url, scope)
             async with httpx.AsyncClient(timeout=15.0) as client:
