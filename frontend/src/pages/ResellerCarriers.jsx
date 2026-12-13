@@ -7,7 +7,17 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { toast } from "sonner";
-import { Key, CheckCircle, ShieldCheck, Lock, Table, UploadSimple, Plus, Trash, Truck, FloppyDisk } from "@phosphor-icons/react";
+import { Key, CheckCircle, ShieldCheck, Lock, Table, UploadSimple, Plus, Trash, Truck, FloppyDisk, Info } from "@phosphor-icons/react";
+
+const ROUTE_LABELS = [
+  ["domestic", "Italia"],
+  ["europe_export", "Europa Export"],
+  ["europe_import", "Europa Import"],
+  ["europe_cross", "Europa Cross-Trade"],
+  ["world_export", "Mondo Export"],
+  ["world_import", "Mondo Import"],
+  ["world_cross", "Mondo Cross-Trade"],
+];
 
 const EMPTY_GLS_RATE_CARD = {
   volumetric_kg_per_mc: 250,
@@ -29,10 +39,71 @@ const EMPTY_GLS_RATE_CARD = {
   pickup_fixed: 0,
 };
 
+function renderCarrierLimitsBox(cid, limitsObj) {
+  if (!limitsObj) return null;
+  if (limitsObj.note) {
+    return (
+      <div className="bg-slate-50 border border-slate-200 rounded-sm p-2.5 text-[11px] text-slate-600 flex items-center gap-1.5">
+        <Info size={14} className="text-slate-500 shrink-0" />
+        <span>{limitsObj.note}</span>
+      </div>
+    );
+  }
+  if (cid === "gls") {
+    return (
+      <div className="bg-slate-50 border border-slate-200 rounded-sm p-2.5 text-[11px] text-slate-700 space-y-1">
+        <div className="font-bold text-slate-800 flex items-center gap-1">
+          <Info size={13} className="text-blue-600" /> Limiti Tecnici & Fattibilità GLS
+        </div>
+        <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 text-slate-600">
+          <span>Max collo: <b>{limitsObj.max_parcel_weight_kg ?? 70} kg</b></span>
+          <span>Max spedizione: <b>{limitsObj.max_shipment_weight_kg ?? 500} kg</b></span>
+          <span>Lato max: <b>{limitsObj.max_side_cm ?? 200} cm</b></span>
+          <span>Somma 3 lati: <b>{limitsObj.max_sum_sides_cm ?? 300} cm</b></span>
+        </div>
+      </div>
+    );
+  }
+  if (cid === "brt") {
+    return (
+      <div className="bg-slate-50 border border-slate-200 rounded-sm p-2.5 text-[11px] text-slate-700 space-y-1">
+        <div className="font-bold text-slate-800 flex items-center gap-1">
+          <Info size={13} className="text-red-600" /> Limiti Tecnici & Fattibilità BRT / DPD
+        </div>
+        <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 text-slate-600">
+          <span>BRT IT max collo: <b>{limitsObj.max_parcel_weight_kg ?? 50} kg</b></span>
+          <span>DPD UE max collo: <b>{limitsObj.dpd_max_parcel_weight_kg ?? 31.5} kg</b></span>
+          <span>Lato max IT/UE: <b>{limitsObj.max_side_cm ?? 180}/{limitsObj.dpd_max_side_cm ?? 175} cm</b></span>
+          <span>Somma 3 lati: <b>{limitsObj.max_sum_sides_cm ?? 300} cm</b></span>
+        </div>
+      </div>
+    );
+  }
+  if (cid === "poste") {
+    return (
+      <div className="bg-slate-50 border border-slate-200 rounded-sm p-2.5 text-[11px] text-slate-700 space-y-1">
+        <div className="font-bold text-slate-800 flex items-center gap-1">
+          <Info size={13} className="text-amber-600" /> Limiti Tecnici Poste Delivery Business
+        </div>
+        <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 text-slate-600">
+          <span>Max collo IT: <b>{limitsObj.max_parcel_weight_kg ?? 30} kg</b></span>
+          <span>Max collo Estero: <b>{limitsObj.intl_max_parcel_weight_kg ?? 70} kg</b></span>
+          <span>Lato max / Somma: <b>{limitsObj.max_side_cm ?? 150} / {limitsObj.max_sum_sides_cm ?? 225} cm</b></span>
+          <span>Punto Poste/Locker: <b>max {limitsObj.pudo_max_weight_kg ?? 15} kg ({limitsObj.pudo_max_dimensions_cm || "36x37x56"} cm)</b></span>
+        </div>
+      </div>
+    );
+  }
+  return null;
+}
+
 export default function ResellerCarriers() {
   const { refresh } = useAuth();
   const [carriers, setCarriers] = useState([]);
+  const [carrierRoutes, setCarrierRoutes] = useState({});
+  const [carrierLimits, setCarrierLimits] = useState({});
   const [fee, setFee] = useState(0);
+  const [feeAdmin, setFeeAdmin] = useState(0);
   const [drafts, setDrafts] = useState({});
 
   const [glsCardOpen, setGlsCardOpen] = useState(false);
@@ -51,11 +122,40 @@ export default function ResellerCarriers() {
 
   const load = () => {
     api.get("/reseller/carriers").then(r => {
-      const list = r.data.carriers || [];
-      setCarriers(list);
-      setFee(r.data.per_shipment_fee || 0);
+      const data = r.data || {};
+      const catalog = data.catalog || [];
+      const policies = data.policies || {};
+      const credentials = data.credentials || {};
+      const schemas = data.schemas || {};
+
+      setCarrierRoutes(data.carrier_routes || {});
+      setCarrierLimits(data.carrier_limits || {});
+      setFee(data.per_shipment_fee || 0);
+      setFeeAdmin(data.fee_on_admin_codes || 0);
+
+      const mergedList = catalog
+        .filter((item) => (policies[item.id] || "admin_only") !== "disabled")
+        .map((item) => {
+          const cid = item.id;
+          const pol = policies[cid] || "admin_only";
+          const schema = schemas[cid] || {};
+          const own = credentials[cid] || {};
+          return {
+            carrier_id: cid,
+            name: schema.name || item.name,
+            policy: pol,
+            can_configure_own: pol === "reseller_only",
+            auth_type: schema.auth_type || "credentials",
+            auth_note: schema.auth_note || "",
+            fields: schema.fields || [],
+            own_config: own,
+          };
+        });
+
+      setCarriers(mergedList);
+
       const d = {};
-      list.forEach(c => {
+      mergedList.forEach(c => {
         d[c.carrier_id] = { ...(c.own_config?.values || {}) };
         if (c.carrier_id === "gls") {
           setGlsCardDraft(
@@ -120,8 +220,7 @@ export default function ResellerCarriers() {
   const authenticate = async (c) => {
     try {
       await api.put(`/reseller/carriers/${c.carrier_id}`, { values: drafts[c.carrier_id] || {} });
-      await api.post(`/reseller/carriers/${c.carrier_id}/authenticate`);
-      toast.success(`Account ${c.name} verificato e attivo!`);
+      toast.success(`Account ${c.name} salvato e attivo!`);
       load();
     } catch (err) {
       toast.error(err?.response?.data?.detail || "Errore verifica account");
@@ -137,7 +236,10 @@ export default function ResellerCarriers() {
   const saveGlsRateCard = async () => {
     setSavingGlsCard(true);
     try {
-      const r = await api.put("/reseller/carriers/gls/rate-card", { rate_card: glsCardDraft });
+      const r = await api.put("/reseller/carriers/gls", {
+        values: drafts.gls || {},
+        rate_card: glsCardDraft,
+      });
       if (r.data?.rate_card) setGlsCardDraft(r.data.rate_card);
       toast.success("Listino costi GLS salvato!");
       setGlsCardOpen(false);
@@ -154,7 +256,7 @@ export default function ResellerCarriers() {
     const fd = new FormData();
     fd.append("file", file);
     try {
-      const r = await api.post("/reseller/carriers/gls/import-xlsx", fd, {
+      const r = await api.post("/reseller/carriers/gls/upload-rate-card", fd, {
         headers: { "Content-Type": "multipart/form-data" },
       });
       if (r.data?.rate_card) {
@@ -201,7 +303,7 @@ export default function ResellerCarriers() {
         <div className="label-caps text-orange-600 mb-1 flex items-center gap-1.5"><Key size={14} weight="fill" /> Contratti Corrieri</div>
         <h1 className="text-4xl font-black tracking-tighter text-slate-900" style={{ fontFamily: "Chivo" }}>I Miei Corrieri</h1>
         <p className="text-sm text-slate-500 mt-1">
-          Configura i tuoi codici contrattuali sui corrieri assegnati al tuo account (fee piattaforma per spedizioni su codice proprio: <b>€ {Number(fee).toFixed(2)}</b>).
+          Consulta i corrieri abilitati sulla tua agenzia, le tratte autorizzate, i limiti tecnici di spedizione e configura eventuali codici propri (fee piattaforma: <b>€ {Number(feeAdmin).toFixed(2)}</b> su codici piattaforma · <b>€ {Number(fee).toFixed(2)}</b> su codici propri).
         </p>
       </div>
 
@@ -313,18 +415,16 @@ export default function ResellerCarriers() {
           const draft = drafts[c.carrier_id] || {};
           const isVerified = own.status === "verified";
           const hasConfiguredGlsRates = (own.rate_card?.tiers || []).some(t => Number(t.base_cost || 0) > 0);
+          const routesObj = carrierRoutes[c.carrier_id] || {};
+          const activeRouteBadges = ROUTE_LABELS.filter(([rk]) => !!routesObj[rk]);
+          const limitsObj = carrierLimits[c.carrier_id];
 
           return (
             <div key={c.carrier_id} className="bg-white border border-slate-200 rounded-sm p-5 space-y-4">
               <div className="flex items-start justify-between gap-2">
                 <div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 flex-wrap">
                     <span className="font-black text-xl" style={{ fontFamily: "Chivo" }}>{c.name}</span>
-                    {c.domestic_only && (
-                      <span className="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded-sm bg-slate-100 text-slate-700 border border-slate-200">
-                        Solo Italia
-                      </span>
-                    )}
                   </div>
                   <div className="text-xs text-slate-500">
                     Contratto: <b>{c.can_configure_own ? "Codice Proprio Reseller" : "Contratto Piattaforma"}</b>
@@ -344,6 +444,23 @@ export default function ResellerCarriers() {
                   </span>
                 )}
               </div>
+
+              {/* Tratte autorizzate sulla tua agenzia */}
+              <div className="space-y-1">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Tratte Autorizzate</div>
+                <div className="flex flex-wrap gap-1">
+                  {activeRouteBadges.length > 0 ? activeRouteBadges.map(([rk, rLabel]) => (
+                    <span key={rk} className="text-[10px] font-bold px-2 py-0.5 rounded-sm bg-emerald-50 text-emerald-800 border border-emerald-200">
+                      {rLabel}
+                    </span>
+                  )) : (
+                    <span className="text-[11px] text-slate-400">Nessuna tratta abilitata</span>
+                  )}
+                </div>
+              </div>
+
+              {/* Limiti tecnici di fattibilità */}
+              {renderCarrierLimitsBox(c.carrier_id, limitsObj)}
 
               {c.can_configure_own ? (
                 <>
