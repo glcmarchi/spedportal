@@ -10,15 +10,14 @@ import { toast } from "sonner";
 import { Percent, Plus, PencilSimple, Trash } from "@phosphor-icons/react";
 
 const ALL_CARRIER_IDS = ["brt", "gls", "dhl", "ups", "tnt", "poste"];
-const DOMESTIC_ONLY_CARRIERS = new Set(["gls", "brt", "poste"]);
 
 const CARRIER_LABELS = {
-  brt: "BRT",
+  brt: "BRT / DPD",
   gls: "GLS Italy",
   dhl: "DHL Express",
   ups: "UPS",
-  tnt: "FedEx / TNT",
-  poste: "Poste Italiane / SDA",
+  tnt: "FedEx",
+  poste: "Poste Italiane",
 };
 
 const emptyRule = (val = 20, surch = 0) => ({
@@ -38,10 +37,25 @@ function buildDefaultMarkups(val = 20, surch = 0) {
   return out;
 }
 
+function getCarrierActiveAreas(cid, carrierRoutesMap) {
+  const rt = carrierRoutesMap?.[cid];
+  if (!rt || typeof rt !== "object") {
+    if (cid === "gls") return { domestic: true, europe: false, world: false };
+    if (cid === "brt") return { domestic: true, europe: true, world: false };
+    return { domestic: true, europe: true, world: true };
+  }
+  return {
+    domestic: !!rt.domestic,
+    europe: !!(rt.europe_export || rt.europe_import || rt.europe_cross),
+    world: !!(rt.world_export || rt.world_import || rt.world_cross),
+  };
+}
+
 export default function AdminRates() {
   const { user } = useAuth();
   const [tables, setTables] = useState([]);
   const [enabledCarriers, setEnabledCarriers] = useState([]);
+  const [carrierRoutes, setCarrierRoutes] = useState({});
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState(null);
   const [name, setName] = useState("");
@@ -57,11 +71,18 @@ export default function AdminRates() {
     if (user?.role === "reseller_admin") {
       try {
         const rc = await api.get("/reseller/carriers");
-        setEnabledCarriers(rc.data?.carriers || []);
+        const catalog = rc.data?.catalog || [];
+        const policies = rc.data?.policies || {};
+        setCarrierRoutes(rc.data?.carrier_routes || {});
+        const activeList = catalog
+          .filter((c) => (policies[c.id] || "admin_only") !== "disabled")
+          .map((c) => ({ carrier_id: c.id, name: c.name }));
+        setEnabledCarriers(activeList);
       } catch {
         setEnabledCarriers(ALL_CARRIER_IDS.map((cid) => ({ carrier_id: cid, name: CARRIER_LABELS[cid] })));
       }
     } else {
+      setCarrierRoutes(user?.carrier_routes || {});
       setEnabledCarriers(ALL_CARRIER_IDS.map((cid) => ({ carrier_id: cid, name: CARRIER_LABELS[cid] })));
     }
   };
@@ -90,11 +111,13 @@ export default function AdminRates() {
     const existing = t.carrier_markups || {};
     ALL_CARRIER_IDS.forEach((cid) => {
       if (existing[cid]) {
-        const isDom = DOMESTIC_ONLY_CARRIERS.has(cid);
+        const areas = getCarrierActiveAreas(cid, carrierRoutes);
+        const areaCount = (areas.domestic ? 1 : 0) + (areas.europe ? 1 : 0) + (areas.world ? 1 : 0);
+        const isSingleArea = areaCount <= 1;
         base[cid] = {
           ...emptyRule(20, 0),
           ...existing[cid],
-          mode: isDom ? "flat" : existing[cid].mode || "flat",
+          mode: isSingleArea ? "flat" : (existing[cid].mode || "flat"),
         };
       }
     });
@@ -124,7 +147,9 @@ export default function AdminRates() {
     try {
       const cleanMarkups = { ...markups };
       ALL_CARRIER_IDS.forEach((cid) => {
-        if (DOMESTIC_ONLY_CARRIERS.has(cid) && cleanMarkups[cid]) {
+        const areas = getCarrierActiveAreas(cid, carrierRoutes);
+        const areaCount = (areas.domestic ? 1 : 0) + (areas.europe ? 1 : 0) + (areas.world ? 1 : 0);
+        if (areaCount <= 1 && cleanMarkups[cid]) {
           cleanMarkups[cid] = { ...cleanMarkups[cid], mode: "flat" };
         }
       });
@@ -150,16 +175,20 @@ export default function AdminRates() {
   };
 
   const formatRuleBadge = (r, cid) => {
-    const isDom = DOMESTIC_ONLY_CARRIERS.has(cid);
-    if (!r) return isDom ? "Nolo IT +20% · Suppl +0%" : "Nolo +20% · Suppl +0%";
+    const areas = getCarrierActiveAreas(cid, carrierRoutes);
+    const areaCount = (areas.domestic ? 1 : 0) + (areas.europe ? 1 : 0) + (areas.world ? 1 : 0);
+    const isSingleArea = areaCount <= 1;
+
+    if (!r) return `Nolo +20% · Suppl +0%`;
     const surch = Number(r.surcharge_percent || 0);
-    if (isDom) {
-      return `Nolo IT +${r.flat}% · Suppl +${surch}%`;
+    if (isSingleArea || r.mode !== "area") {
+      return `Nolo +${r.flat}% · Suppl +${surch}%`;
     }
-    const freightStr = r.mode === "area"
-      ? `Nolo IT +${r.domestic}% · UE +${r.europe}% · Mondo +${r.world}%`
-      : `Nolo +${r.flat}%`;
-    return `${freightStr} · Suppl +${surch}%`;
+    const parts = [];
+    if (areas.domestic) parts.push(`IT +${r.domestic}%`);
+    if (areas.europe) parts.push(`UE +${r.europe}%`);
+    if (areas.world) parts.push(`Mondo +${r.world}%`);
+    return `Nolo ${parts.join(" · ")} · Suppl +${surch}%`;
   };
 
   return (
@@ -173,7 +202,7 @@ export default function AdminRates() {
             Profili Margini Corrieri
           </h1>
           <p className="text-sm text-slate-600 mt-1">
-            Configura separatamente il margine sul <b>Nolo Base</b> e il margine unico sui <b>Supplementi</b> per ogni corriere.
+            Configura separatamente il margine sul <b>Nolo Base</b> (solo sulle aree abilitate per ciascun corriere) e il margine unico sui <b>Supplementi</b>.
           </p>
         </div>
         <Button onClick={startNew} className="bg-orange-600 hover:bg-orange-700 rounded-sm h-11">
@@ -270,20 +299,25 @@ export default function AdminRates() {
 
             <div className="space-y-3">
               {visibleCarrierIds.map((cid) => {
-                const isDomesticOnly = DOMESTIC_ONLY_CARRIERS.has(cid);
+                const areas = getCarrierActiveAreas(cid, carrierRoutes);
+                const areaCount = (areas.domestic ? 1 : 0) + (areas.europe ? 1 : 0) + (areas.world ? 1 : 0);
+                const isSingleArea = areaCount <= 1;
                 const rule = markups[cid] || emptyRule(20, 0);
+
                 return (
                   <div key={cid} className="border border-slate-200 rounded-sm p-3.5 bg-white space-y-3">
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-2 flex-wrap">
                         <span className="font-bold text-slate-900">{CARRIER_LABELS[cid] || cid.toUpperCase()}</span>
-                        {isDomesticOnly && (
-                          <span className="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded-sm bg-slate-100 text-slate-600">
-                            Solo Italia
-                          </span>
-                        )}
+                        <span className="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded-sm bg-slate-100 text-slate-600">
+                          {[
+                            areas.domestic && "Italia",
+                            areas.europe && "Europa",
+                            areas.world && "Mondo",
+                          ].filter(Boolean).join(" · ") || "Italia"}
+                        </span>
                       </div>
-                      {!isDomesticOnly && (
+                      {!isSingleArea && (
                         <Select
                           value={rule.mode}
                           onValueChange={(m) => updateRule(cid, { mode: m })}
@@ -293,7 +327,7 @@ export default function AdminRates() {
                           </SelectTrigger>
                           <SelectContent>
                             <SelectItem value="flat">Nolo: Margine unico (tutte le aree)</SelectItem>
-                            <SelectItem value="area">Nolo: Differenziato per Macro-Area</SelectItem>
+                            <SelectItem value="area">Nolo: Differenziato per Area Attiva</SelectItem>
                           </SelectContent>
                         </Select>
                       )}
@@ -301,10 +335,10 @@ export default function AdminRates() {
 
                     <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
                       <div className="md:col-span-8">
-                        {isDomesticOnly || rule.mode === "flat" ? (
+                        {isSingleArea || rule.mode === "flat" ? (
                           <div className="flex items-center gap-2 max-w-xs">
                             <Label className="label-caps text-[11px] shrink-0">
-                              {isDomesticOnly ? "Margine Nolo Italia %:" : "Margine Nolo Base %:"}
+                              Margine Nolo Base %:
                             </Label>
                             <Input
                               type="number"
@@ -320,40 +354,46 @@ export default function AdminRates() {
                             <span className="text-xs font-bold text-slate-500">%</span>
                           </div>
                         ) : (
-                          <div className="grid grid-cols-3 gap-2">
-                            <div>
-                              <Label className="label-caps text-[10px]">Nolo Italia %</Label>
-                              <Input
-                                type="number"
-                                min="0"
-                                step="0.5"
-                                value={rule.domestic}
-                                onChange={(e) => updateRule(cid, { domestic: Math.max(0, parseFloat(e.target.value) || 0) })}
-                                className="mt-1 h-9 rounded-sm font-mono text-right"
-                              />
-                            </div>
-                            <div>
-                              <Label className="label-caps text-[10px]">Nolo Europa %</Label>
-                              <Input
-                                type="number"
-                                min="0"
-                                step="0.5"
-                                value={rule.europe}
-                                onChange={(e) => updateRule(cid, { europe: Math.max(0, parseFloat(e.target.value) || 0) })}
-                                className="mt-1 h-9 rounded-sm font-mono text-right"
-                              />
-                            </div>
-                            <div>
-                              <Label className="label-caps text-[10px]">Nolo Mondo %</Label>
-                              <Input
-                                type="number"
-                                min="0"
-                                step="0.5"
-                                value={rule.world}
-                                onChange={(e) => updateRule(cid, { world: Math.max(0, parseFloat(e.target.value) || 0) })}
-                                className="mt-1 h-9 rounded-sm font-mono text-right"
-                              />
-                            </div>
+                          <div className="flex flex-wrap gap-2">
+                            {areas.domestic && (
+                              <div>
+                                <Label className="label-caps text-[10px]">Nolo Italia %</Label>
+                                <Input
+                                  type="number"
+                                  min="0"
+                                  step="0.5"
+                                  value={rule.domestic}
+                                  onChange={(e) => updateRule(cid, { domestic: Math.max(0, parseFloat(e.target.value) || 0) })}
+                                  className="mt-1 h-9 w-24 rounded-sm font-mono text-right"
+                                />
+                              </div>
+                            )}
+                            {areas.europe && (
+                              <div>
+                                <Label className="label-caps text-[10px]">Nolo Europa %</Label>
+                                <Input
+                                  type="number"
+                                  min="0"
+                                  step="0.5"
+                                  value={rule.europe}
+                                  onChange={(e) => updateRule(cid, { europe: Math.max(0, parseFloat(e.target.value) || 0) })}
+                                  className="mt-1 h-9 w-24 rounded-sm font-mono text-right"
+                                />
+                              </div>
+                            )}
+                            {areas.world && (
+                              <div>
+                                <Label className="label-caps text-[10px]">Nolo Mondo %</Label>
+                                <Input
+                                  type="number"
+                                  min="0"
+                                  step="0.5"
+                                  value={rule.world}
+                                  onChange={(e) => updateRule(cid, { world: Math.max(0, parseFloat(e.target.value) || 0) })}
+                                  className="mt-1 h-9 w-24 rounded-sm font-mono text-right"
+                                />
+                              </div>
+                            )}
                           </div>
                         )}
                       </div>
