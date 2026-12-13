@@ -71,6 +71,7 @@ export default function PickupPointModal({
   const [country, setCountry] = useState("IT");
   const [postalCode, setPostalCode] = useState("");
   const [city, setCity] = useState("");
+  const [cityOptions, setCityOptions] = useState([]);
   const [street, setStreet] = useState("");
   const [activeTab, setActiveTab] = useState("all");
   const [locations, setLocations] = useState([]);
@@ -86,9 +87,31 @@ export default function PickupPointModal({
       setCountry((initialAddress.country || "IT").toUpperCase());
       setPostalCode(initialAddress.postal_code || "");
       setCity(initialAddress.city || "");
+      setCityOptions([]);
       setStreet(initialAddress.address || "");
     }
   }, [open, initialAddress]);
+
+  const lookupCap = async (rawCap, targetCountry = country) => {
+    const cleanCap = (rawCap || "").trim();
+    const cc = (targetCountry || "IT").toUpperCase().trim();
+    if (!cleanCap) return;
+    try {
+      const r = await api.get(`/geo/lookup?country=${cc}&cap=${encodeURIComponent(cleanCap)}`);
+      if (r.data?.valid === false) {
+        toast.error(`Il CAP "${cleanCap}" non è valido per ${cc}.`);
+        setCityOptions([]);
+        setCity("");
+        return;
+      }
+      const list = r.data?.cities || (r.data?.city ? [r.data.city] : []);
+      setCityOptions(list);
+      setPostalCode(r.data?.cap || cleanCap);
+      if (r.data?.city) {
+        setCity(r.data.city);
+      }
+    } catch {}
+  };
 
   const search = async () => {
     const cc = (country || "IT").toUpperCase().trim();
@@ -98,6 +121,32 @@ export default function PickupPointModal({
       toast.error("Inserisci almeno il CAP o la Città per cercare i punti di ritiro");
       return;
     }
+
+    if (cap) {
+      try {
+        const geoRes = await api.get(`/geo/lookup?country=${cc}&cap=${encodeURIComponent(cap)}`);
+        if (geoRes.data?.valid === false) {
+          toast.error(`Il CAP "${cap}" non appartiene a ${cc}. Correggilo prima di cercare.`);
+          return;
+        }
+        const allowedCities = geoRes.data?.cities || [];
+        if (allowedCities.length > 0 && cty) {
+          const match = allowedCities.some(
+            (c) =>
+              c.toLowerCase() === cty.toLowerCase() ||
+              cty.toLowerCase().includes(c.toLowerCase()) ||
+              c.toLowerCase().includes(cty.toLowerCase())
+          );
+          if (!match) {
+            toast.error(`La città "${cty}" non corrisponde al CAP ${cap} (${allowedCities.join(", ")}).`);
+            return;
+          }
+        } else if (allowedCities.length > 0 && !cty) {
+          setCity(allowedCities[0]);
+        }
+      } catch {}
+    }
+
     setLoading(true);
     try {
       const r = await api.post("/shipments/locations", {
@@ -270,7 +319,16 @@ export default function PickupPointModal({
               <Label className="label-caps text-[10px]">Nazione</Label>
               <div className="flex items-center gap-1.5 mt-1">
                 <CountryFlag code={country} />
-                <Select value={country} onValueChange={(v) => setCountry(v.toUpperCase())}>
+                <Select
+                  value={country}
+                  onValueChange={(v) => {
+                    const up = v.toUpperCase();
+                    setCountry(up);
+                    setPostalCode("");
+                    setCity("");
+                    setCityOptions([]);
+                  }}
+                >
                   <SelectTrigger className="h-9 rounded-sm bg-white text-xs flex-1">
                     <SelectValue />
                   </SelectTrigger>
@@ -289,6 +347,7 @@ export default function PickupPointModal({
               <Input
                 value={postalCode}
                 onChange={(e) => setPostalCode(e.target.value)}
+                onBlur={(e) => lookupCap(e.target.value, country)}
                 placeholder="10121"
                 className="mt-1 h-9 rounded-sm bg-white font-mono text-xs"
               />
@@ -322,6 +381,26 @@ export default function PickupPointModal({
                 {loading ? "Cerca…" : "Cerca"}
               </Button>
             </div>
+
+            {cityOptions.length > 1 && (
+              <div className="sm:col-span-12 flex flex-wrap items-center gap-1.5 pt-1">
+                <span className="text-[11px] text-slate-500">Località per questo CAP:</span>
+                {cityOptions.map((cName) => (
+                  <button
+                    type="button"
+                    key={cName}
+                    onClick={() => setCity(cName)}
+                    className={`text-[11px] px-2 py-0.5 rounded-sm border font-semibold transition-colors ${
+                      (city || "").toLowerCase() === cName.toLowerCase()
+                        ? "bg-orange-600 text-white border-orange-600"
+                        : "bg-white text-slate-700 border-slate-200 hover:bg-orange-50"
+                    }`}
+                  >
+                    {cName}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
 
           <div className="flex flex-wrap gap-2">
