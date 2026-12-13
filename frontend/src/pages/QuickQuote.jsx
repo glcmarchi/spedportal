@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import CarrierLogo from "@/components/CarrierLogo";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -522,9 +523,12 @@ export default function QuickQuote() {
             <div key={q.option_key || `${q.carrier_id}:${idx}`} className="bg-white border border-slate-200 hover:border-orange-500 rounded-sm p-4 transition-all">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <div className="flex items-center gap-4">
-                  <div className="w-12 h-12 rounded-sm flex items-center justify-center font-black text-white shrink-0" style={{ backgroundColor: q.color, fontFamily: "Chivo" }}>
-                    {q.carrier_name.slice(0, 3).toUpperCase()}
-                  </div>
+                  <CarrierLogo
+                    carrierId={q.carrier_id}
+                    carrierName={q.carrier_name}
+                    serviceType={q.service_type}
+                    size="md"
+                  />
                   <div>
                     <div className="flex items-center gap-2 flex-wrap">
                       <span className="font-bold text-slate-900">{q.carrier_name}</span>
