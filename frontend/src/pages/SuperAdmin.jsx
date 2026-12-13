@@ -12,7 +12,7 @@ import {
   Buildings, Plus, Receipt, Gear, Key, CheckCircle,
   WarningCircle, ShieldCheck, Wallet, EnvelopeSimple, PaperPlaneTilt, DownloadSimple,
   Pulse, ArrowsClockwise, HardDrives, Globe, Envelope, Check, LockKey, Prohibit,
-  Table, UploadSimple, Trash, MapPin, Info
+  Table, UploadSimple, Trash, MapPin
 } from "@phosphor-icons/react";
 
 const FEATURE_KEYS = [
@@ -53,14 +53,17 @@ const CARRIER_CAPS = {
   tnt: { domestic: true, europe_export: true, europe_import: true, europe_cross: true, world_export: true, world_import: true, world_cross: true },
 };
 
-const defaultRoutesFor = (cid) => {
+// Default: solo Italia (domestic) abilitato; estero/import/cross-trade da abilitare esplicitamente
+const defaultDomesticOnlyRoutesFor = (cid) => {
   const caps = CARRIER_CAPS[cid] || {};
-  return Object.fromEntries(ROUTE_DEFS.map((r) => [r.key, !!caps[r.key]]));
+  return Object.fromEntries(
+    ROUTE_DEFS.map((r) => [r.key, r.key === "domestic" && !!caps.domestic])
+  );
 };
 
 const normalizeRoutesFor = (cid, raw) => {
   const caps = CARRIER_CAPS[cid] || {};
-  if (!raw || typeof raw !== "object") return defaultRoutesFor(cid);
+  if (!raw || typeof raw !== "object") return defaultDomesticOnlyRoutesFor(cid);
   return Object.fromEntries(ROUTE_DEFS.map((r) => [r.key, !!raw[r.key] && !!caps[r.key]]));
 };
 
@@ -211,6 +214,18 @@ const DEFAULT_POSTE_RATE_CARD = {
   residential_fixed: 0.0,
   saturday_fixed: 6.0,
   neutral_fixed: 0.0,
+  limits: {
+    max_parcel_weight_kg: 30,
+    intl_max_parcel_weight_kg: 70,
+    max_side_cm: 150,
+    max_sum_sides_cm: 225,
+    intl_max_side_cm: 200,
+    intl_max_sum_sides_cm: 330,
+    pudo_max_weight_kg: 15,
+    pudo_max_dimensions_cm: "36x37x56",
+    allow_multicollo_it: true,
+    allow_multicollo_intl: false,
+  },
 };
 
 const normalizeRule = (raw, fallback = 5, fallbackSurcharge = 0, isDomesticOnly = false) => {
@@ -311,7 +326,7 @@ export default function SuperAdmin() {
   const [healthLastCheck, setHealthLastCheck] = useState(null);
 
   const buildInitialRoutesMap = () =>
-    Object.fromEntries(CARRIERS.map((cid) => [cid, defaultRoutesFor(cid)]));
+    Object.fromEntries(CARRIERS.map((cid) => [cid, defaultDomesticOnlyRoutesFor(cid)]));
 
   const empty = {
     company_name: "", admin_email: "", notification_email: "", admin_password: "",
@@ -360,9 +375,6 @@ export default function SuperAdmin() {
           drafts[cid].autoconfirm = !!drafts[cid].autoconfirm;
           drafts[cid].service_scope = drafts[cid].service_scope || "both";
         }
-        if (cid === "poste") {
-          drafts[cid].environment = drafts[cid].environment || "collaudo";
-        }
         rules[cid] = normalizeRule(
           r.data.carriers?.[cid]?.default_markup_rule,
           r.data.carriers?.[cid]?.default_markup_percent ?? 5,
@@ -379,7 +391,14 @@ export default function SuperAdmin() {
         setBrtCardDraft({ ...DEFAULT_BRT_RATE_CARD, ...r.data.carriers.brt.rate_card });
       }
       if (r.data.carriers?.poste?.rate_card) {
-        setPosteCardDraft({ ...DEFAULT_POSTE_RATE_CARD, ...r.data.carriers.poste.rate_card });
+        setPosteCardDraft({
+          ...DEFAULT_POSTE_RATE_CARD,
+          ...r.data.carriers.poste.rate_card,
+          limits: {
+            ...DEFAULT_POSTE_RATE_CARD.limits,
+            ...(r.data.carriers.poste.rate_card.limits || {}),
+          },
+        });
       }
     });
   };
@@ -403,7 +422,15 @@ export default function SuperAdmin() {
 
   const openPosteRateCardModal = () => {
     const savedCard = masterData.carriers?.poste?.rate_card;
-    setPosteCardDraft(savedCard ? { ...DEFAULT_POSTE_RATE_CARD, ...savedCard } : { ...DEFAULT_POSTE_RATE_CARD });
+    setPosteCardDraft(
+      savedCard
+        ? {
+            ...DEFAULT_POSTE_RATE_CARD,
+            ...savedCard,
+            limits: { ...DEFAULT_POSTE_RATE_CARD.limits, ...(savedCard.limits || {}) },
+          }
+        : { ...DEFAULT_POSTE_RATE_CARD }
+    );
     setPosteCardOpen(true);
   };
 
@@ -442,7 +469,7 @@ export default function SuperAdmin() {
     try {
       const r = await api.put("/super/master-carriers/poste/rate-card", { rate_card: posteCardDraft });
       if (r.data?.rate_card) setPosteCardDraft(r.data.rate_card);
-      toast.success("Listino costi Master Poste Italiane salvato!");
+      toast.success("Listino costi e limiti Master Poste Italiane salvati!");
       setPosteCardOpen(false);
       load();
     } catch (err) {
@@ -827,6 +854,23 @@ export default function SuperAdmin() {
           ...(f.carrier_routes || {}),
           [cid]: { ...cur, [routeKey]: !!checked },
         },
+      };
+    });
+  };
+
+  const handleResellerPolicyChange = (cid, nextPol) => {
+    setForm((f) => {
+      const prevPol = f.carrier_policies?.[cid] || "admin_only";
+      const curRoutes = normalizeRoutesFor(cid, f.carrier_routes?.[cid]);
+      const hasAnyRoute = Object.values(curRoutes).some(Boolean);
+      const nextRoutes =
+        prevPol === "disabled" && nextPol !== "disabled" && !hasAnyRoute
+          ? defaultDomesticOnlyRoutesFor(cid)
+          : curRoutes;
+      return {
+        ...f,
+        carrier_policies: { ...(f.carrier_policies || {}), [cid]: nextPol },
+        carrier_routes: { ...(f.carrier_routes || {}), [cid]: nextRoutes },
       };
     });
   };
@@ -1227,6 +1271,8 @@ export default function SuperAdmin() {
             const isDomesticOnly = DOMESTIC_ONLY_CARRIERS.has(cid) || !!schema.domestic_only;
             const rule = normalizeRule(masterRules[cid], 5, 0, isDomesticOnly);
             const isVerified = saved.status === "verified";
+            const posteLim = saved.rate_card?.limits || DEFAULT_POSTE_RATE_CARD.limits;
+
             return (
               <div key={cid} className="bg-white border border-slate-200 rounded-sm p-5 space-y-4">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -1272,35 +1318,17 @@ export default function SuperAdmin() {
                   ))}
 
                   {cid === "poste" && (
-                    <>
-                      <div>
-                        <Label className="label-caps">Ambiente API Poste</Label>
-                        <Select
-                          value={draft.environment || "collaudo"}
-                          onValueChange={(v) => setMasterDrafts({ ...masterDrafts, poste: { ...draft, environment: v } })}
-                        >
-                          <SelectTrigger className="mt-1 rounded-sm h-9 text-xs bg-white">
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent>
-                            <SelectItem value="collaudo">Collaudo / Sandbox (apid.gp.posteitaliane.it)</SelectItem>
-                            <SelectItem value="production">Produzione (apiw.gp.posteitaliane.it)</SelectItem>
-                          </SelectContent>
-                        </Select>
-                      </div>
-
-                      <div className="sm:col-span-2 bg-amber-50/70 border border-amber-200 rounded-sm p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                        <div className="text-xs text-amber-950">
-                          <div className="font-bold">Listino Contrattuale & Limiti Poste Delivery Business</div>
-                          <div className="text-[11px] text-amber-800">
-                            {(saved.rate_card?.tiers || DEFAULT_POSTE_RATE_CARD.tiers).length} fasce IT · Max 30kg IT / 70kg Estero · Punto Poste/Locker max 15kg
-                          </div>
+                    <div className="sm:col-span-2 bg-amber-50/70 border border-amber-200 rounded-sm p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div className="text-xs text-amber-950">
+                        <div className="font-bold">Listino Contrattuale & Limiti Poste Delivery Business</div>
+                        <div className="text-[11px] text-amber-800">
+                          {(saved.rate_card?.tiers || DEFAULT_POSTE_RATE_CARD.tiers).length} fasce IT · Max {posteLim.max_parcel_weight_kg ?? 30}kg IT / {posteLim.intl_max_parcel_weight_kg ?? 70}kg Estero · Locker max {posteLim.pudo_max_weight_kg ?? 15}kg
                         </div>
-                        <Button type="button" size="sm" variant="outline" onClick={openPosteRateCardModal} className="bg-white border-amber-300 text-amber-950 hover:bg-amber-100 rounded-sm h-8 text-xs shrink-0">
-                          <Table size={14} className="mr-1.5" /> Configura Listino & Limiti
-                        </Button>
                       </div>
-                    </>
+                      <Button type="button" size="sm" variant="outline" onClick={openPosteRateCardModal} className="bg-white border-amber-300 text-amber-950 hover:bg-amber-100 rounded-sm h-8 text-xs shrink-0">
+                        <Table size={14} className="mr-1.5" /> Configura Listino & Limiti
+                      </Button>
+                    </div>
                   )}
 
                   {cid === "brt" && (
@@ -1457,7 +1485,7 @@ export default function SuperAdmin() {
         </div>
       )}
 
-      {/* DIALOG LISTINO COSTI POSTE ITALIANE MASTER */}
+      {/* DIALOG LISTINO COSTI & LIMITI POSTE ITALIANE MASTER */}
       <Dialog open={posteCardOpen} onOpenChange={setPosteCardOpen}>
         <DialogContent className="max-w-4xl max-h-[90vh] overflow-y-auto rounded-sm">
           <DialogHeader>
@@ -1476,13 +1504,6 @@ export default function SuperAdmin() {
           </DialogHeader>
 
           <div className="space-y-5 text-xs">
-            <div className="bg-amber-50/70 border border-amber-200 rounded-sm p-3 text-amber-950 flex items-start gap-2">
-              <Info size={16} className="text-amber-700 shrink-0 mt-0.5" />
-              <div>
-                <b>Limiti Tecnici Poste Delivery Business:</b> Nazionale max 30 kg/collo (lato max 150 cm, somma 3 lati 225 cm); Estero max 70 kg/collo (monocollo); Punto Poste & Locker max 15 kg (36×37×56 cm). Le spedizioni fuori limite vengono filtrate automaticamente nel preventivatore.
-              </div>
-            </div>
-
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
               <div className="lg:col-span-7 space-y-4">
                 <div className="border border-slate-200 rounded-sm overflow-hidden bg-white">
@@ -1571,6 +1592,95 @@ export default function SuperAdmin() {
                     </tbody>
                   </table>
                 </div>
+
+                {/* Limiti tecnici editabili Poste Italiane */}
+                <div className="bg-amber-50/60 border border-amber-200 rounded-sm p-3.5 space-y-2">
+                  <div className="label-caps text-amber-950">Limiti Tecnici & Fattibilità Poste (Filtro Preventivatore)</div>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                    <div>
+                      <Label className="label-caps text-[10px]">Max Collo IT (kg)</Label>
+                      <Input
+                        type="number"
+                        step="0.5"
+                        min="1"
+                        value={posteCardDraft.limits?.max_parcel_weight_kg ?? 30}
+                        onChange={(e) => setPosteCardDraft({
+                          ...posteCardDraft,
+                          limits: { ...(posteCardDraft.limits || {}), max_parcel_weight_kg: parseFloat(e.target.value) || 30 },
+                        })}
+                        className="mt-1 h-8 rounded-sm bg-white font-mono text-xs"
+                      />
+                    </div>
+                    <div>
+                      <Label className="label-caps text-[10px]">Max Collo Estero (kg)</Label>
+                      <Input
+                        type="number"
+                        step="0.5"
+                        min="1"
+                        value={posteCardDraft.limits?.intl_max_parcel_weight_kg ?? 70}
+                        onChange={(e) => setPosteCardDraft({
+                          ...posteCardDraft,
+                          limits: { ...(posteCardDraft.limits || {}), intl_max_parcel_weight_kg: parseFloat(e.target.value) || 70 },
+                        })}
+                        className="mt-1 h-8 rounded-sm bg-white font-mono text-xs"
+                      />
+                    </div>
+                    <div>
+                      <Label className="label-caps text-[10px]">Lato Max IT (cm)</Label>
+                      <Input
+                        type="number"
+                        step="5"
+                        min="10"
+                        value={posteCardDraft.limits?.max_side_cm ?? 150}
+                        onChange={(e) => setPosteCardDraft({
+                          ...posteCardDraft,
+                          limits: { ...(posteCardDraft.limits || {}), max_side_cm: parseFloat(e.target.value) || 150 },
+                        })}
+                        className="mt-1 h-8 rounded-sm bg-white font-mono text-xs"
+                      />
+                    </div>
+                    <div>
+                      <Label className="label-caps text-[10px]">Somma Lati IT (cm)</Label>
+                      <Input
+                        type="number"
+                        step="5"
+                        min="30"
+                        value={posteCardDraft.limits?.max_sum_sides_cm ?? 225}
+                        onChange={(e) => setPosteCardDraft({
+                          ...posteCardDraft,
+                          limits: { ...(posteCardDraft.limits || {}), max_sum_sides_cm: parseFloat(e.target.value) || 225 },
+                        })}
+                        className="mt-1 h-8 rounded-sm bg-white font-mono text-xs"
+                      />
+                    </div>
+                    <div>
+                      <Label className="label-caps text-[10px]">Max Locker/PUDO (kg)</Label>
+                      <Input
+                        type="number"
+                        step="0.5"
+                        min="1"
+                        value={posteCardDraft.limits?.pudo_max_weight_kg ?? 15}
+                        onChange={(e) => setPosteCardDraft({
+                          ...posteCardDraft,
+                          limits: { ...(posteCardDraft.limits || {}), pudo_max_weight_kg: parseFloat(e.target.value) || 15 },
+                        })}
+                        className="mt-1 h-8 rounded-sm bg-white font-mono text-xs"
+                      />
+                    </div>
+                    <div>
+                      <Label className="label-caps text-[10px]">Dim. Locker (cm)</Label>
+                      <Input
+                        type="text"
+                        value={posteCardDraft.limits?.pudo_max_dimensions_cm || "36x37x56"}
+                        onChange={(e) => setPosteCardDraft({
+                          ...posteCardDraft,
+                          limits: { ...(posteCardDraft.limits || {}), pudo_max_dimensions_cm: e.target.value },
+                        })}
+                        className="mt-1 h-8 rounded-sm bg-white font-mono text-xs"
+                      />
+                    </div>
+                  </div>
+                </div>
               </div>
 
               <div className="lg:col-span-5 space-y-3 bg-slate-50 border border-slate-200 rounded-sm p-3.5">
@@ -1631,7 +1741,7 @@ export default function SuperAdmin() {
             <div className="flex justify-end gap-2 pt-3 border-t border-slate-200">
               <Button variant="outline" onClick={() => setPosteCardOpen(false)} className="rounded-sm">Annulla</Button>
               <Button onClick={savePosteRateCard} disabled={savingPosteCard} className="bg-orange-600 hover:bg-orange-700 rounded-sm">
-                {savingPosteCard ? "Salvataggio…" : "Salva Listino Poste"}
+                {savingPosteCard ? "Salvataggio…" : "Salva Listino & Limiti Poste"}
               </Button>
             </div>
           </div>
@@ -2181,7 +2291,7 @@ export default function SuperAdmin() {
             <div className="border-t pt-4">
               <div className="label-caps text-orange-600 mb-1">Assegnazione Corrieri, Direttrici (IT / UE / Mondo) & Margine Admin</div>
               <p className="text-xs text-slate-500 mb-3">
-                Per ogni corriere abilitato, seleziona esattamente quali tratte concedere al Reseller (<b>Italia</b>, <b>Europa Export / Import / Cross-Trade</b>, <b>Mondo Export / Import / Cross-Trade</b>). I campi margine si adattano automaticamente alle sole aree selezionate.
+                Per default ogni corriere abilitato parte con <b>solo Italia (IT → IT)</b> attivo. Seleziona manualmente le eventuali tratte <b>Europa</b> o <b>Mondo</b> (Export / Import / Cross-Trade) che intendi concedere al Reseller.
               </p>
               <div className="space-y-2.5">
                 {CARRIERS.map(cid => {
@@ -2211,7 +2321,7 @@ export default function SuperAdmin() {
                         <div className="sm:col-span-5">
                           <Select
                             value={pol}
-                            onValueChange={(v) => setForm({ ...form, carrier_policies: { ...(form.carrier_policies || {}), [cid]: v } })}
+                            onValueChange={(v) => handleResellerPolicyChange(cid, v)}
                           >
                             <SelectTrigger className="h-9 rounded-sm bg-white text-xs"><SelectValue /></SelectTrigger>
                             <SelectContent>
@@ -2248,7 +2358,6 @@ export default function SuperAdmin() {
                         </div>
                       </div>
 
-                      {/* Matrice Direttrici Concesse sul Corriere */}
                       {pol !== "disabled" && (
                         <div className="pt-2 border-t border-slate-200 space-y-1.5">
                           <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
