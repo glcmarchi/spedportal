@@ -35,6 +35,38 @@ EU_DPD_COUNTRIES = {
 }
 
 
+def default_brt_limits() -> Dict[str, Any]:
+    return {
+        "max_parcel_weight_kg": 50.0,
+        "max_shipment_weight_kg": 500.0,
+        "max_side_cm": 180.0,
+        "max_sum_sides_cm": 300.0,
+        "dpd_max_parcel_weight_kg": 31.5,
+        "dpd_max_side_cm": 175.0,
+        "dpd_max_sum_sides_cm": 300.0,
+        "allow_multicollo": True,
+    }
+
+
+def normalize_brt_limits(raw: Any) -> Dict[str, Any]:
+    base = default_brt_limits()
+    if not isinstance(raw, dict):
+        return base
+    out = dict(base)
+    for k in (
+        "max_parcel_weight_kg", "max_shipment_weight_kg", "max_side_cm", "max_sum_sides_cm",
+        "dpd_max_parcel_weight_kg", "dpd_max_side_cm", "dpd_max_sum_sides_cm",
+    ):
+        if k in raw and raw[k] is not None:
+            try:
+                out[k] = round(max(1.0, float(raw[k])), 1)
+            except Exception:
+                pass
+    if "allow_multicollo" in raw:
+        out["allow_multicollo"] = bool(raw["allow_multicollo"])
+    return out
+
+
 def default_brt_rate_card() -> Dict[str, Any]:
     return {
         "volumetric_kg_per_mc": 300,         # BRT Italia: 300 kg/m3 (divisore 3333)
@@ -70,6 +102,7 @@ def default_brt_rate_card() -> Dict[str, Any]:
         "residential_fixed": 1.80,
         "saturday_fixed": 7.50,
         "neutral_fixed": 1.50,
+        "limits": default_brt_limits(),
     }
 
 
@@ -92,6 +125,7 @@ def empty_brt_rate_card() -> Dict[str, Any]:
         "residential_fixed": 0.0,
         "saturday_fixed": 0.0,
         "neutral_fixed": 0.0,
+        "limits": default_brt_limits(),
     }
 
 
@@ -145,6 +179,7 @@ def normalize_brt_rate_card(raw: Any, use_empty_fallback: bool = False) -> Dict[
                 out[num_key] = round(max(0.0, float(raw[num_key])), 2)
             except Exception:
                 pass
+    out["limits"] = normalize_brt_limits(raw.get("limits"))
     return out
 
 
@@ -229,12 +264,6 @@ def _is_autoconfirm_enabled(carrier_values: Optional[Dict[str, Any]]) -> bool:
     return str(raw).strip().lower() in ("1", "true", "yes", "si")
 
 
-def _brt_service_scope(carrier_values: Optional[Dict[str, Any]]) -> str:
-    vals = carrier_values or {}
-    sc = str(vals.get("service_scope") or "italy_only").strip().lower()
-    return sc if sc in ("italy_only", "both", "europe_only") else "italy_only"
-
-
 def _brt_auth_block(account_number: str, carrier_values: Optional[Dict[str, Any]]) -> Tuple[str, str, int]:
     vals = carrier_values or {}
     user_id = (vals.get("customer_code") or account_number or "").strip()
@@ -285,6 +314,69 @@ async def _geocode_for_pudo_fallback(address: Dict[str, Any]) -> Tuple[float, fl
     return (45.4642, 9.1900) if cc == "IT" else (48.8566, 2.3522)
 
 
+def check_brt_technical_feasibility(parcels: List[Dict[str, Any]], limits: Dict[str, Any], is_domestic: bool) -> bool:
+    lim = normalize_brt_limits(limits)
+    if not lim["allow_multicollo"] and len(parcels) > 1:
+        return False
+    tot_w = sum(max(0.1, float(p.get("weight", 0.1))) for p in parcels)
+    if tot_w > lim["max_shipment_weight_kg"]:
+        return False
+
+    max_p_w = lim["max_parcel_weight_kg"] if is_domestic else lim["dpd_max_parcel_weight_kg"]
+    max_side = lim["max_side_cm"] if is_domestic else lim["dpd_max_side_cm"]
+    max_sum = lim["max_sum_sides_cm"] if is_domestic else lim["dpd_max_sum_sides_cm"]
+
+    for p in parcels:
+        w = float(p.get("weight", 0))
+        l_s = float(p.get("length", 0))
+        w_s = float(p.get("width", 0))
+        h_s = float(p.get("height", 0))
+        if w > max_p_w:
+            return False
+        if max(l_s, w_s, h_s) > max_side:
+            return False
+        if (l_s + w_s + h_s) > max_sum:
+            return False
+    return True
+
+
+def _build_brt_surcharge_notes(
+    insured_value: float,
+    cod_amount: float,
+    saturday_delivery: bool,
+    neutral_delivery: bool,
+    is_domestic: bool,
+) -> List[Dict[str, str]]:
+    notes: List[Dict[str, str]] = []
+    if insured_value > 0:
+        notes.append({
+            "title": "Assicurazione Merce BRT / DPD",
+            "description": (
+                "Copertura assicurativa sul valore documentato del contenuto (richiede fattura/scontrino). "
+                "In caso di danni visibili all'imballo è obbligatoria l'accettazione con riserva specifica."
+            ),
+        })
+    if cod_amount > 0:
+        notes.append({
+            "title": "Contrassegno BRT / DPD (COD)",
+            "description": (
+                "Incasso alla consegna in contanti entro il limite legale (€ 4.999,99) oppure tramite "
+                "assegno bancario/circolare intestato al mittente."
+            ),
+        })
+    if saturday_delivery and is_domestic:
+        notes.append({
+            "title": "Consegna al Sabato BRT",
+            "description": "Consegna nella giornata di sabato nei principali capoluoghi e località servite.",
+        })
+    if neutral_delivery:
+        notes.append({
+            "title": "Consegna Neutra BRT / DPD",
+            "description": "Nessun riferimento commerciale del mittente reale sul documento di consegna al destinatario.",
+        })
+    return notes
+
+
 class BRTProvider(CarrierProvider):
     """Connettore BRT Express (Italia) + DPD Network (Europa) via BRT REST API v1."""
 
@@ -322,20 +414,16 @@ class BRTProvider(CarrierProvider):
     ) -> List[Dict[str, Any]]:
         s_cc = (sender.get("country") or "IT").strip().upper()
         r_cc = (recipient.get("country") or "IT").strip().upper()
-        if s_cc != "IT":
-            return []
 
-        scope = _brt_service_scope(carrier_values)
-        is_domestic = r_cc == "IT"
-        is_europe_dpd = (not is_domestic) and (r_cc in EU_DPD_COUNTRIES)
-
-        if is_domestic and scope == "europe_only":
+        is_domestic = s_cc == "IT" and r_cc == "IT"
+        is_europe_dpd = (not is_domestic) and (s_cc in EU_DPD_COUNTRIES or s_cc == "IT") and (r_cc in EU_DPD_COUNTRIES or r_cc == "IT")
+        if not is_domestic and not is_europe_dpd:
             return []
-        if not is_domestic:
-            if scope == "italy_only" or not is_europe_dpd:
-                return []
 
         rc = normalize_brt_rate_card(rate_card, use_empty_fallback=False)
+        if not check_brt_technical_feasibility(parcels, rc["limits"], is_domestic):
+            return []
+
         kg_mc = rc["volumetric_kg_per_mc"] if is_domestic else rc["europe_volumetric_kg_per_mc"]
         billed_w = self._compute_billed_weight(parcels, kg_mc)
         tiers = rc["tiers"] if is_domestic else rc["europe_tiers"]
@@ -419,6 +507,9 @@ class BRTProvider(CarrierProvider):
 
         surcharges_total = round(sum(x["amount"] for x in surcharge_list), 2)
         total_cost = round(base_freight + surcharges_total, 2)
+        surcharge_notes = _build_brt_surcharge_notes(
+            insured_value, cod_amount, saturday_delivery, neutral_delivery, is_domestic
+        )
 
         if is_domestic:
             is_isl = _is_italian_island(recipient.get("postal_code", ""))
@@ -429,6 +520,7 @@ class BRTProvider(CarrierProvider):
                 "base_charge": base_freight,
                 "surcharges": surcharges_total,
                 "surcharge_list": surcharge_list,
+                "surcharge_notes": surcharge_notes,
                 "currency": "EUR",
                 "transit_days": 2 if is_isl else 1,
                 "commit_hint": "Consegna 48h Isole / Sud" if is_isl else "Consegna espressa 24/48h",
@@ -442,6 +534,7 @@ class BRTProvider(CarrierProvider):
             "base_charge": base_freight,
             "surcharges": surcharges_total,
             "surcharge_list": surcharge_list,
+            "surcharge_notes": surcharge_notes,
             "currency": "EUR",
             "transit_days": 3,
             "commit_hint": "Network stradale europeo DPD (2–4 gg lav.)",
@@ -670,7 +763,6 @@ class BRTProvider(CarrierProvider):
             if resp.status_code in (200, 201) and (code_int is None or code_int >= 0):
                 return {"cancelled": True, "message": "Spedizione BRT annullata sui sistemi BRT"}
 
-            # Codice -151 (SHIPMENT NOT DELETABLE): il contratto BRT ha autoconferma lato filiale
             if code_int == -151:
                 notice = (
                     "Spedizione annullata su SpedPortal, ma il contratto BRT ha l'autoconferma attiva lato filiale "
@@ -767,10 +859,7 @@ class BRTProvider(CarrierProvider):
         if not (user_id and password):
             return []
 
-        scope = _brt_service_scope(carrier_values)
-        if cc == "IT" and scope == "europe_only":
-            return []
-        if cc != "IT" and (scope == "italy_only" or cc not in EU_DPD_COUNTRIES):
+        if cc != "IT" and cc not in EU_DPD_COUNTRIES:
             return []
 
         is_dpd = cc != "IT"
@@ -824,7 +913,6 @@ class BRTProvider(CarrierProvider):
         except Exception as e:
             logger.info("BRT PUDO API fallback: %s", e)
 
-        # Fallback Sandbox geolocalizzato se l'utenza test BRT non ha il modulo PUDO attivo
         lat, lng = await _geocode_for_pudo_fallback(address)
         return [
             {
