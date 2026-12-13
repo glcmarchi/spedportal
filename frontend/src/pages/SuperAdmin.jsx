@@ -12,7 +12,7 @@ import {
   Buildings, Plus, Receipt, Gear, Key, CheckCircle,
   WarningCircle, ShieldCheck, Wallet, EnvelopeSimple, PaperPlaneTilt, DownloadSimple,
   Pulse, ArrowsClockwise, HardDrives, Globe, Envelope, Check, LockKey, Prohibit,
-  Table, UploadSimple, Trash, MapPin
+  Table, UploadSimple, Trash, MapPin, Info
 } from "@phosphor-icons/react";
 
 const FEATURE_KEYS = [
@@ -34,6 +34,36 @@ const SURCHARGE_KEYS = [
   ["residential_delivery", "Indirizzo Privato / Residenziale"],
 ];
 
+const ROUTE_DEFS = [
+  { key: "domestic", label: "Italia (IT → IT)", area: "domestic" },
+  { key: "europe_export", label: "Europa Export", area: "europe" },
+  { key: "europe_import", label: "Europa Import", area: "europe" },
+  { key: "europe_cross", label: "Europa Cross-Trade", area: "europe" },
+  { key: "world_export", label: "Mondo Export", area: "world" },
+  { key: "world_import", label: "Mondo Import", area: "world" },
+  { key: "world_cross", label: "Mondo Cross-Trade", area: "world" },
+];
+
+const CARRIER_CAPS = {
+  gls: { domestic: true },
+  brt: { domestic: true, europe_export: true, europe_import: true, europe_cross: true },
+  poste: { domestic: true, europe_export: true, world_export: true },
+  dhl: { domestic: true, europe_export: true, europe_import: true, europe_cross: true, world_export: true, world_import: true, world_cross: true },
+  ups: { domestic: true, europe_export: true, europe_import: true, europe_cross: true, world_export: true, world_import: true, world_cross: true },
+  tnt: { domestic: true, europe_export: true, europe_import: true, europe_cross: true, world_export: true, world_import: true, world_cross: true },
+};
+
+const defaultRoutesFor = (cid) => {
+  const caps = CARRIER_CAPS[cid] || {};
+  return Object.fromEntries(ROUTE_DEFS.map((r) => [r.key, !!caps[r.key]]));
+};
+
+const normalizeRoutesFor = (cid, raw) => {
+  const caps = CARRIER_CAPS[cid] || {};
+  if (!raw || typeof raw !== "object") return defaultRoutesFor(cid);
+  return Object.fromEntries(ROUTE_DEFS.map((r) => [r.key, !!raw[r.key] && !!caps[r.key]]));
+};
+
 const PLAN_PRESETS = {
   basic: {
     address_book: true, manifests: true, parcels: false,
@@ -53,7 +83,7 @@ const PLAN_PRESETS = {
 };
 
 const CARRIERS = ["brt", "gls", "dhl", "ups", "tnt", "poste"];
-const DOMESTIC_ONLY_CARRIERS = new Set(["gls", "poste"]);
+const DOMESTIC_ONLY_CARRIERS = new Set(["gls"]);
 
 const POLICY_OPTIONS = [
   { value: "admin_only", label: "Codice Admin (Master)" },
@@ -80,12 +110,20 @@ const DEFAULT_GLS_RATE_CARD = {
   islands_surcharge: 17.0,
   sardinia_first_tier_override: 3.5,
   remote_area_fixed: 0.0,
+  oversize_fixed: 5.0,
   pickup_fixed: 0.0,
   insurance_min: 0.0,
   insurance_percent: 0.0,
   residential_fixed: 0.0,
   saturday_fixed: 0.0,
   neutral_fixed: 0.0,
+  limits: {
+    max_parcel_weight_kg: 70,
+    max_shipment_weight_kg: 500,
+    max_side_cm: 200,
+    max_sum_sides_cm: 300,
+    allow_multicollo: true,
+  },
 };
 
 const DEFAULT_BRT_RATE_CARD = {
@@ -122,6 +160,57 @@ const DEFAULT_BRT_RATE_CARD = {
   residential_fixed: 1.8,
   saturday_fixed: 7.5,
   neutral_fixed: 1.5,
+  limits: {
+    max_parcel_weight_kg: 50,
+    max_shipment_weight_kg: 500,
+    max_side_cm: 180,
+    max_sum_sides_cm: 300,
+    dpd_max_parcel_weight_kg: 31.5,
+    dpd_max_side_cm: 175,
+    dpd_max_sum_sides_cm: 300,
+    allow_multicollo: true,
+  },
+};
+
+const DEFAULT_POSTE_RATE_CARD = {
+  volumetric_kg_per_mc: 300,
+  europe_volumetric_kg_per_mc: 200,
+  tiers: [
+    { min_kg: 0, max_kg: 2, base_cost: 4.5, extra_cost: 0 },
+    { min_kg: 2, max_kg: 5, base_cost: 5.2, extra_cost: 0 },
+    { min_kg: 5, max_kg: 10, base_cost: 6.4, extra_cost: 0 },
+    { min_kg: 10, max_kg: 20, base_cost: 7.9, extra_cost: 0 },
+    { min_kg: 20, max_kg: 30, base_cost: 9.8, extra_cost: 0 },
+  ],
+  express_surcharge_it: 1.6,
+  over_max_per_kg: 0.35,
+  europe_tiers: [
+    { min_kg: 0, max_kg: 2, base_cost: 12.5, extra_cost: 0 },
+    { min_kg: 2, max_kg: 5, base_cost: 15.8, extra_cost: 0 },
+    { min_kg: 5, max_kg: 10, base_cost: 21.0, extra_cost: 0 },
+    { min_kg: 10, max_kg: 20, base_cost: 29.5, extra_cost: 0 },
+    { min_kg: 20, max_kg: 30, base_cost: 39.0, extra_cost: 0 },
+  ],
+  europe_over_max_per_kg: 1.1,
+  world_tiers: [
+    { min_kg: 0, max_kg: 2, base_cost: 22.0, extra_cost: 0 },
+    { min_kg: 2, max_kg: 5, base_cost: 31.0, extra_cost: 0 },
+    { min_kg: 5, max_kg: 10, base_cost: 46.0, extra_cost: 0 },
+    { min_kg: 10, max_kg: 20, base_cost: 68.0, extra_cost: 0 },
+    { min_kg: 20, max_kg: 30, base_cost: 92.0, extra_cost: 0 },
+  ],
+  world_over_max_per_kg: 2.5,
+  fuel_percent: 5.0,
+  cod_fixed: 3.5,
+  cod_percent: 0.0,
+  islands_surcharge: 6.5,
+  oversize_fixed: 4.5,
+  pickup_fixed: 2.0,
+  insurance_min: 3.5,
+  insurance_percent: 0.6,
+  residential_fixed: 0.0,
+  saturday_fixed: 6.0,
+  neutral_fixed: 0.0,
 };
 
 const normalizeRule = (raw, fallback = 5, fallbackSurcharge = 0, isDomesticOnly = false) => {
@@ -156,10 +245,21 @@ const formatRuleShort = (rule, isDomesticOnly = false) => {
   return `Nolo +${r.flat}% · Suppl +${surch}%`;
 };
 
-const scopeShortLabel = (sc) => {
-  if (sc === "italy_only") return "Solo BRT IT";
-  if (sc === "europe_only") return "Solo DPD UE";
-  return "BRT IT + DPD UE";
+const summarizeRoutes = (cid, routesObj) => {
+  const r = normalizeRoutesFor(cid, routesObj);
+  const parts = [];
+  if (r.domestic) parts.push("IT");
+  const eu = [];
+  if (r.europe_export) eu.push("Exp");
+  if (r.europe_import) eu.push("Imp");
+  if (r.europe_cross) eu.push("Cross");
+  if (eu.length) parts.push(`UE(${eu.join("/")})`);
+  const wld = [];
+  if (r.world_export) wld.push("Exp");
+  if (r.world_import) wld.push("Imp");
+  if (r.world_cross) wld.push("Cross");
+  if (wld.length) parts.push(`Mondo(${wld.join("/")})`);
+  return parts.length ? parts.join(" · ") : "Nessuna tratta";
 };
 
 export default function SuperAdmin() {
@@ -182,6 +282,10 @@ export default function SuperAdmin() {
   const [brtCardOpen, setBrtCardOpen] = useState(false);
   const [brtCardDraft, setBrtCardDraft] = useState(DEFAULT_BRT_RATE_CARD);
   const [savingBrtCard, setSavingBrtCard] = useState(false);
+
+  const [posteCardOpen, setPosteCardOpen] = useState(false);
+  const [posteCardDraft, setPosteCardDraft] = useState(DEFAULT_POSTE_RATE_CARD);
+  const [savingPosteCard, setSavingPosteCard] = useState(false);
 
   const [currentPw, setCurrentPw] = useState("");
   const [newPw, setNewPw] = useState("");
@@ -206,6 +310,9 @@ export default function SuperAdmin() {
   const [healthLoading, setHealthLoading] = useState(false);
   const [healthLastCheck, setHealthLastCheck] = useState(null);
 
+  const buildInitialRoutesMap = () =>
+    Object.fromEntries(CARRIERS.map((cid) => [cid, defaultRoutesFor(cid)]));
+
   const empty = {
     company_name: "", admin_email: "", notification_email: "", admin_password: "",
     address: "", postal_code: "", city: "", province: "", country: "IT", phone: "",
@@ -215,7 +322,7 @@ export default function SuperAdmin() {
     features: { ...PLAN_PRESETS.basic },
     enabled_surcharges: Object.fromEntries(SURCHARGE_KEYS.map(([k]) => [k, true])),
     carrier_policies: Object.fromEntries(CARRIERS.map(c => [c, "admin_only"])),
-    carrier_scopes: { brt: "both" },
+    carrier_routes: buildInitialRoutesMap(),
     admin_carrier_markups: {},
     fee_on_admin_codes: 0.25,
     per_shipment_fee: 0.15,
@@ -253,6 +360,9 @@ export default function SuperAdmin() {
           drafts[cid].autoconfirm = !!drafts[cid].autoconfirm;
           drafts[cid].service_scope = drafts[cid].service_scope || "both";
         }
+        if (cid === "poste") {
+          drafts[cid].environment = drafts[cid].environment || "collaudo";
+        }
         rules[cid] = normalizeRule(
           r.data.carriers?.[cid]?.default_markup_rule,
           r.data.carriers?.[cid]?.default_markup_percent ?? 5,
@@ -267,6 +377,9 @@ export default function SuperAdmin() {
       }
       if (r.data.carriers?.brt?.rate_card) {
         setBrtCardDraft({ ...DEFAULT_BRT_RATE_CARD, ...r.data.carriers.brt.rate_card });
+      }
+      if (r.data.carriers?.poste?.rate_card) {
+        setPosteCardDraft({ ...DEFAULT_POSTE_RATE_CARD, ...r.data.carriers.poste.rate_card });
       }
     });
   };
@@ -288,13 +401,17 @@ export default function SuperAdmin() {
     setBrtCardOpen(true);
   };
 
+  const openPosteRateCardModal = () => {
+    const savedCard = masterData.carriers?.poste?.rate_card;
+    setPosteCardDraft(savedCard ? { ...DEFAULT_POSTE_RATE_CARD, ...savedCard } : { ...DEFAULT_POSTE_RATE_CARD });
+    setPosteCardOpen(true);
+  };
+
   const saveGlsRateCard = async () => {
     setSavingGlsCard(true);
     try {
       const r = await api.put("/super/master-carriers/gls/rate-card", { rate_card: glsCardDraft });
-      if (r.data?.rate_card) {
-        setGlsCardDraft(r.data.rate_card);
-      }
+      if (r.data?.rate_card) setGlsCardDraft(r.data.rate_card);
       toast.success("Listino costi Master GLS salvato!");
       setGlsCardOpen(false);
       load();
@@ -309,9 +426,7 @@ export default function SuperAdmin() {
     setSavingBrtCard(true);
     try {
       const r = await api.put("/super/master-carriers/brt/rate-card", { rate_card: brtCardDraft });
-      if (r.data?.rate_card) {
-        setBrtCardDraft(r.data.rate_card);
-      }
+      if (r.data?.rate_card) setBrtCardDraft(r.data.rate_card);
       toast.success("Listino costi Master BRT / DPD salvato!");
       setBrtCardOpen(false);
       load();
@@ -319,6 +434,21 @@ export default function SuperAdmin() {
       toast.error(err?.response?.data?.detail || "Errore salvataggio listino BRT");
     } finally {
       setSavingBrtCard(false);
+    }
+  };
+
+  const savePosteRateCard = async () => {
+    setSavingPosteCard(true);
+    try {
+      const r = await api.put("/super/master-carriers/poste/rate-card", { rate_card: posteCardDraft });
+      if (r.data?.rate_card) setPosteCardDraft(r.data.rate_card);
+      toast.success("Listino costi Master Poste Italiane salvato!");
+      setPosteCardOpen(false);
+      load();
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || "Errore salvataggio listino Poste");
+    } finally {
+      setSavingPosteCard(false);
     }
   };
 
@@ -358,56 +488,46 @@ export default function SuperAdmin() {
     }
   };
 
-  const updateGlsTier = (idx, field, val) => {
-    setGlsCardDraft((prev) => {
-      const nextTiers = [...(prev.tiers || [])];
-      nextTiers[idx] = { ...nextTiers[idx], [field]: parseFloat(val) || 0 };
-      return { ...prev, tiers: nextTiers };
-    });
+  const handleImportPosteXlsx = async (file) => {
+    if (!file) return;
+    const fd = new FormData();
+    fd.append("file", file);
+    try {
+      const r = await api.post("/super/master-carriers/poste/import-xlsx", fd, {
+        headers: { "Content-Type": "multipart/form-data" },
+      });
+      if (r.data?.rate_card) {
+        setPosteCardDraft(r.data.rate_card);
+        toast.success(`Listino Poste importato da "${file.name}"!`);
+        load();
+      }
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || "Errore importazione file Excel Poste");
+    }
   };
 
-  const addGlsTier = () => {
-    setGlsCardDraft((prev) => {
-      const list = prev.tiers || [];
-      const last = list[list.length - 1] || { max_kg: 0, base_cost: 0 };
-      const nextMin = Number(last.max_kg || 0);
-      return {
-        ...prev,
-        tiers: [...list, { min_kg: nextMin, max_kg: nextMin + 10, base_cost: Number(last.base_cost || 0) + 2, extra_cost: 0 }],
-      };
-    });
-  };
-
-  const removeGlsTier = (idx) => {
-    setGlsCardDraft((prev) => {
-      const list = prev.tiers || [];
-      if (list.length <= 1) return prev;
-      return { ...prev, tiers: list.filter((_, i) => i !== idx) };
-    });
-  };
-
-  const updateBrtTier = (listKey, idx, field, val) => {
-    setBrtCardDraft((prev) => {
+  const updateTierGeneric = (setter, listKey, idx, field, val) => {
+    setter((prev) => {
       const nextTiers = [...(prev[listKey] || [])];
       nextTiers[idx] = { ...nextTiers[idx], [field]: parseFloat(val) || 0 };
       return { ...prev, [listKey]: nextTiers };
     });
   };
 
-  const addBrtTier = (listKey) => {
-    setBrtCardDraft((prev) => {
+  const addTierGeneric = (setter, listKey, stepKg = 10, stepCost = 2) => {
+    setter((prev) => {
       const list = prev[listKey] || [];
       const last = list[list.length - 1] || { max_kg: 0, base_cost: 0 };
       const nextMin = Number(last.max_kg || 0);
       return {
         ...prev,
-        [listKey]: [...list, { min_kg: nextMin, max_kg: nextMin + 10, base_cost: Number(last.base_cost || 0) + 3, extra_cost: 0 }],
+        [listKey]: [...list, { min_kg: nextMin, max_kg: nextMin + stepKg, base_cost: Number(last.base_cost || 0) + stepCost, extra_cost: 0 }],
       };
     });
   };
 
-  const removeBrtTier = (listKey, idx) => {
-    setBrtCardDraft((prev) => {
+  const removeTierGeneric = (setter, listKey, idx) => {
+    setter((prev) => {
       const list = prev[listKey] || [];
       if (list.length <= 1) return prev;
       return { ...prev, [listKey]: list.filter((_, i) => i !== idx) };
@@ -519,10 +639,14 @@ export default function SuperAdmin() {
       if (form.billing_type !== "postpaid") {
         cleanFeatures.client_prepaid = false;
       }
+      const cleanRoutes = {};
+      CARRIERS.forEach((cid) => {
+        cleanRoutes[cid] = normalizeRoutesFor(cid, form.carrier_routes?.[cid]);
+      });
       const payload = {
         ...form,
         features: cleanFeatures,
-        carrier_scopes: { brt: form.carrier_scopes?.brt || "both" },
+        carrier_routes: cleanRoutes,
         fee_on_admin_codes: parseFloat(form.fee_on_admin_codes) || 0,
         per_shipment_fee: parseFloat(form.per_shipment_fee) || 0,
       };
@@ -564,11 +688,10 @@ export default function SuperAdmin() {
         default_markup_percent: rule.flat,
         default_markup_rule: rule,
       };
-      if (cid === "gls") {
-        payload.rate_card = glsCardDraft;
-      } else if (cid === "brt") {
-        payload.rate_card = brtCardDraft;
-      }
+      if (cid === "gls") payload.rate_card = glsCardDraft;
+      else if (cid === "brt") payload.rate_card = brtCardDraft;
+      else if (cid === "poste") payload.rate_card = posteCardDraft;
+
       await api.put(`/super/master-carriers/${cid}`, payload);
       toast.success(`Configurazione e margini ${masterData.schemas[cid]?.name} salvati`);
       load();
@@ -593,22 +716,22 @@ export default function SuperAdmin() {
     }
   };
 
-  const masterBrtScope = masterData.carriers?.brt?.values?.service_scope || "both";
-
   const startNew = () => {
     setEditing(null);
-    setForm({ ...empty, carrier_scopes: { brt: masterBrtScope } });
+    setForm({ ...empty, carrier_routes: buildInitialRoutesMap() });
     setOpen(true);
   };
 
   const startEdit = (r) => {
     setEditing(r);
     const cleanedMarkups = {};
+    const mergedRoutes = {};
     CARRIERS.forEach((cid) => {
       const val = r.admin_carrier_markups?.[cid];
       cleanedMarkups[cid] = val !== undefined && val !== null
         ? normalizeRule(val, 5, 0, DOMESTIC_ONLY_CARRIERS.has(cid))
         : null;
+      mergedRoutes[cid] = normalizeRoutesFor(cid, r.carrier_routes?.[cid]);
     });
     const effBilling = r.billing_type || "prepaid";
     const mergedFeatures = { ...empty.features, ...(r.features || {}) };
@@ -627,7 +750,7 @@ export default function SuperAdmin() {
       features: mergedFeatures,
       enabled_surcharges: { ...empty.enabled_surcharges, ...(r.enabled_surcharges || {}) },
       carrier_policies: { ...empty.carrier_policies, ...(r.carrier_policies || {}) },
-      carrier_scopes: { brt: r.carrier_scopes?.brt || masterBrtScope },
+      carrier_routes: mergedRoutes,
       admin_carrier_markups: cleanedMarkups,
       admin_email: r.admin_email,
       admin_password: "",
@@ -693,6 +816,19 @@ export default function SuperAdmin() {
         [cid]: nextRuleOrNull,
       },
     }));
+  };
+
+  const toggleResellerRoute = (cid, routeKey, checked) => {
+    setForm((f) => {
+      const cur = normalizeRoutesFor(cid, f.carrier_routes?.[cid]);
+      return {
+        ...f,
+        carrier_routes: {
+          ...(f.carrier_routes || {}),
+          [cid]: { ...cur, [routeKey]: !!checked },
+        },
+      };
+    });
   };
 
   const billingBadge = (r) => {
@@ -823,7 +959,7 @@ export default function SuperAdmin() {
             <div className="flex items-center justify-between flex-wrap gap-2">
               <div>
                 <h3 className="text-xl font-bold tracking-tight" style={{ fontFamily: "Chivo" }}>Diagnostica Infrastruttura</h3>
-                <p className="text-xs text-slate-500 mt-0.5">Stato di salute in tempo reale di Database Atlas, Corrieri (FedEx, DHL, BRT/DPD), Mappe, Lookup CAP, Stradario, Bandierine ed Email</p>
+                <p className="text-xs text-slate-500 mt-0.5">Stato di salute in tempo reale di Database Atlas, Corrieri (FedEx, DHL, BRT/DPD, Poste Italiane), Mappe, Lookup CAP, Stradario, Bandierine ed Email</p>
               </div>
               <div className="flex items-center gap-3">
                 <span className="text-xs text-slate-400">Ultimo controllo: <b>{healthLastCheck || "Caricamento…"}</b></span>
@@ -900,6 +1036,18 @@ export default function SuperAdmin() {
               <div className="bg-slate-50 border border-slate-200 p-4 rounded-sm space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="font-bold text-sm text-slate-900 flex items-center gap-1.5">
+                    <Globe size={16} className="text-slate-600" /> Poste Italiane (PDB)
+                  </span>
+                  {renderHealthBadge(services.poste_carrier?.status)}
+                </div>
+                <div className="text-xs text-slate-500">
+                  Modo: <b className="uppercase">{services.poste_carrier?.mode || "sandbox"}</b> · Latenza: <b>{services.poste_carrier?.latency_ms != null ? `${services.poste_carrier.latency_ms} ms` : "—"}</b>
+                </div>
+              </div>
+
+              <div className="bg-slate-50 border border-slate-200 p-4 rounded-sm space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="font-bold text-sm text-slate-900 flex items-center gap-1.5">
                     <MapPin size={16} className="text-slate-600" /> Mappe & Tile Server
                   </span>
                   {renderHealthBadge(services.maps_service?.status)}
@@ -930,18 +1078,6 @@ export default function SuperAdmin() {
                 </div>
                 <div className="text-xs text-slate-500">
                   Provider: <b>OSM Nominatim</b> · Latenza: <b>{services.address_validator?.latency_ms != null ? `${services.address_validator.latency_ms} ms` : "—"}</b>
-                </div>
-              </div>
-
-              <div className="bg-slate-50 border border-slate-200 p-4 rounded-sm space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="font-bold text-sm text-slate-900 flex items-center gap-1.5">
-                    <Globe size={16} className="text-slate-600" /> Asset Bandierine
-                  </span>
-                  {renderHealthBadge(services.flag_cdn?.status)}
-                </div>
-                <div className="text-xs text-slate-500">
-                  Provider: <b>FlagCDN</b> · Latenza: <b>{services.flag_cdn?.latency_ms != null ? `${services.flag_cdn.latency_ms} ms` : "—"}</b>
                 </div>
               </div>
 
@@ -1009,7 +1145,6 @@ export default function SuperAdmin() {
             const isPre = (r.billing_type || "prepaid") === "prepaid";
             const badge = billingBadge(r);
             const isInactive = r.active === false;
-            const brtSc = r.carrier_scopes?.brt || "both";
             return (
               <div key={r.id} className={`bg-white border rounded-sm p-5 ${isInactive ? "border-red-200 bg-slate-50/80 opacity-80" : "border-slate-200"}`}>
                 <div className="flex items-start justify-between gap-4 flex-wrap">
@@ -1044,12 +1179,12 @@ export default function SuperAdmin() {
                           const defRule = masterData.carriers?.[c]?.default_markup_rule || masterData.carriers?.[c]?.default_markup_percent || 5;
                           const effRule = customMk[c] !== undefined && customMk[c] !== null ? customMk[c] : defRule;
                           const bCls = p === "reseller_only" ? "bg-blue-100 text-blue-800" : p === "disabled" ? "bg-slate-100 text-slate-400 line-through" : "bg-orange-100 text-orange-800";
-                          const scopeTag = c === "brt" && p !== "disabled" ? ` [${scopeShortLabel(brtSc)}]` : "";
+                          const routeSummary = p !== "disabled" ? ` [${summarizeRoutes(c, r.carrier_routes?.[c])}]` : "";
                           const label = p === "reseller_only"
-                            ? `Reseller${scopeTag} (Comm. €${Number(r.per_shipment_fee || 0).toFixed(2)})`
+                            ? `Reseller${routeSummary} (Comm. €${Number(r.per_shipment_fee || 0).toFixed(2)})`
                             : p === "disabled"
                               ? "Off"
-                              : `Admin${scopeTag} (${formatRuleShort(effRule, isDom)} + €${Number(r.fee_on_admin_codes || 0).toFixed(2)})`;
+                              : `Admin${routeSummary} (${formatRuleShort(effRule, isDom)} + €${Number(r.fee_on_admin_codes || 0).toFixed(2)})`;
                           return <span key={c} className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-sm ${bCls}`}>{c}: {label}</span>;
                         })}
                       </div>
@@ -1136,24 +1271,40 @@ export default function SuperAdmin() {
                     </div>
                   ))}
 
-                  {cid === "brt" && (
+                  {cid === "poste" && (
                     <>
                       <div>
-                        <Label className="label-caps">Ambito Geografico Attivo</Label>
+                        <Label className="label-caps">Ambiente API Poste</Label>
                         <Select
-                          value={draft.service_scope || "both"}
-                          onValueChange={(v) => setMasterDrafts({ ...masterDrafts, brt: { ...draft, service_scope: v } })}
+                          value={draft.environment || "collaudo"}
+                          onValueChange={(v) => setMasterDrafts({ ...masterDrafts, poste: { ...draft, environment: v } })}
                         >
                           <SelectTrigger className="mt-1 rounded-sm h-9 text-xs bg-white">
                             <SelectValue />
                           </SelectTrigger>
                           <SelectContent>
-                            <SelectItem value="italy_only">Solo Italia (BRT Nazionale)</SelectItem>
-                            <SelectItem value="both">Italia + Europa (BRT + DPD)</SelectItem>
-                            <SelectItem value="europe_only">Solo Europa (DPD Network)</SelectItem>
+                            <SelectItem value="collaudo">Collaudo / Sandbox (apid.gp.posteitaliane.it)</SelectItem>
+                            <SelectItem value="production">Produzione (apiw.gp.posteitaliane.it)</SelectItem>
                           </SelectContent>
                         </Select>
                       </div>
+
+                      <div className="sm:col-span-2 bg-amber-50/70 border border-amber-200 rounded-sm p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <div className="text-xs text-amber-950">
+                          <div className="font-bold">Listino Contrattuale & Limiti Poste Delivery Business</div>
+                          <div className="text-[11px] text-amber-800">
+                            {(saved.rate_card?.tiers || DEFAULT_POSTE_RATE_CARD.tiers).length} fasce IT · Max 30kg IT / 70kg Estero · Punto Poste/Locker max 15kg
+                          </div>
+                        </div>
+                        <Button type="button" size="sm" variant="outline" onClick={openPosteRateCardModal} className="bg-white border-amber-300 text-amber-950 hover:bg-amber-100 rounded-sm h-8 text-xs shrink-0">
+                          <Table size={14} className="mr-1.5" /> Configura Listino & Limiti
+                        </Button>
+                      </div>
+                    </>
+                  )}
+
+                  {cid === "brt" && (
+                    <>
                       <div>
                         <Label className="label-caps">Modalità Trasmissione Borderò</Label>
                         <Select
@@ -1172,13 +1323,13 @@ export default function SuperAdmin() {
 
                       <div className="sm:col-span-2 bg-red-50/60 border border-red-200 rounded-sm p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                         <div className="text-xs text-red-950">
-                          <div className="font-bold">Listino Contrattuale Costi BRT / DPD</div>
+                          <div className="font-bold">Listino Contrattuale & Limiti BRT / DPD</div>
                           <div className="text-[11px] text-red-800">
-                            {(saved.rate_card?.tiers || DEFAULT_BRT_RATE_CARD.tiers).length} fasce IT ({saved.rate_card?.volumetric_kg_per_mc ?? 300} kg/m³) · {(saved.rate_card?.europe_tiers || DEFAULT_BRT_RATE_CARD.europe_tiers).length} fasce UE ({saved.rate_card?.europe_volumetric_kg_per_mc ?? 200} kg/m³)
+                            {(saved.rate_card?.tiers || DEFAULT_BRT_RATE_CARD.tiers).length} fasce IT (max {saved.rate_card?.limits?.max_parcel_weight_kg ?? 50}kg) · {(saved.rate_card?.europe_tiers || DEFAULT_BRT_RATE_CARD.europe_tiers).length} fasce UE (max {saved.rate_card?.limits?.dpd_max_parcel_weight_kg ?? 31.5}kg)
                           </div>
                         </div>
                         <Button type="button" size="sm" variant="outline" onClick={openBrtRateCardModal} className="bg-white border-red-300 text-red-900 hover:bg-red-100 rounded-sm h-8 text-xs shrink-0">
-                          <Table size={14} className="mr-1.5" /> Configura Listino Costi
+                          <Table size={14} className="mr-1.5" /> Configura Listino & Limiti
                         </Button>
                       </div>
                     </>
@@ -1187,13 +1338,13 @@ export default function SuperAdmin() {
                   {cid === "gls" && (
                     <div className="sm:col-span-2 bg-blue-50/70 border border-blue-200 rounded-sm p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                       <div className="text-xs text-blue-950">
-                        <div className="font-bold">Listino Contrattuale Costi GLS Italy</div>
+                        <div className="font-bold">Listino Contrattuale & Limiti GLS Italy</div>
                         <div className="text-[11px] text-blue-800">
-                          {(saved.rate_card?.tiers || DEFAULT_GLS_RATE_CARD.tiers).length} fasce peso · Fuel {saved.rate_card?.fuel_percent ?? 6}% · Disagiate € {Number(saved.rate_card?.remote_area_fixed ?? 0).toFixed(2)} · Ritiro € {Number(saved.rate_card?.pickup_fixed ?? 0).toFixed(2)}
+                          {(saved.rate_card?.tiers || DEFAULT_GLS_RATE_CARD.tiers).length} fasce peso · Fuel {saved.rate_card?.fuel_percent ?? 6}% · Max {saved.rate_card?.limits?.max_parcel_weight_kg ?? 70}kg/collo · Lato max {saved.rate_card?.limits?.max_side_cm ?? 200}cm
                         </div>
                       </div>
                       <Button type="button" size="sm" variant="outline" onClick={openGlsRateCardModal} className="bg-white border-blue-300 text-blue-900 hover:bg-blue-100 rounded-sm h-8 text-xs shrink-0">
-                        <Table size={14} className="mr-1.5" /> Configura Listino Costi
+                        <Table size={14} className="mr-1.5" /> Configura Listino & Limiti
                       </Button>
                     </div>
                   )}
@@ -1306,12 +1457,193 @@ export default function SuperAdmin() {
         </div>
       )}
 
-      {/* DIALOG LISTINO COSTI BRT / DPD MASTER */}
+      {/* DIALOG LISTINO COSTI POSTE ITALIANE MASTER */}
+      <Dialog open={posteCardOpen} onOpenChange={setPosteCardOpen}>
+        <DialogContent className="max-w-4xl max-h-[90vh] overflow-y-auto rounded-sm">
+          <DialogHeader>
+            <div className="flex items-center justify-between gap-2 flex-wrap pr-6">
+              <DialogTitle style={{ fontFamily: "Chivo" }}>Listino Costi & Limiti Master · Poste Italiane (PDB)</DialogTitle>
+              <label className="inline-flex items-center gap-1.5 bg-slate-900 hover:bg-slate-800 text-white px-3 py-1.5 rounded-sm text-xs font-semibold cursor-pointer">
+                <UploadSimple size={14} /> Importa da Excel Poste (.xlsx)
+                <input
+                  type="file"
+                  accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                  className="hidden"
+                  onChange={(e) => handleImportPosteXlsx(e.target.files?.[0])}
+                />
+              </label>
+            </div>
+          </DialogHeader>
+
+          <div className="space-y-5 text-xs">
+            <div className="bg-amber-50/70 border border-amber-200 rounded-sm p-3 text-amber-950 flex items-start gap-2">
+              <Info size={16} className="text-amber-700 shrink-0 mt-0.5" />
+              <div>
+                <b>Limiti Tecnici Poste Delivery Business:</b> Nazionale max 30 kg/collo (lato max 150 cm, somma 3 lati 225 cm); Estero max 70 kg/collo (monocollo); Punto Poste & Locker max 15 kg (36×37×56 cm). Le spedizioni fuori limite vengono filtrate automaticamente nel preventivatore.
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+              <div className="lg:col-span-7 space-y-4">
+                <div className="border border-slate-200 rounded-sm overflow-hidden bg-white">
+                  <div className="px-3.5 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+                    <span className="label-caps text-slate-800">Scaglioni Peso Italia Standard (€)</span>
+                    <Button type="button" size="sm" variant="outline" onClick={() => addTierGeneric(setPosteCardDraft, "tiers", 5, 1.5)} className="h-7 rounded-sm text-[11px]">
+                      <Plus size={12} className="mr-1" /> Fascia IT
+                    </Button>
+                  </div>
+                  <table className="w-full text-left">
+                    <thead className="bg-slate-50/70 border-b border-slate-200 text-[10px] uppercase text-slate-500">
+                      <tr>
+                        <th className="p-2">Da (kg)</th>
+                        <th className="p-2">A (kg)</th>
+                        <th className="p-2">Costo Base (€)</th>
+                        <th className="p-2 w-8"></th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(posteCardDraft.tiers || []).map((t, idx) => (
+                        <tr key={idx} className="border-b border-slate-100">
+                          <td className="p-1.5"><Input type="number" step="0.5" min="0" value={t.min_kg} onChange={(e) => updateTierGeneric(setPosteCardDraft, "tiers", idx, "min_kg", e.target.value)} className="h-8 rounded-sm font-mono text-xs" /></td>
+                          <td className="p-1.5"><Input type="number" step="0.5" min="0.1" value={t.max_kg} onChange={(e) => updateTierGeneric(setPosteCardDraft, "tiers", idx, "max_kg", e.target.value)} className="h-8 rounded-sm font-mono text-xs" /></td>
+                          <td className="p-1.5"><Input type="number" step="0.01" min="0" value={t.base_cost} onChange={(e) => updateTierGeneric(setPosteCardDraft, "tiers", idx, "base_cost", e.target.value)} className="h-8 rounded-sm font-mono text-xs font-bold" /></td>
+                          <td className="p-1.5 text-center"><button type="button" onClick={() => removeTierGeneric(setPosteCardDraft, "tiers", idx)} className="text-slate-400 hover:text-red-600 p-1"><Trash size={14} /></button></td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+
+                <div className="border border-slate-200 rounded-sm overflow-hidden bg-white">
+                  <div className="px-3.5 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+                    <span className="label-caps text-slate-800">Scaglioni Peso Europa International Plus (€)</span>
+                    <Button type="button" size="sm" variant="outline" onClick={() => addTierGeneric(setPosteCardDraft, "europe_tiers", 5, 4)} className="h-7 rounded-sm text-[11px]">
+                      <Plus size={12} className="mr-1" /> Fascia UE
+                    </Button>
+                  </div>
+                  <table className="w-full text-left">
+                    <thead className="bg-slate-50/70 border-b border-slate-200 text-[10px] uppercase text-slate-500">
+                      <tr>
+                        <th className="p-2">Da (kg)</th>
+                        <th className="p-2">A (kg)</th>
+                        <th className="p-2">Costo Base (€)</th>
+                        <th className="p-2 w-8"></th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(posteCardDraft.europe_tiers || []).map((t, idx) => (
+                        <tr key={idx} className="border-b border-slate-100">
+                          <td className="p-1.5"><Input type="number" step="0.5" min="0" value={t.min_kg} onChange={(e) => updateTierGeneric(setPosteCardDraft, "europe_tiers", idx, "min_kg", e.target.value)} className="h-8 rounded-sm font-mono text-xs" /></td>
+                          <td className="p-1.5"><Input type="number" step="0.5" min="0.1" value={t.max_kg} onChange={(e) => updateTierGeneric(setPosteCardDraft, "europe_tiers", idx, "max_kg", e.target.value)} className="h-8 rounded-sm font-mono text-xs" /></td>
+                          <td className="p-1.5"><Input type="number" step="0.01" min="0" value={t.base_cost} onChange={(e) => updateTierGeneric(setPosteCardDraft, "europe_tiers", idx, "base_cost", e.target.value)} className="h-8 rounded-sm font-mono text-xs font-bold" /></td>
+                          <td className="p-1.5 text-center"><button type="button" onClick={() => removeTierGeneric(setPosteCardDraft, "europe_tiers", idx)} className="text-slate-400 hover:text-red-600 p-1"><Trash size={14} /></button></td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+
+                <div className="border border-slate-200 rounded-sm overflow-hidden bg-white">
+                  <div className="px-3.5 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+                    <span className="label-caps text-slate-800">Scaglioni Peso Mondo Extra-UE (€)</span>
+                    <Button type="button" size="sm" variant="outline" onClick={() => addTierGeneric(setPosteCardDraft, "world_tiers", 5, 10)} className="h-7 rounded-sm text-[11px]">
+                      <Plus size={12} className="mr-1" /> Fascia Mondo
+                    </Button>
+                  </div>
+                  <table className="w-full text-left">
+                    <thead className="bg-slate-50/70 border-b border-slate-200 text-[10px] uppercase text-slate-500">
+                      <tr>
+                        <th className="p-2">Da (kg)</th>
+                        <th className="p-2">A (kg)</th>
+                        <th className="p-2">Costo Base (€)</th>
+                        <th className="p-2 w-8"></th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(posteCardDraft.world_tiers || []).map((t, idx) => (
+                        <tr key={idx} className="border-b border-slate-100">
+                          <td className="p-1.5"><Input type="number" step="0.5" min="0" value={t.min_kg} onChange={(e) => updateTierGeneric(setPosteCardDraft, "world_tiers", idx, "min_kg", e.target.value)} className="h-8 rounded-sm font-mono text-xs" /></td>
+                          <td className="p-1.5"><Input type="number" step="0.5" min="0.1" value={t.max_kg} onChange={(e) => updateTierGeneric(setPosteCardDraft, "world_tiers", idx, "max_kg", e.target.value)} className="h-8 rounded-sm font-mono text-xs" /></td>
+                          <td className="p-1.5"><Input type="number" step="0.01" min="0" value={t.base_cost} onChange={(e) => updateTierGeneric(setPosteCardDraft, "world_tiers", idx, "base_cost", e.target.value)} className="h-8 rounded-sm font-mono text-xs font-bold" /></td>
+                          <td className="p-1.5 text-center"><button type="button" onClick={() => removeTierGeneric(setPosteCardDraft, "world_tiers", idx)} className="text-slate-400 hover:text-red-600 p-1"><Trash size={14} /></button></td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div className="lg:col-span-5 space-y-3 bg-slate-50 border border-slate-200 rounded-sm p-3.5">
+                <div className="label-caps text-orange-700">Parametri & Supplementi Poste</div>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <Label className="label-caps text-[10px]">Supplemento Express IT (€)</Label>
+                    <Input type="number" step="0.1" min="0" value={posteCardDraft.express_surcharge_it ?? 1.6} onChange={(e) => setPosteCardDraft({ ...posteCardDraft, express_surcharge_it: parseFloat(e.target.value) || 0 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Carburante (%)</Label>
+                    <Input type="number" step="0.5" min="0" value={posteCardDraft.fuel_percent ?? 5} onChange={(e) => setPosteCardDraft({ ...posteCardDraft, fuel_percent: parseFloat(e.target.value) || 0 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Peso/Vol IT (kg/m³)</Label>
+                    <Input type="number" step="10" min="50" value={posteCardDraft.volumetric_kg_per_mc ?? 300} onChange={(e) => setPosteCardDraft({ ...posteCardDraft, volumetric_kg_per_mc: parseFloat(e.target.value) || 300 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Peso/Vol Estero (kg/m³)</Label>
+                    <Input type="number" step="10" min="50" value={posteCardDraft.europe_volumetric_kg_per_mc ?? 200} onChange={(e) => setPosteCardDraft({ ...posteCardDraft, europe_volumetric_kg_per_mc: parseFloat(e.target.value) || 200 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Addizionale Isole (€)</Label>
+                    <Input type="number" step="0.5" min="0" value={posteCardDraft.islands_surcharge ?? 6.5} onChange={(e) => setPosteCardDraft({ ...posteCardDraft, islands_surcharge: parseFloat(e.target.value) || 0 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Collo Voluminoso (€)</Label>
+                    <Input type="number" step="0.5" min="0" value={posteCardDraft.oversize_fixed ?? 4.5} onChange={(e) => setPosteCardDraft({ ...posteCardDraft, oversize_fixed: parseFloat(e.target.value) || 0 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Contrassegno Fisso (€)</Label>
+                    <Input type="number" step="0.1" min="0" value={posteCardDraft.cod_fixed ?? 3.5} onChange={(e) => setPosteCardDraft({ ...posteCardDraft, cod_fixed: parseFloat(e.target.value) || 0 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Contrassegno (%)</Label>
+                    <Input type="number" step="0.1" min="0" value={posteCardDraft.cod_percent ?? 0} onChange={(e) => setPosteCardDraft({ ...posteCardDraft, cod_percent: parseFloat(e.target.value) || 0 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Copertura Full Min (€)</Label>
+                    <Input type="number" step="0.5" min="0" value={posteCardDraft.insurance_min ?? 3.5} onChange={(e) => setPosteCardDraft({ ...posteCardDraft, insurance_min: parseFloat(e.target.value) || 0 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Copertura Full (%)</Label>
+                    <Input type="number" step="0.1" min="0" value={posteCardDraft.insurance_percent ?? 0.6} onChange={(e) => setPosteCardDraft({ ...posteCardDraft, insurance_percent: parseFloat(e.target.value) || 0 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Consegna Sabato (€)</Label>
+                    <Input type="number" step="0.5" min="0" value={posteCardDraft.saturday_fixed ?? 6} onChange={(e) => setPosteCardDraft({ ...posteCardDraft, saturday_fixed: parseFloat(e.target.value) || 0 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Ritiro a Domicilio (€)</Label>
+                    <Input type="number" step="0.5" min="0" value={posteCardDraft.pickup_fixed ?? 2} onChange={(e) => setPosteCardDraft({ ...posteCardDraft, pickup_fixed: parseFloat(e.target.value) || 0 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-3 border-t border-slate-200">
+              <Button variant="outline" onClick={() => setPosteCardOpen(false)} className="rounded-sm">Annulla</Button>
+              <Button onClick={savePosteRateCard} disabled={savingPosteCard} className="bg-orange-600 hover:bg-orange-700 rounded-sm">
+                {savingPosteCard ? "Salvataggio…" : "Salva Listino Poste"}
+              </Button>
+            </div>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* DIALOG LISTINO COSTI & LIMITI BRT / DPD MASTER */}
       <Dialog open={brtCardOpen} onOpenChange={setBrtCardOpen}>
         <DialogContent className="max-w-4xl max-h-[90vh] overflow-y-auto rounded-sm">
           <DialogHeader>
             <div className="flex items-center justify-between gap-2 flex-wrap pr-6">
-              <DialogTitle style={{ fontFamily: "Chivo" }}>Listino Costi Master · BRT Italia & DPD Europa</DialogTitle>
+              <DialogTitle style={{ fontFamily: "Chivo" }}>Listino Costi & Limiti Master · BRT Italia & DPD Europa</DialogTitle>
               <label className="inline-flex items-center gap-1.5 bg-slate-900 hover:bg-slate-800 text-white px-3 py-1.5 rounded-sm text-xs font-semibold cursor-pointer">
                 <UploadSimple size={14} /> Importa da Excel BRT (.xlsx)
                 <input
@@ -1330,7 +1662,7 @@ export default function SuperAdmin() {
                 <div className="border border-slate-200 rounded-sm overflow-hidden bg-white">
                   <div className="px-3.5 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
                     <span className="label-caps text-slate-800">Scaglioni Peso Italia BRT (€)</span>
-                    <Button type="button" size="sm" variant="outline" onClick={() => addBrtTier("tiers")} className="h-7 rounded-sm text-[11px]">
+                    <Button type="button" size="sm" variant="outline" onClick={() => addTierGeneric(setBrtCardDraft, "tiers", 10, 3)} className="h-7 rounded-sm text-[11px]">
                       <Plus size={12} className="mr-1" /> Fascia IT
                     </Button>
                   </div>
@@ -1346,10 +1678,10 @@ export default function SuperAdmin() {
                     <tbody>
                       {(brtCardDraft.tiers || []).map((t, idx) => (
                         <tr key={idx} className="border-b border-slate-100">
-                          <td className="p-1.5"><Input type="number" step="0.5" min="0" value={t.min_kg} onChange={(e) => updateBrtTier("tiers", idx, "min_kg", e.target.value)} className="h-8 rounded-sm font-mono text-xs" /></td>
-                          <td className="p-1.5"><Input type="number" step="0.5" min="0.1" value={t.max_kg} onChange={(e) => updateBrtTier("tiers", idx, "max_kg", e.target.value)} className="h-8 rounded-sm font-mono text-xs" /></td>
-                          <td className="p-1.5"><Input type="number" step="0.01" min="0" value={t.base_cost} onChange={(e) => updateBrtTier("tiers", idx, "base_cost", e.target.value)} className="h-8 rounded-sm font-mono text-xs font-bold" /></td>
-                          <td className="p-1.5 text-center"><button type="button" onClick={() => removeBrtTier("tiers", idx)} className="text-slate-400 hover:text-red-600 p-1"><Trash size={14} /></button></td>
+                          <td className="p-1.5"><Input type="number" step="0.5" min="0" value={t.min_kg} onChange={(e) => updateTierGeneric(setBrtCardDraft, "tiers", idx, "min_kg", e.target.value)} className="h-8 rounded-sm font-mono text-xs" /></td>
+                          <td className="p-1.5"><Input type="number" step="0.5" min="0.1" value={t.max_kg} onChange={(e) => updateTierGeneric(setBrtCardDraft, "tiers", idx, "max_kg", e.target.value)} className="h-8 rounded-sm font-mono text-xs" /></td>
+                          <td className="p-1.5"><Input type="number" step="0.01" min="0" value={t.base_cost} onChange={(e) => updateTierGeneric(setBrtCardDraft, "tiers", idx, "base_cost", e.target.value)} className="h-8 rounded-sm font-mono text-xs font-bold" /></td>
+                          <td className="p-1.5 text-center"><button type="button" onClick={() => removeTierGeneric(setBrtCardDraft, "tiers", idx)} className="text-slate-400 hover:text-red-600 p-1"><Trash size={14} /></button></td>
                         </tr>
                       ))}
                     </tbody>
@@ -1359,7 +1691,7 @@ export default function SuperAdmin() {
                 <div className="border border-slate-200 rounded-sm overflow-hidden bg-white">
                   <div className="px-3.5 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
                     <span className="label-caps text-slate-800">Scaglioni Peso Europa DPD (€)</span>
-                    <Button type="button" size="sm" variant="outline" onClick={() => addBrtTier("europe_tiers")} className="h-7 rounded-sm text-[11px]">
+                    <Button type="button" size="sm" variant="outline" onClick={() => addTierGeneric(setBrtCardDraft, "europe_tiers", 10, 5)} className="h-7 rounded-sm text-[11px]">
                       <Plus size={12} className="mr-1" /> Fascia UE
                     </Button>
                   </div>
@@ -1375,14 +1707,37 @@ export default function SuperAdmin() {
                     <tbody>
                       {(brtCardDraft.europe_tiers || []).map((t, idx) => (
                         <tr key={idx} className="border-b border-slate-100">
-                          <td className="p-1.5"><Input type="number" step="0.5" min="0" value={t.min_kg} onChange={(e) => updateBrtTier("europe_tiers", idx, "min_kg", e.target.value)} className="h-8 rounded-sm font-mono text-xs" /></td>
-                          <td className="p-1.5"><Input type="number" step="0.5" min="0.1" value={t.max_kg} onChange={(e) => updateBrtTier("europe_tiers", idx, "max_kg", e.target.value)} className="h-8 rounded-sm font-mono text-xs" /></td>
-                          <td className="p-1.5"><Input type="number" step="0.01" min="0" value={t.base_cost} onChange={(e) => updateBrtTier("europe_tiers", idx, "base_cost", e.target.value)} className="h-8 rounded-sm font-mono text-xs font-bold" /></td>
-                          <td className="p-1.5 text-center"><button type="button" onClick={() => removeBrtTier("europe_tiers", idx)} className="text-slate-400 hover:text-red-600 p-1"><Trash size={14} /></button></td>
+                          <td className="p-1.5"><Input type="number" step="0.5" min="0" value={t.min_kg} onChange={(e) => updateTierGeneric(setBrtCardDraft, "europe_tiers", idx, "min_kg", e.target.value)} className="h-8 rounded-sm font-mono text-xs" /></td>
+                          <td className="p-1.5"><Input type="number" step="0.5" min="0.1" value={t.max_kg} onChange={(e) => updateTierGeneric(setBrtCardDraft, "europe_tiers", idx, "max_kg", e.target.value)} className="h-8 rounded-sm font-mono text-xs" /></td>
+                          <td className="p-1.5"><Input type="number" step="0.01" min="0" value={t.base_cost} onChange={(e) => updateTierGeneric(setBrtCardDraft, "europe_tiers", idx, "base_cost", e.target.value)} className="h-8 rounded-sm font-mono text-xs font-bold" /></td>
+                          <td className="p-1.5 text-center"><button type="button" onClick={() => removeTierGeneric(setBrtCardDraft, "europe_tiers", idx)} className="text-slate-400 hover:text-red-600 p-1"><Trash size={14} /></button></td>
                         </tr>
                       ))}
                     </tbody>
                   </table>
+                </div>
+
+                {/* Limiti tecnici BRT / DPD */}
+                <div className="bg-red-50/50 border border-red-200 rounded-sm p-3.5 space-y-2">
+                  <div className="label-caps text-red-900">Limiti Tecnici & Fattibilità (Filtro Preventivatore)</div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    <div>
+                      <Label className="label-caps text-[10px]">Max Collo IT (kg)</Label>
+                      <Input type="number" step="0.5" min="1" value={brtCardDraft.limits?.max_parcel_weight_kg ?? 50} onChange={(e) => setBrtCardDraft({ ...brtCardDraft, limits: { ...(brtCardDraft.limits || {}), max_parcel_weight_kg: parseFloat(e.target.value) || 50 } })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                    </div>
+                    <div>
+                      <Label className="label-caps text-[10px]">Max Collo DPD UE (kg)</Label>
+                      <Input type="number" step="0.5" min="1" value={brtCardDraft.limits?.dpd_max_parcel_weight_kg ?? 31.5} onChange={(e) => setBrtCardDraft({ ...brtCardDraft, limits: { ...(brtCardDraft.limits || {}), dpd_max_parcel_weight_kg: parseFloat(e.target.value) || 31.5 } })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                    </div>
+                    <div>
+                      <Label className="label-caps text-[10px]">Lato Max IT (cm)</Label>
+                      <Input type="number" step="5" min="10" value={brtCardDraft.limits?.max_side_cm ?? 180} onChange={(e) => setBrtCardDraft({ ...brtCardDraft, limits: { ...(brtCardDraft.limits || {}), max_side_cm: parseFloat(e.target.value) || 180 } })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                    </div>
+                    <div>
+                      <Label className="label-caps text-[10px]">Somma Lati Max (cm)</Label>
+                      <Input type="number" step="10" min="50" value={brtCardDraft.limits?.max_sum_sides_cm ?? 300} onChange={(e) => setBrtCardDraft({ ...brtCardDraft, limits: { ...(brtCardDraft.limits || {}), max_sum_sides_cm: parseFloat(e.target.value) || 300 } })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                    </div>
+                  </div>
                 </div>
               </div>
 
@@ -1392,12 +1747,10 @@ export default function SuperAdmin() {
                   <div>
                     <Label className="label-caps text-[10px]">Peso/Vol IT (kg/m³)</Label>
                     <Input type="number" step="10" min="50" value={brtCardDraft.volumetric_kg_per_mc ?? 300} onChange={(e) => setBrtCardDraft({ ...brtCardDraft, volumetric_kg_per_mc: parseFloat(e.target.value) || 300 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
-                    <div className="text-[10px] text-slate-500 mt-0.5">300 = /3333</div>
                   </div>
                   <div>
                     <Label className="label-caps text-[10px]">Peso/Vol DPD UE (kg/m³)</Label>
                     <Input type="number" step="10" min="50" value={brtCardDraft.europe_volumetric_kg_per_mc ?? 200} onChange={(e) => setBrtCardDraft({ ...brtCardDraft, europe_volumetric_kg_per_mc: parseFloat(e.target.value) || 200 })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
-                    <div className="text-[10px] text-slate-500 mt-0.5">200 = /5000 · 250 = /4000</div>
                   </div>
                   <div>
                     <Label className="label-caps text-[10px]">Eccedenza IT (€/kg)</Label>
@@ -1457,12 +1810,12 @@ export default function SuperAdmin() {
         </DialogContent>
       </Dialog>
 
-      {/* DIALOG LISTINO COSTI GLS MASTER */}
+      {/* DIALOG LISTINO COSTI & LIMITI GLS MASTER */}
       <Dialog open={glsCardOpen} onOpenChange={setGlsCardOpen}>
         <DialogContent className="max-w-4xl max-h-[90vh] overflow-y-auto rounded-sm">
           <DialogHeader>
             <div className="flex items-center justify-between gap-2 flex-wrap pr-6">
-              <DialogTitle style={{ fontFamily: "Chivo" }}>Listino Costi Master · GLS Italy (Solo Italia)</DialogTitle>
+              <DialogTitle style={{ fontFamily: "Chivo" }}>Listino Costi & Limiti Master · GLS Italy (Solo Italia)</DialogTitle>
               <label className="inline-flex items-center gap-1.5 bg-slate-900 hover:bg-slate-800 text-white px-3 py-1.5 rounded-sm text-xs font-semibold cursor-pointer">
                 <UploadSimple size={14} /> Importa da Excel GLS (.xlsx)
                 <input
@@ -1477,47 +1830,72 @@ export default function SuperAdmin() {
 
           <div className="space-y-5 text-xs">
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-              <div className="lg:col-span-7 border border-slate-200 rounded-sm overflow-hidden bg-white">
-                <div className="px-3.5 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
-                  <span className="label-caps text-slate-800">Scaglioni Peso Italia Terraferma (€)</span>
-                  <Button type="button" size="sm" variant="outline" onClick={addGlsTier} className="h-7 rounded-sm text-[11px]">
-                    <Plus size={12} className="mr-1" /> Aggiungi Fascia
-                  </Button>
-                </div>
-                <table className="w-full text-left">
-                  <thead className="bg-slate-50/70 border-b border-slate-200 text-[10px] uppercase text-slate-500">
-                    <tr>
-                      <th className="p-2">Da (kg)</th>
-                      <th className="p-2">A (kg)</th>
-                      <th className="p-2">Costo Base (€)</th>
-                      <th className="p-2">Addiz. (€)</th>
-                      <th className="p-2 w-8"></th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {(glsCardDraft.tiers || []).map((t, idx) => (
-                      <tr key={idx} className="border-b border-slate-100">
-                        <td className="p-1.5">
-                          <Input type="number" step="0.5" min="0" value={t.min_kg} onChange={(e) => updateGlsTier(idx, "min_kg", e.target.value)} className="h-8 rounded-sm font-mono text-xs" />
-                        </td>
-                        <td className="p-1.5">
-                          <Input type="number" step="0.5" min="0.1" value={t.max_kg} onChange={(e) => updateGlsTier(idx, "max_kg", e.target.value)} className="h-8 rounded-sm font-mono text-xs" />
-                        </td>
-                        <td className="p-1.5">
-                          <Input type="number" step="0.01" min="0" value={t.base_cost} onChange={(e) => updateGlsTier(idx, "base_cost", e.target.value)} className="h-8 rounded-sm font-mono text-xs font-bold" />
-                        </td>
-                        <td className="p-1.5">
-                          <Input type="number" step="0.01" min="0" value={t.extra_cost ?? 0} onChange={(e) => updateGlsTier(idx, "extra_cost", e.target.value)} className="h-8 rounded-sm font-mono text-xs" />
-                        </td>
-                        <td className="p-1.5 text-center">
-                          <button type="button" onClick={() => removeGlsTier(idx)} className="text-slate-400 hover:text-red-600 p-1">
-                            <Trash size={14} />
-                          </button>
-                        </td>
+              <div className="lg:col-span-7 space-y-4">
+                <div className="border border-slate-200 rounded-sm overflow-hidden bg-white">
+                  <div className="px-3.5 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+                    <span className="label-caps text-slate-800">Scaglioni Peso Italia Terraferma (€)</span>
+                    <Button type="button" size="sm" variant="outline" onClick={() => addTierGeneric(setGlsCardDraft, "tiers", 10, 2)} className="h-7 rounded-sm text-[11px]">
+                      <Plus size={12} className="mr-1" /> Aggiungi Fascia
+                    </Button>
+                  </div>
+                  <table className="w-full text-left">
+                    <thead className="bg-slate-50/70 border-b border-slate-200 text-[10px] uppercase text-slate-500">
+                      <tr>
+                        <th className="p-2">Da (kg)</th>
+                        <th className="p-2">A (kg)</th>
+                        <th className="p-2">Costo Base (€)</th>
+                        <th className="p-2">Addiz. (€)</th>
+                        <th className="p-2 w-8"></th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody>
+                      {(glsCardDraft.tiers || []).map((t, idx) => (
+                        <tr key={idx} className="border-b border-slate-100">
+                          <td className="p-1.5">
+                            <Input type="number" step="0.5" min="0" value={t.min_kg} onChange={(e) => updateTierGeneric(setGlsCardDraft, "tiers", idx, "min_kg", e.target.value)} className="h-8 rounded-sm font-mono text-xs" />
+                          </td>
+                          <td className="p-1.5">
+                            <Input type="number" step="0.5" min="0.1" value={t.max_kg} onChange={(e) => updateTierGeneric(setGlsCardDraft, "tiers", idx, "max_kg", e.target.value)} className="h-8 rounded-sm font-mono text-xs" />
+                          </td>
+                          <td className="p-1.5">
+                            <Input type="number" step="0.01" min="0" value={t.base_cost} onChange={(e) => updateTierGeneric(setGlsCardDraft, "tiers", idx, "base_cost", e.target.value)} className="h-8 rounded-sm font-mono text-xs font-bold" />
+                          </td>
+                          <td className="p-1.5">
+                            <Input type="number" step="0.01" min="0" value={t.extra_cost ?? 0} onChange={(e) => updateTierGeneric(setGlsCardDraft, "tiers", idx, "extra_cost", e.target.value)} className="h-8 rounded-sm font-mono text-xs" />
+                          </td>
+                          <td className="p-1.5 text-center">
+                            <button type="button" onClick={() => removeTierGeneric(setGlsCardDraft, "tiers", idx)} className="text-slate-400 hover:text-red-600 p-1">
+                              <Trash size={14} />
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+
+                {/* Limiti tecnici GLS */}
+                <div className="bg-blue-50/50 border border-blue-200 rounded-sm p-3.5 space-y-2">
+                  <div className="label-caps text-blue-950">Limiti Tecnici & Fattibilità GLS (Filtro Preventivatore)</div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    <div>
+                      <Label className="label-caps text-[10px]">Max Collo (kg)</Label>
+                      <Input type="number" step="1" min="1" value={glsCardDraft.limits?.max_parcel_weight_kg ?? 70} onChange={(e) => setGlsCardDraft({ ...glsCardDraft, limits: { ...(glsCardDraft.limits || {}), max_parcel_weight_kg: parseFloat(e.target.value) || 70 } })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                    </div>
+                    <div>
+                      <Label className="label-caps text-[10px]">Max Spediz. (kg)</Label>
+                      <Input type="number" step="5" min="1" value={glsCardDraft.limits?.max_shipment_weight_kg ?? 500} onChange={(e) => setGlsCardDraft({ ...glsCardDraft, limits: { ...(glsCardDraft.limits || {}), max_shipment_weight_kg: parseFloat(e.target.value) || 500 } })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                    </div>
+                    <div>
+                      <Label className="label-caps text-[10px]">Lato Max (cm)</Label>
+                      <Input type="number" step="5" min="10" value={glsCardDraft.limits?.max_side_cm ?? 200} onChange={(e) => setGlsCardDraft({ ...glsCardDraft, limits: { ...(glsCardDraft.limits || {}), max_side_cm: parseFloat(e.target.value) || 200 } })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                    </div>
+                    <div>
+                      <Label className="label-caps text-[10px]">Somma Lati (cm)</Label>
+                      <Input type="number" step="10" min="50" value={glsCardDraft.limits?.max_sum_sides_cm ?? 300} onChange={(e) => setGlsCardDraft({ ...glsCardDraft, limits: { ...(glsCardDraft.limits || {}), max_sum_sides_cm: parseFloat(e.target.value) || 300 } })} className="mt-1 h-8 rounded-sm bg-white font-mono text-xs" />
+                    </div>
+                  </div>
+                </div>
               </div>
 
               <div className="lg:col-span-5 space-y-3 bg-slate-50 border border-slate-200 rounded-sm p-3.5">
@@ -1534,7 +1912,6 @@ export default function SuperAdmin() {
                       onChange={(e) => setGlsCardDraft({ ...glsCardDraft, volumetric_kg_per_mc: parseFloat(e.target.value) || 250 })}
                       className="mt-1 h-8 rounded-sm bg-white font-mono text-xs"
                     />
-                    <div className="text-[10px] text-slate-500 mt-0.5">250 = /4000 · 300 = /3333</div>
                   </div>
                   <div>
                     <Label className="label-caps text-[10px]">Eccedenza oltre max kg (€/kg)</Label>
@@ -1570,13 +1947,24 @@ export default function SuperAdmin() {
                     />
                   </div>
                   <div>
-                    <Label className="label-caps text-[10px]">Località Disagiate / Area Remota (€)</Label>
+                    <Label className="label-caps text-[10px]">Località Disagiate (€)</Label>
                     <Input
                       type="number"
                       step="0.5"
                       min="0"
                       value={glsCardDraft.remote_area_fixed ?? 0}
                       onChange={(e) => setGlsCardDraft({ ...glsCardDraft, remote_area_fixed: parseFloat(e.target.value) || 0 })}
+                      className="mt-1 h-8 rounded-sm bg-white font-mono text-xs"
+                    />
+                  </div>
+                  <div>
+                    <Label className="label-caps text-[10px]">Fuori Misura (&gt;120cm/35kg) (€)</Label>
+                    <Input
+                      type="number"
+                      step="0.5"
+                      min="0"
+                      value={glsCardDraft.oversize_fixed ?? 5}
+                      onChange={(e) => setGlsCardDraft({ ...glsCardDraft, oversize_fixed: parseFloat(e.target.value) || 0 })}
                       className="mt-1 h-8 rounded-sm bg-white font-mono text-xs"
                     />
                   </div>
@@ -1591,8 +1979,8 @@ export default function SuperAdmin() {
                       className="mt-1 h-8 rounded-sm bg-white font-mono text-xs"
                     />
                   </div>
-                  <div className="col-span-2">
-                    <Label className="label-caps text-[10px]">Eccezione Sardegna 1ª Fascia 0-5 kg (€, lascia vuoto se standard)</Label>
+                  <div>
+                    <Label className="label-caps text-[10px]">Sardegna 0-5 kg (€)</Label>
                     <Input
                       type="number"
                       step="0.1"
@@ -1791,26 +2179,33 @@ export default function SuperAdmin() {
             </div>
 
             <div className="border-t pt-4">
-              <div className="label-caps text-orange-600 mb-1">Assegnazione Codici Corrieri & Margine Admin</div>
+              <div className="label-caps text-orange-600 mb-1">Assegnazione Corrieri, Direttrici (IT / UE / Mondo) & Margine Admin</div>
               <p className="text-xs text-slate-500 mb-3">
-                Per <b>Codice Admin (Master)</b> puoi lasciare il margine default dei tuoi codici Master oppure personalizzarlo. Per <b>BRT / DPD</b> puoi scegliere anche quali network abilitare al Reseller.
+                Per ogni corriere abilitato, seleziona esattamente quali tratte concedere al Reseller (<b>Italia</b>, <b>Europa Export / Import / Cross-Trade</b>, <b>Mondo Export / Import / Cross-Trade</b>). I campi margine si adattano automaticamente alle sole aree selezionate.
               </p>
               <div className="space-y-2.5">
                 {CARRIERS.map(cid => {
                   const pol = form.carrier_policies?.[cid] || "admin_only";
-                  const isDomesticOnly = DOMESTIC_ONLY_CARRIERS.has(cid);
+                  const caps = CARRIER_CAPS[cid] || {};
+                  const routesObj = normalizeRoutesFor(cid, form.carrier_routes?.[cid]);
+                  const hasDomestic = !!routesObj.domestic;
+                  const hasEurope = !!(routesObj.europe_export || routesObj.europe_import || routesObj.europe_cross);
+                  const hasWorld = !!(routesObj.world_export || routesObj.world_import || routesObj.world_cross);
+                  const activeAreaCount = (hasDomestic ? 1 : 0) + (hasEurope ? 1 : 0) + (hasWorld ? 1 : 0);
+                  const isSingleArea = activeAreaCount <= 1;
+
                   const defRule = normalizeRule(
                     masterData.carriers?.[cid]?.default_markup_rule,
                     masterData.carriers?.[cid]?.default_markup_percent ?? 5,
                     0,
-                    isDomesticOnly
+                    isSingleArea
                   );
                   const customVal = form.admin_carrier_markups?.[cid];
                   const hasCustom = customVal !== undefined && customVal !== null;
-                  const activeRule = hasCustom ? normalizeRule(customVal, defRule.flat, defRule.surcharge_percent ?? 0, isDomesticOnly) : defRule;
+                  const activeRule = hasCustom ? normalizeRule(customVal, defRule.flat, defRule.surcharge_percent ?? 0, isSingleArea) : defRule;
 
                   return (
-                    <div key={cid} className="bg-slate-50 p-3 rounded-sm border border-slate-200 space-y-2">
+                    <div key={cid} className="bg-slate-50 p-3 rounded-sm border border-slate-200 space-y-2.5">
                       <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
                         <div className="sm:col-span-3 font-bold text-sm uppercase">{masterData.schemas?.[cid]?.name || cid}</div>
                         <div className="sm:col-span-5">
@@ -1827,12 +2222,12 @@ export default function SuperAdmin() {
                         <div className="sm:col-span-4 flex justify-end">
                           {pol === "admin_only" ? (
                             <Select
-                              value={hasCustom ? (isDomesticOnly ? "flat" : activeRule.mode) : "default"}
+                              value={hasCustom ? (isSingleArea ? "flat" : activeRule.mode) : "default"}
                               onValueChange={(v) => {
                                 if (v === "default") {
                                   updateResellerCarrierMarkup(cid, null);
                                 } else {
-                                  updateResellerCarrierMarkup(cid, { ...activeRule, mode: isDomesticOnly ? "flat" : v });
+                                  updateResellerCarrierMarkup(cid, { ...activeRule, mode: isSingleArea ? "flat" : v });
                                 }
                               }}
                             >
@@ -1840,9 +2235,9 @@ export default function SuperAdmin() {
                                 <SelectValue />
                               </SelectTrigger>
                               <SelectContent>
-                                <SelectItem value="default">Usa Default ({formatRuleShort(defRule, isDomesticOnly)})</SelectItem>
-                                <SelectItem value="flat">{isDomesticOnly ? "Personalizza · Nolo Italia %" : "Personalizza · Nolo Unico %"}</SelectItem>
-                                {!isDomesticOnly && <SelectItem value="area">Personalizza · Nolo Macro-Area</SelectItem>}
+                                <SelectItem value="default">Usa Default ({formatRuleShort(defRule, isSingleArea)})</SelectItem>
+                                <SelectItem value="flat">Personalizza · Nolo Unico %</SelectItem>
+                                {!isSingleArea && <SelectItem value="area">Personalizza · Nolo per Area Attiva</SelectItem>}
                               </SelectContent>
                             </Select>
                           ) : (
@@ -1853,32 +2248,33 @@ export default function SuperAdmin() {
                         </div>
                       </div>
 
-                      {cid === "brt" && pol !== "disabled" && (
-                        <div className="pt-2 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
-                          <span className="font-semibold text-slate-700">Ambito BRT / DPD abilitato al Reseller:</span>
-                          <Select
-                            value={form.carrier_scopes?.brt || "both"}
-                            onValueChange={(v) => setForm((f) => ({ ...f, carrier_scopes: { ...(f.carrier_scopes || {}), brt: v } }))}
-                          >
-                            <SelectTrigger className="h-8 w-60 rounded-sm bg-white text-xs">
-                              <SelectValue />
-                            </SelectTrigger>
-                            <SelectContent>
-                              <SelectItem value="both">Italia + Europa (BRT + DPD)</SelectItem>
-                              <SelectItem value="italy_only">Solo Italia (BRT Nazionale)</SelectItem>
-                              <SelectItem value="europe_only">Solo Europa (DPD Network)</SelectItem>
-                            </SelectContent>
-                          </Select>
+                      {/* Matrice Direttrici Concesse sul Corriere */}
+                      {pol !== "disabled" && (
+                        <div className="pt-2 border-t border-slate-200 space-y-1.5">
+                          <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                            Direttrici di Spedizione Concesse su {masterData.schemas?.[cid]?.name || cid.toUpperCase()}
+                          </div>
+                          <div className="flex flex-wrap gap-3">
+                            {ROUTE_DEFS.filter((rd) => !!caps[rd.key]).map((rd) => (
+                              <label key={rd.key} className="inline-flex items-center gap-1.5 text-xs text-slate-800 cursor-pointer bg-white px-2 py-1 rounded-sm border border-slate-200">
+                                <Checkbox
+                                  checked={!!routesObj[rd.key]}
+                                  onCheckedChange={(v) => toggleResellerRoute(cid, rd.key, !!v)}
+                                />
+                                <span>{rd.label}</span>
+                              </label>
+                            ))}
+                          </div>
                         </div>
                       )}
 
                       {pol === "admin_only" && hasCustom && (
                         <div className="pt-2 border-t border-slate-200 flex flex-wrap items-end justify-between gap-3">
                           <div>
-                            {isDomesticOnly || activeRule.mode === "flat" ? (
+                            {isSingleArea || activeRule.mode === "flat" ? (
                               <div className="flex items-center gap-2">
                                 <span className="text-xs text-slate-600">
-                                  {isDomesticOnly ? "Margine Nolo Italia:" : "Margine Nolo unico:"}
+                                  Margine Nolo (%):
                                 </span>
                                 <Input
                                   type="number"
@@ -1894,40 +2290,46 @@ export default function SuperAdmin() {
                                 <span className="text-xs font-bold">%</span>
                               </div>
                             ) : (
-                              <div className="grid grid-cols-3 gap-2">
-                                <div>
-                                  <Label className="label-caps text-[10px]">Nolo Italia %</Label>
-                                  <Input
-                                    type="number"
-                                    step="0.5"
-                                    min="0"
-                                    value={activeRule.domestic}
-                                    onChange={(e) => updateResellerCarrierMarkup(cid, { ...activeRule, mode: "area", domestic: Math.max(0, parseFloat(e.target.value) || 0) })}
-                                    className="h-8 w-24 rounded-sm bg-white text-xs text-right font-mono"
-                                  />
-                                </div>
-                                <div>
-                                  <Label className="label-caps text-[10px]">Nolo Europa %</Label>
-                                  <Input
-                                    type="number"
-                                    step="0.5"
-                                    min="0"
-                                    value={activeRule.europe}
-                                    onChange={(e) => updateResellerCarrierMarkup(cid, { ...activeRule, mode: "area", europe: Math.max(0, parseFloat(e.target.value) || 0) })}
-                                    className="h-8 w-24 rounded-sm bg-white text-xs text-right font-mono"
-                                  />
-                                </div>
-                                <div>
-                                  <Label className="label-caps text-[10px]">Nolo Mondo %</Label>
-                                  <Input
-                                    type="number"
-                                    step="0.5"
-                                    min="0"
-                                    value={activeRule.world}
-                                    onChange={(e) => updateResellerCarrierMarkup(cid, { ...activeRule, mode: "area", world: Math.max(0, parseFloat(e.target.value) || 0) })}
-                                    className="h-8 w-24 rounded-sm bg-white text-xs text-right font-mono"
-                                  />
-                                </div>
+                              <div className="flex flex-wrap gap-2">
+                                {hasDomestic && (
+                                  <div>
+                                    <Label className="label-caps text-[10px]">Nolo Italia %</Label>
+                                    <Input
+                                      type="number"
+                                      step="0.5"
+                                      min="0"
+                                      value={activeRule.domestic}
+                                      onChange={(e) => updateResellerCarrierMarkup(cid, { ...activeRule, mode: "area", domestic: Math.max(0, parseFloat(e.target.value) || 0) })}
+                                      className="h-8 w-24 rounded-sm bg-white text-xs text-right font-mono"
+                                    />
+                                  </div>
+                                )}
+                                {hasEurope && (
+                                  <div>
+                                    <Label className="label-caps text-[10px]">Nolo Europa %</Label>
+                                    <Input
+                                      type="number"
+                                      step="0.5"
+                                      min="0"
+                                      value={activeRule.europe}
+                                      onChange={(e) => updateResellerCarrierMarkup(cid, { ...activeRule, mode: "area", europe: Math.max(0, parseFloat(e.target.value) || 0) })}
+                                      className="h-8 w-24 rounded-sm bg-white text-xs text-right font-mono"
+                                    />
+                                  </div>
+                                )}
+                                {hasWorld && (
+                                  <div>
+                                    <Label className="label-caps text-[10px]">Nolo Mondo %</Label>
+                                    <Input
+                                      type="number"
+                                      step="0.5"
+                                      min="0"
+                                      value={activeRule.world}
+                                      onChange={(e) => updateResellerCarrierMarkup(cid, { ...activeRule, mode: "area", world: Math.max(0, parseFloat(e.target.value) || 0) })}
+                                      className="h-8 w-24 rounded-sm bg-white text-xs text-right font-mono"
+                                    />
+                                  </div>
+                                )}
                               </div>
                             )}
                           </div>
