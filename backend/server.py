@@ -627,11 +627,15 @@ async def change_password(inp: ChangePasswordInput, user=Depends(get_current_use
 
 @api_router.get("/auth/me")
 async def me(user=Depends(get_current_user)):
+    from tenancy import _enrich_reseller_doc, MODULAR_PACKAGES
     rid = user.get("reseller_id")
     eff_routes = await _get_reseller_effective_routes(rid)
     eff_brt_scope = _routes_to_legacy_brt(eff_routes.get("brt", {}))
     if user.get("role") == "super_admin":
+        user["packages"] = {k: True for k in MODULAR_PACKAGES}
         user["features"] = {
+            "shipment_creation": True, "tracking_control": True,
+            "invoice_reconciliation": True, "analytics_kpi": True,
             "address_book": True, "manifests": True, "parcels": True,
             "sub_clients": True, "rate_tables": True, "broadcasts": True,
             "client_prepaid": True, "client_billing": True,
@@ -649,11 +653,17 @@ async def me(user=Depends(get_current_user)):
         user["carrier_routes"] = eff_routes
     elif rid:
         res = await db.resellers.find_one({"id": rid}, {"_id": 0})
+        if res:
+            _enrich_reseller_doc(res)
         res_billing = (res or {}).get("billing_type", "prepaid")
+        pkgs = (res or {}).get("packages") or {"ship_core": True}
         feats = dict((res or {}).get("features", {}))
-        if res_billing != "postpaid":
-            feats["client_prepaid"] = False
+
+        user["packages"] = pkgs
         user["features"] = feats
+        user["monthly_fee"] = float((res or {}).get("monthly_fee") or 0.0)
+        user["next_renewal_date"] = (res or {}).get("next_renewal_date", "")
+        user["cancellation_notice_days"] = int((res or {}).get("cancellation_notice_days") or 15)
         user["enabled_surcharges"] = (res or {}).get("enabled_surcharges") or {
             "insurance": True, "cod": True, "saturday_delivery": True,
             "neutral_delivery": True, "residential_delivery": True,
@@ -661,7 +671,7 @@ async def me(user=Depends(get_current_user)):
         user["allow_ddp"] = bool((res or {}).get("allow_ddp", False))
         user["reseller_name"] = (res or {}).get("company_name", "")
         user["reseller_slug"] = (res or {}).get("slug", "")
-        user["reseller_plan"] = (res or {}).get("plan", "basic")
+        user["reseller_plan"] = (res or {}).get("plan", "ship_core")
         user["reseller_billing_type"] = res_billing
         user["auto_pickup_mode"] = (res or {}).get("auto_pickup_mode", "manual")
         user["default_pickup_ready"] = (res or {}).get("default_pickup_ready", "10:00")
@@ -721,8 +731,8 @@ async def me(user=Depends(get_current_user)):
         if user.get("role") == "reseller_admin":
             user["billing_type"] = res_billing
             user["credit_balance"] = float((res or {}).get("credit_balance") or user.get("credit_balance") or 0.0)
-        # Menu "I miei corrieri" sempre visibile al Reseller per consultare tratte e limiti tecnici
-        user["can_manage_own_carriers"] = True
+        # Menu "I miei corrieri" visibile solo se attivo il pacchetto Ship Core
+        user["can_manage_own_carriers"] = bool(pkgs.get("ship_core", True))
     return user
 
 @api_router.post("/super/test-email")
@@ -1187,7 +1197,6 @@ async def _resolve_tenant_carrier_options(
         if user_allowed is not None and cid not in user_allowed:
             continue
 
-        # Verifica autorizzazione direttrice (Domestico / Europa Exp-Imp-Cross / Mondo Exp-Imp-Cross)
         rt_map = eff_reseller_routes.get(cid) or _default_routes_for(cid)
         if user.get("role") == "user":
             child_rt = user_routes_raw.get(cid)
@@ -1246,6 +1255,23 @@ async def _ensure_ddp_allowed(q: QuoteRequest, user: dict):
     res = await db.resellers.find_one({"id": rid}, {"_id": 0, "allow_ddp": 1}) if rid else None
     if not (res or {}).get("allow_ddp", False):
         raise HTTPException(403, "La resa doganale DDP non è abilitata per questo account. Utilizza DAP oppure contatta l'amministratore.")
+
+
+async def _ensure_ship_core_enabled(user: dict):
+    if user.get("role") == "super_admin":
+        return
+    rid = user.get("reseller_id")
+    if not rid:
+        return
+    res = await db.resellers.find_one({"id": rid}, {"_id": 0, "packages": 1, "features": 1})
+    if not res:
+        return
+    pkgs = res.get("packages")
+    if isinstance(pkgs, dict) and not pkgs.get("ship_core", False):
+        raise HTTPException(403, "Il pacchetto 'Ship Core (Spedizioni Dirette)' non è attivo su questo account.")
+    feats = res.get("features") or {}
+    if feats.get("shipment_creation") is False:
+        raise HTTPException(403, "La creazione di spedizioni dal portale non è abilitata su questo piano.")
 
 
 def _build_quote_option(
@@ -1355,6 +1381,7 @@ def _default_live_surcharge_notes(cid: str, svc: OptionalServices) -> List[Dict[
 
 
 async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
+    await _ensure_ship_core_enabled(user)
     await _ensure_ddp_allowed(q, user)
     total_weight = sum(p.weight for p in q.parcels)
     vol_weight = sum((p.length * p.width * p.height) / 5000.0 for p in q.parcels)
@@ -1746,7 +1773,6 @@ def _demo_pickup_locations(address: Address, options: dict) -> List[Dict[str, An
 
 @api_router.post("/shipments/locations")
 async def search_pickup_locations(inp: SearchLocationsInput, user=Depends(require_approved)):
-    """Cerca punti di ritiro / locker / fermo deposito per tutti i corrieri attivi sulla tratta."""
     cc = (inp.address.country or "IT").strip().upper()
     zone_macro = "NAZ" if cc == "IT" else ("UE" if cc in EU_COUNTRIES else "WORLD")
     route_key = "domestic" if cc == "IT" else ("europe_export" if cc in ALL_EUROPE_SET else "world_export")
@@ -2209,6 +2235,7 @@ def _effective_user_billing_mode(user: dict, reseller_doc: Optional[dict]) -> st
 
 @api_router.post("/shipments")
 async def create_shipment(inp: CreateShipmentInput, user=Depends(require_approved)):
+    await _ensure_ship_core_enabled(user)
     idem_key = (inp.idempotency_key or "").strip()
     if idem_key:
         existing_ship = await db.shipments.find_one(
@@ -2289,6 +2316,7 @@ async def create_shipment(inp: CreateShipmentInput, user=Depends(require_approve
 
     shipment = {
         "id": new_id(),
+        "source_channel": "portal",
         "idempotency_key": idem_key or None,
         "user_id": user["id"],
         "user_company_name": creator_name,
@@ -2796,6 +2824,8 @@ async def download_label(sid: str, user=Depends(require_approved)):
     s = await db.shipments.find_one(q, {"_id": 0})
     if not s:
         raise HTTPException(404, "Spedizione non trovata")
+    if s.get("source_channel") == "imported":
+        raise HTTPException(400, "Spedizione importata da sistema esterno: etichetta PDF non disponibile")
 
     if s.get("label_pdf_base64"):
         pdf_bytes = base64.b64decode(s["label_pdf_base64"])
@@ -2848,7 +2878,7 @@ async def export_shipments(user=Depends(require_approved)):
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Spedizioni"
-    headers = ["Data", "Tracking", "Corriere", "Origine", "Contratto", "Codice Usato", "Mittente", "Destinatario", "Città", "Prov.", "Nazione",
+    headers = ["Data", "Tracking", "Corriere", "Canale", "Origine", "Contratto", "Codice Usato", "Mittente", "Destinatario", "Città", "Prov.", "Nazione",
                "Colli", "Peso (kg)", "Zona", "Prezzo (€)", "Stato"]
     ws.append(headers)
     for cell in ws[1]:
@@ -2858,10 +2888,12 @@ async def export_shipments(user=Depends(require_approved)):
         owner = s.get("contract_owner", "admin" if s.get("on_master_codes", True) else "reseller")
         st = s.get("status") if (s.get("is_live") or s.get("status") == "cancelled") else _simulate_status(s)
         origin = s.get("user_company_name", "Cliente") if s.get("created_by_role") == "user" else "Reseller"
+        ch_label = "Importata" if s.get("source_channel") == "imported" else "Portale"
         ws.append([
             s.get("created_at", ""), s.get("tracking_number", ""), s.get("carrier_name", ""),
+            ch_label,
             origin,
-            "Piattaforma" if owner == "admin" else "Proprio",
+            "Esterno" if owner == "external" else ("Piattaforma" if owner == "admin" else "Proprio"),
             s.get("carrier_code_used", ""),
             s.get("sender", {}).get("company_name", ""),
             s.get("recipient", {}).get("company_name", ""),
@@ -3066,7 +3098,7 @@ async def generate_invoice(user_id: str, admin=Depends(require_admin)):
     if admin.get("role") == "reseller_admin" and target.get("reseller_id") != admin.get("reseller_id"):
         raise HTTPException(403, "Utente di altro reseller")
     ships = await db.shipments.find(
-        {"user_id": user_id, "invoice_id": {"$exists": False}, "status": {"$nin": ["cancelled", "awaiting_payment", "failed", "dispatch_failed"]}},
+        {"user_id": user_id, "source_channel": {"$ne": "imported"}, "invoice_id": {"$exists": False}, "status": {"$nin": ["cancelled", "awaiting_payment", "failed", "dispatch_failed"]}},
         {"_id": 0, "label_pdf_base64": 0}
     ).to_list(1000)
     if not ships:
@@ -3168,12 +3200,14 @@ from mail import (
 )
 from tenancy import super_router, reseller_router, bootstrap_multitenant
 from health import health_router
+from imports import imports_router
 
 app.include_router(extra_router)
 app.include_router(mail_router)
 app.include_router(super_router)
 app.include_router(reseller_router)
 app.include_router(health_router)
+app.include_router(imports_router)
 
 app.add_middleware(
     CORSMiddleware, allow_credentials=True,
