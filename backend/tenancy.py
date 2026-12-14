@@ -201,7 +201,6 @@ CARRIER_SCHEMAS: Dict[str, Dict[str, Any]] = {
     },
 }
 
-# Catalogo pacchetti modulari componibili
 MODULAR_PACKAGES = {
     "ship_core": {
         "id": "ship_core",
@@ -249,7 +248,6 @@ PLANS = {
     "audit_invoices": {"name": "Audit & Fatture", "monthly_fee": 49.0, "default_per_shipment_fee": 0.25, "max_users": 25},
     "agency_b2b": {"name": "Agency B2B2B", "monthly_fee": 59.0, "default_per_shipment_fee": 0.20, "max_users": 250},
     "full_suite": {"name": "Suite Completa (Full)", "monthly_fee": 129.0, "default_per_shipment_fee": 0.15, "max_users": 10000},
-    # Retrocompatibilità piani storici
     "basic": {"name": "Ship Core", "monthly_fee": 0.0, "default_per_shipment_fee": 0.25, "max_users": 25},
     "full": {"name": "Ship Core + Parcels", "monthly_fee": 0.0, "default_per_shipment_fee": 0.25, "max_users": 25},
     "pro": {"name": "Agency B2B2B", "monthly_fee": 59.0, "default_per_shipment_fee": 0.20, "max_users": 250},
@@ -299,12 +297,10 @@ def sync_features_from_packages(packages: Dict[str, bool], cur_features: Optiona
     f["invoice_reconciliation"] = has_audit
     f["analytics_kpi"] = has_kpi
 
-    # Rubrica, Pacchi e Manifest servono solo se è attivo Ship Core
     f["address_book"] = has_ship
     f["manifests"] = has_ship
     f["parcels"] = has_ship and bool(f.get("parcels", True))
 
-    # Funzioni B2B2B legate al pacchetto Agency
     f["sub_clients"] = has_agency
     f["rate_tables"] = has_agency
     f["broadcasts"] = has_agency
@@ -630,7 +626,6 @@ def _compute_effective_monthly_fee(pkgs: Dict[str, bool], pkg_fees: Dict[str, fl
         if not pkgs.get(k):
             continue
         if k == "analytics_kpi" and all_active:
-            # Nel bundle completo Analytics & KPI è incluso a € 0
             continue
         fee_val = float(pkg_fees.get(k, meta["default_monthly_fee"]) or 0.0)
         gross += fee_val
@@ -1586,6 +1581,7 @@ async def get_reseller_subscription(user=Depends(require_admin)):
         return {
             "role": "super_admin",
             "packages": {k: True for k in MODULAR_PACKAGES},
+            "carrier_policies": {c["id"]: "admin_only" for c in ALL_CARRIERS},
             "modular_packages": MODULAR_PACKAGES,
             "monthly_fee": 0.0,
             "usage": {"imported_this_month": 0, "included_imports_limit": 999999, "extra_import_fee": 0.0, "subclients_count": 0, "agency_max_subclients": 999999},
@@ -1616,6 +1612,7 @@ async def get_reseller_subscription(user=Depends(require_admin)):
         "billing_type": res.get("billing_type", "prepaid"),
         "credit_balance": round(float(res.get("credit_balance") or 0.0), 2),
         "packages": res["packages"],
+        "carrier_policies": res["carrier_policies"],
         "package_fees": res["package_fees"],
         "bundle_discount_percent": res["bundle_discount_percent"],
         "monthly_fee": res["monthly_fee"],
