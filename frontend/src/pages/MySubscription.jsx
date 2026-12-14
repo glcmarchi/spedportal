@@ -37,6 +37,7 @@ export default function MySubscription() {
   if (!data) return <div className="text-slate-500">Dati abbonamento non disponibili.</div>;
 
   const pkgs = data.packages || {};
+  const policies = data.carrier_policies || {};
   const pkgFees = data.package_fees || {};
   const catalog = data.modular_packages || {};
   const usage = data.usage || {};
@@ -45,6 +46,15 @@ export default function MySubscription() {
 
   const activeCount = PACKAGE_ORDER.filter((k) => !!pkgs[k]).length;
   const isFullBundle = activeCount === PACKAGE_ORDER.length;
+
+  const hasShipCore = !!pkgs.ship_core;
+  const hasImportModule = !!(pkgs.track_alert || pkgs.audit_invoices);
+  const hasAgencyModule = !!pkgs.agency_b2b;
+
+  const policyValues = Object.values(policies);
+  const hasMasterCarriers = policyValues.includes("admin_only");
+  const hasOwnCarriers = policyValues.includes("reseller_only");
+  const showFeeCard = hasShipCore && (hasMasterCarriers || hasOwnCarriers);
 
   const pctImports = usage.included_imports_limit > 0
     ? Math.min(100, Math.round((usage.imported_this_month / usage.included_imports_limit) * 100))
@@ -95,7 +105,7 @@ export default function MySubscription() {
           Il Mio Abbonamento
         </h1>
         <p className="text-sm text-slate-600 mt-1">
-          Consulta i moduli attivi sulla tua agenzia, il consumo dei plafond mensili, la prossima data di rinnovo e i termini di recesso.
+          Consulta i moduli attivi sulla tua agenzia, i consumi inclusi, la prossima data di rinnovo e i termini di recesso.
         </p>
       </div>
 
@@ -120,7 +130,7 @@ export default function MySubscription() {
           </div>
         </div>
 
-        <div className="lg:col-span-7 grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <div className={`lg:col-span-7 grid grid-cols-1 ${showFeeCard ? "sm:grid-cols-3" : "sm:grid-cols-2"} gap-3`}>
           <div className="bg-slate-800/90 border border-slate-700 rounded-sm p-4 space-y-1">
             <div className="text-[10px] uppercase tracking-wider text-slate-400 flex items-center gap-1">
               <Calendar size={13} className="text-orange-400" /> Prossimo Rinnovo
@@ -141,68 +151,82 @@ export default function MySubscription() {
             <div className="text-[11px] text-slate-400">Prima della data di rinnovo</div>
           </div>
 
-          <div className="bg-slate-800/90 border border-slate-700 rounded-sm p-4 space-y-1">
-            <div className="text-[10px] uppercase tracking-wider text-slate-400">Fee LdV (Ship Core)</div>
-            <div className="text-sm font-bold text-white pt-0.5">
-              € {Number(data.fee_on_admin_codes || 0).toFixed(2)} <span className="text-xs font-normal text-slate-400">Master</span>
+          {showFeeCard && (
+            <div className="bg-slate-800/90 border border-slate-700 rounded-sm p-4 space-y-1">
+              <div className="text-[10px] uppercase tracking-wider text-slate-400">Fee LdV (Ship Core)</div>
+              {hasMasterCarriers && (
+                <div className="text-sm font-bold text-white pt-0.5">
+                  € {Number(data.fee_on_admin_codes || 0).toFixed(2)}{" "}
+                  <span className="text-xs font-normal text-slate-400">Codici Piattaforma</span>
+                </div>
+              )}
+              {hasOwnCarriers && (
+                <div className="text-sm font-bold text-white pt-0.5">
+                  € {Number(data.per_shipment_fee || 0).toFixed(2)}{" "}
+                  <span className="text-xs font-normal text-slate-400">Codici Propri</span>
+                </div>
+              )}
             </div>
-            <div className="text-sm font-bold text-white">
-              € {Number(data.per_shipment_fee || 0).toFixed(2)} <span className="text-xs font-normal text-slate-400">Propri</span>
-            </div>
-          </div>
+          )}
         </div>
       </div>
 
-      {/* Plafond & Consumi del Mese */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        <div className="bg-white border border-slate-200 rounded-sm p-5 space-y-3">
-          <div className="flex items-center justify-between">
-            <div className="label-caps text-slate-800">Consumo Importazioni ({usage.month})</div>
-            <span className="font-mono text-xs font-bold text-slate-900">
-              {usage.imported_this_month ?? 0} / {usage.included_imports_limit ?? 0} incluse
-            </span>
-          </div>
-          <div className="w-full h-3 bg-slate-100 rounded-sm overflow-hidden">
-            <div
-              className={`h-full transition-all ${pctImports >= 90 ? "bg-amber-500" : "bg-orange-600"}`}
-              style={{ width: `${pctImports}%` }}
-            />
-          </div>
-          <div className="text-xs text-slate-600">
-            Oltre il plafond mensile si applica la tariffa a consumo di{" "}
-            <b>€ {Number(usage.extra_import_fee || 0).toFixed(2)}</b> per spedizione importata.
-            {usage.overage_count > 0 && (
-              <span className="block text-amber-800 font-bold mt-1">
-                Extra maturati nel mese: +{usage.overage_count} spedizioni (€ {Number(usage.overage_estimated_cost || 0).toFixed(2)})
-              </span>
-            )}
-          </div>
-        </div>
+      {/* Plafond & Consumi del Mese (visibili solo se i relativi moduli sono attivi) */}
+      {(hasImportModule || hasAgencyModule) && (
+        <div className={`grid grid-cols-1 ${hasImportModule && hasAgencyModule ? "md:grid-cols-2" : ""} gap-4`}>
+          {hasImportModule && (
+            <div className="bg-white border border-slate-200 rounded-sm p-5 space-y-3">
+              <div className="flex items-center justify-between">
+                <div className="label-caps text-slate-800">Consumo Importazioni ({usage.month})</div>
+                <span className="font-mono text-xs font-bold text-slate-900">
+                  {usage.imported_this_month ?? 0} / {usage.included_imports_limit ?? 0} incluse
+                </span>
+              </div>
+              <div className="w-full h-3 bg-slate-100 rounded-sm overflow-hidden">
+                <div
+                  className={`h-full transition-all ${pctImports >= 90 ? "bg-amber-500" : "bg-orange-600"}`}
+                  style={{ width: `${pctImports}%` }}
+                />
+              </div>
+              <div className="text-xs text-slate-600">
+                Oltre il plafond mensile si applica la tariffa a consumo di{" "}
+                <b>€ {Number(usage.extra_import_fee || 0).toFixed(2)}</b> per spedizione importata.
+                {usage.overage_count > 0 && (
+                  <span className="block text-amber-800 font-bold mt-1">
+                    Extra maturati nel mese: +{usage.overage_count} spedizioni (€ {Number(usage.overage_estimated_cost || 0).toFixed(2)})
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
 
-        <div className="bg-white border border-slate-200 rounded-sm p-5 space-y-3">
-          <div className="flex items-center justify-between">
-            <div className="label-caps text-slate-800">Capacità Rete Sub-Clienti (B2B2B)</div>
-            <span className="font-mono text-xs font-bold text-slate-900">
-              {usage.subclients_count ?? 0} / {usage.agency_max_subclients ?? 25} attivi
-            </span>
-          </div>
-          <div className="w-full h-3 bg-slate-100 rounded-sm overflow-hidden">
-            <div
-              className="h-full bg-slate-900 transition-all"
-              style={{
-                width: `${
-                  usage.agency_max_subclients > 0
-                    ? Math.min(100, Math.round(((usage.subclients_count || 0) / usage.agency_max_subclients) * 100))
-                    : 0
-                }%`,
-              }}
-            />
-          </div>
-          <div className="text-xs text-slate-600">
-            Notifiche Email transazionali: <b>Illimitate e incluse nel canone</b>. Eventuali pacchetti SMS/WhatsApp vengono scalati dal Wallet prepagato.
-          </div>
+          {hasAgencyModule && (
+            <div className="bg-white border border-slate-200 rounded-sm p-5 space-y-3">
+              <div className="flex items-center justify-between">
+                <div className="label-caps text-slate-800">Capacità Rete Sub-Clienti (B2B2B)</div>
+                <span className="font-mono text-xs font-bold text-slate-900">
+                  {usage.subclients_count ?? 0} / {usage.agency_max_subclients ?? 25} attivi
+                </span>
+              </div>
+              <div className="w-full h-3 bg-slate-100 rounded-sm overflow-hidden">
+                <div
+                  className="h-full bg-slate-900 transition-all"
+                  style={{
+                    width: `${
+                      usage.agency_max_subclients > 0
+                        ? Math.min(100, Math.round(((usage.subclients_count || 0) / usage.agency_max_subclients) * 100))
+                        : 0
+                    }%`,
+                  }}
+                />
+              </div>
+              <div className="text-xs text-slate-600">
+                Puoi gestire fino a <b>{usage.agency_max_subclients ?? 25} sub-clienti</b> con listini margini personalizzati e fatturazione dedicata.
+              </div>
+            </div>
+          )}
         </div>
-      </div>
+      )}
 
       {/* Griglia Pacchetti Modulari & Upgrade */}
       <div className="bg-white border border-slate-200 rounded-sm p-6 space-y-4">
@@ -331,7 +355,7 @@ export default function MySubscription() {
             <b>{data.cancellation_notice_days ?? 15} giorni</b> prima della data di rinnovo successivo, senza penali.
           </li>
           <li>
-            Gli eventuali importi maturati a consumo (lettere di vettura emesse o importazioni oltre il plafond mensile) restano dovuti fino alla data di effettiva cessazione del servizio.
+            Gli eventuali importi maturati a consumo{hasImportModule ? " (lettere di vettura emesse o importazioni oltre il plafond mensile)" : " (lettere di vettura emesse)"} restano dovuti fino alla data di effettiva cessazione del servizio.
           </li>
           {data.contract_notes && (
             <li className="text-slate-900 font-semibold">Note contrattuali specifiche: {data.contract_notes}</li>
