@@ -12,18 +12,20 @@ import {
   Buildings, Plus, Receipt, Gear, Key, CheckCircle,
   WarningCircle, ShieldCheck, Wallet, EnvelopeSimple, PaperPlaneTilt, DownloadSimple,
   Pulse, ArrowsClockwise, HardDrives, Globe, Envelope, Check, LockKey, Prohibit,
-  Table, UploadSimple, Trash, MapPin
+  Table, UploadSimple, Trash, MapPin, Crown, Calendar
 } from "@phosphor-icons/react";
 
+const MODULAR_PACKAGE_DEFS = [
+  { key: "ship_core", name: "Ship Core · Spedizioni Dirette", defaultFee: 0, desc: "Creazione LdV, preventivi, rubrica, pacchi e manifest." },
+  { key: "track_alert", name: "Track & Alert · Control Tower", defaultFee: 39, desc: "Import spedizioni, tracking centralizzato, eccezioni e alert." },
+  { key: "audit_invoices", name: "Audit & Fatture · Controllo Costi", defaultFee: 49, desc: "Riconciliazione fatture corrieri, delta peso/supplementi e KPI." },
+  { key: "agency_b2b", name: "Agency B2B2B · Rete Clienti", defaultFee: 59, desc: "Sub-clienti, listini margini, comunicazioni e fatturazione clienti." },
+  { key: "analytics_kpi", name: "Analytics & KPI · Reportistica", defaultFee: 19, desc: "Statistiche vendita e marginalità (incluso a € 0 nel Bundle Full)." },
+];
+
 const FEATURE_KEYS = [
-  ["address_book", "Rubrica"],
-  ["manifests", "Manifest"],
-  ["parcels", "I miei pacchi"],
-  ["sub_clients", "Gestione Sub-Clienti (B2B2B)"],
-  ["rate_tables", "Listini Clienti"],
-  ["broadcasts", "Comunicazioni Clienti"],
-  ["client_prepaid", "Prepagato Sub-Clienti (solo se Reseller Fine Mese)"],
-  ["client_billing", "Fatturazione Clienti"],
+  ["parcels", "I miei pacchi (solo se Ship Core attivo)"],
+  ["client_prepaid", "Prepagato Sub-Clienti (solo se Agency + Fine Mese)"],
 ];
 
 const SURCHARGE_KEYS = [
@@ -53,7 +55,6 @@ const CARRIER_CAPS = {
   tnt: { domestic: true, europe_export: true, europe_import: true, europe_cross: true, world_export: true, world_import: true, world_cross: true },
 };
 
-// Default: solo Italia (domestic) abilitato; estero/import/cross-trade da abilitare esplicitamente
 const defaultDomesticOnlyRoutesFor = (cid) => {
   const caps = CARRIER_CAPS[cid] || {};
   return Object.fromEntries(
@@ -65,24 +66,6 @@ const normalizeRoutesFor = (cid, raw) => {
   const caps = CARRIER_CAPS[cid] || {};
   if (!raw || typeof raw !== "object") return defaultDomesticOnlyRoutesFor(cid);
   return Object.fromEntries(ROUTE_DEFS.map((r) => [r.key, !!raw[r.key] && !!caps[r.key]]));
-};
-
-const PLAN_PRESETS = {
-  basic: {
-    address_book: true, manifests: true, parcels: false,
-    sub_clients: false, rate_tables: false, broadcasts: false,
-    client_prepaid: false, client_billing: false,
-  },
-  full: {
-    address_book: true, manifests: true, parcels: true,
-    sub_clients: false, rate_tables: false, broadcasts: false,
-    client_prepaid: false, client_billing: false,
-  },
-  premium: {
-    address_book: true, manifests: true, parcels: true,
-    sub_clients: true, rate_tables: true, broadcasts: true,
-    client_prepaid: true, client_billing: true,
-  },
 };
 
 const CARRIERS = ["brt", "gls", "dhl", "ups", "tnt", "poste"];
@@ -277,6 +260,24 @@ const summarizeRoutes = (cid, routesObj) => {
   return parts.length ? parts.join(" · ") : "Nessuna tratta";
 };
 
+const computeMonthlyFeeClient = (pkgs, pkgFees, discountPct) => {
+  const allActive = MODULAR_PACKAGE_DEFS.every((p) => !!pkgs?.[p.key]);
+  let gross = 0;
+  MODULAR_PACKAGE_DEFS.forEach((p) => {
+    if (!pkgs?.[p.key]) return;
+    if (p.key === "analytics_kpi" && allActive) return;
+    gross += Number(pkgFees?.[p.key] ?? p.defaultFee) || 0;
+  });
+  const disc = Math.max(0, Math.min(100, Number(discountPct) || 0));
+  return Math.round(gross * (1 - disc / 100) * 100) / 100;
+};
+
+const defaultNextRenewalStr = () => {
+  const d = new Date();
+  const nxt = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1));
+  return nxt.toISOString().slice(0, 10);
+};
+
 export default function SuperAdmin() {
   const { logout } = useAuth();
   const hostname = typeof window !== "undefined" ? window.location.hostname.toLowerCase() : "";
@@ -328,13 +329,35 @@ export default function SuperAdmin() {
   const buildInitialRoutesMap = () =>
     Object.fromEntries(CARRIERS.map((cid) => [cid, defaultDomesticOnlyRoutesFor(cid)]));
 
+  const defaultPackagesMap = {
+    ship_core: true,
+    track_alert: false,
+    audit_invoices: false,
+    agency_b2b: false,
+    analytics_kpi: false,
+  };
+
+  const defaultPackageFeesMap = Object.fromEntries(
+    MODULAR_PACKAGE_DEFS.map((p) => [p.key, p.defaultFee])
+  );
+
   const empty = {
     company_name: "", admin_email: "", notification_email: "", admin_password: "",
     address: "", postal_code: "", city: "", province: "", country: "IT", phone: "",
-    plan: "basic",
+    plan: "modular",
+    packages: { ...defaultPackagesMap },
+    package_fees: { ...defaultPackageFeesMap },
+    bundle_discount_percent: 0,
+    monthly_fee: 0,
+    included_imports_limit: 500,
+    extra_import_fee: 0.03,
+    agency_max_subclients: 25,
+    next_renewal_date: defaultNextRenewalStr(),
+    cancellation_notice_days: 15,
+    contract_notes: "",
     billing_type: "prepaid",
     allow_ddp: false,
-    features: { ...PLAN_PRESETS.basic },
+    features: { parcels: true, client_prepaid: false },
     enabled_surcharges: Object.fromEntries(SURCHARGE_KEYS.map(([k]) => [k, true])),
     carrier_policies: Object.fromEntries(CARRIERS.map(c => [c, "admin_only"])),
     carrier_routes: buildInitialRoutesMap(),
@@ -641,12 +664,56 @@ export default function SuperAdmin() {
     } catch {}
   };
 
-  const handlePlanChange = (newPlan) => {
-    const preset = { ...(PLAN_PRESETS[newPlan] || PLAN_PRESETS.basic) };
-    if (form.billing_type !== "postpaid") {
-      preset.client_prepaid = false;
-    }
-    setForm({ ...form, plan: newPlan, features: preset });
+  const applyPackagePreset = (presetKey) => {
+    setForm((f) => {
+      let nextPkgs = { ...defaultPackagesMap };
+      let nextDisc = 0;
+      if (presetKey === "ship_only") {
+        nextPkgs = { ship_core: true, track_alert: false, audit_invoices: false, agency_b2b: false, analytics_kpi: false };
+      } else if (presetKey === "track_only") {
+        nextPkgs = { ship_core: false, track_alert: true, audit_invoices: false, agency_b2b: false, analytics_kpi: false };
+      } else if (presetKey === "audit_only") {
+        nextPkgs = { ship_core: false, track_alert: false, audit_invoices: true, agency_b2b: false, analytics_kpi: false };
+      } else if (presetKey === "full_suite") {
+        nextPkgs = { ship_core: true, track_alert: true, audit_invoices: true, agency_b2b: true, analytics_kpi: true };
+        nextDisc = 15;
+      }
+      const nextMonthly = computeMonthlyFeeClient(nextPkgs, f.package_fees, nextDisc);
+      return {
+        ...f,
+        packages: nextPkgs,
+        bundle_discount_percent: nextDisc,
+        monthly_fee: nextMonthly,
+      };
+    });
+  };
+
+  const toggleModularPackage = (pkgKey, checked) => {
+    setForm((f) => {
+      const nextPkgs = { ...(f.packages || defaultPackagesMap), [pkgKey]: !!checked };
+      const allActive = MODULAR_PACKAGE_DEFS.every((p) => !!nextPkgs[p.key]);
+      const nextDisc = allActive && Number(f.bundle_discount_percent || 0) === 0 ? 15 : Number(f.bundle_discount_percent || 0);
+      const nextMonthly = computeMonthlyFeeClient(nextPkgs, f.package_fees, nextDisc);
+      return {
+        ...f,
+        packages: nextPkgs,
+        bundle_discount_percent: nextDisc,
+        monthly_fee: nextMonthly,
+      };
+    });
+  };
+
+  const updatePackageFee = (pkgKey, val) => {
+    const num = Math.max(0, parseFloat(val) || 0);
+    setForm((f) => {
+      const nextFees = { ...(f.package_fees || defaultPackageFeesMap), [pkgKey]: num };
+      const nextMonthly = computeMonthlyFeeClient(f.packages, nextFees, f.bundle_discount_percent);
+      return {
+        ...f,
+        package_fees: nextFees,
+        monthly_fee: nextMonthly,
+      };
+    });
   };
 
   const handleBillingTypeChange = (newBilling) => {
@@ -663,7 +730,7 @@ export default function SuperAdmin() {
   const saveReseller = async () => {
     try {
       const cleanFeatures = { ...form.features };
-      if (form.billing_type !== "postpaid") {
+      if (form.billing_type !== "postpaid" || !form.packages?.agency_b2b) {
         cleanFeatures.client_prepaid = false;
       }
       const cleanRoutes = {};
@@ -674,6 +741,12 @@ export default function SuperAdmin() {
         ...form,
         features: cleanFeatures,
         carrier_routes: cleanRoutes,
+        monthly_fee: parseFloat(form.monthly_fee) || 0,
+        bundle_discount_percent: parseFloat(form.bundle_discount_percent) || 0,
+        included_imports_limit: parseInt(form.included_imports_limit, 10) || 0,
+        extra_import_fee: parseFloat(form.extra_import_fee) || 0,
+        agency_max_subclients: parseInt(form.agency_max_subclients, 10) || 25,
+        cancellation_notice_days: parseInt(form.cancellation_notice_days, 10) || 15,
         fee_on_admin_codes: parseFloat(form.fee_on_admin_codes) || 0,
         per_shipment_fee: parseFloat(form.per_shipment_fee) || 0,
       };
@@ -745,7 +818,7 @@ export default function SuperAdmin() {
 
   const startNew = () => {
     setEditing(null);
-    setForm({ ...empty, carrier_routes: buildInitialRoutesMap() });
+    setForm({ ...empty, carrier_routes: buildInitialRoutesMap(), next_renewal_date: defaultNextRenewalStr() });
     setOpen(true);
   };
 
@@ -761,14 +834,26 @@ export default function SuperAdmin() {
       mergedRoutes[cid] = normalizeRoutesFor(cid, r.carrier_routes?.[cid]);
     });
     const effBilling = r.billing_type || "prepaid";
+    const mergedPackages = { ...defaultPackagesMap, ...(r.packages || {}) };
+    const mergedPkgFees = { ...defaultPackageFeesMap, ...(r.package_fees || {}) };
     const mergedFeatures = { ...empty.features, ...(r.features || {}) };
-    if (effBilling !== "postpaid") {
+    if (effBilling !== "postpaid" || !mergedPackages.agency_b2b) {
       mergedFeatures.client_prepaid = false;
     }
     setForm({
       ...empty,
       ...r,
       active: r.active !== false,
+      packages: mergedPackages,
+      package_fees: mergedPkgFees,
+      bundle_discount_percent: r.bundle_discount_percent ?? 0,
+      monthly_fee: r.monthly_fee ?? computeMonthlyFeeClient(mergedPackages, mergedPkgFees, r.bundle_discount_percent ?? 0),
+      included_imports_limit: r.included_imports_limit ?? 500,
+      extra_import_fee: r.extra_import_fee ?? 0.03,
+      agency_max_subclients: r.agency_max_subclients ?? 25,
+      next_renewal_date: r.next_renewal_date || defaultNextRenewalStr(),
+      cancellation_notice_days: r.cancellation_notice_days ?? 15,
+      contract_notes: r.contract_notes || "",
       billing_type: effBilling,
       fee_on_admin_codes: r.fee_on_admin_codes ?? 0,
       per_shipment_fee: r.per_shipment_fee ?? 0,
@@ -886,7 +971,7 @@ export default function SuperAdmin() {
     if (bt === "instant") {
       return {
         cls: "bg-blue-100 text-blue-800",
-        label: "Pagamento Istantaneo (Pay-per-Shipment)",
+        label: "Pagamento Istantaneo",
       };
     }
     return {
@@ -924,8 +1009,12 @@ export default function SuperAdmin() {
     );
   };
 
-  const canEnableClientPrepaid = form.billing_type === "postpaid";
+  const canEnableClientPrepaid = form.billing_type === "postpaid" && !!form.packages?.agency_b2b;
   const services = healthData?.services || {};
+
+  const totalMrr = resellers
+    .filter((r) => r.active !== false)
+    .reduce((acc, r) => acc + Number(r.monthly_fee || 0), 0);
 
   return (
     <div className="min-h-screen bg-slate-50 p-6 lg:p-10 max-w-6xl mx-auto">
@@ -946,7 +1035,7 @@ export default function SuperAdmin() {
       <div className="flex gap-2 mb-6 border-b border-slate-200 pb-3 flex-wrap">
         <Button variant={tab === "resellers" ? "default" : "outline"} onClick={() => setTab("resellers")}
           className={`rounded-sm ${tab === "resellers" ? "bg-slate-900" : ""}`}>
-          <Buildings size={16} className="mr-2" /> Reseller & Permessi
+          <Buildings size={16} className="mr-2" /> Reseller & Pacchetti
         </Button>
         <Button variant={tab === "master_carriers" ? "default" : "outline"} onClick={() => setTab("master_carriers")}
           className={`rounded-sm ${tab === "master_carriers" ? "bg-slate-900" : ""}`}>
@@ -1182,81 +1271,133 @@ export default function SuperAdmin() {
 
       {/* TAB RESELLER & PERMESSI */}
       {tab === "resellers" && (
-        <div className="grid gap-4">
-          {resellers.map(r => {
-            const pols = r.carrier_policies || {};
-            const customMk = r.admin_carrier_markups || {};
-            const isPre = (r.billing_type || "prepaid") === "prepaid";
-            const badge = billingBadge(r);
-            const isInactive = r.active === false;
-            return (
-              <div key={r.id} className={`bg-white border rounded-sm p-5 ${isInactive ? "border-red-200 bg-slate-50/80 opacity-80" : "border-slate-200"}`}>
-                <div className="flex items-start justify-between gap-4 flex-wrap">
-                  <div className="flex items-center gap-4">
-                    <div className={`w-12 h-12 rounded-sm flex items-center justify-center ${isInactive ? "bg-slate-400 text-white" : "bg-slate-900 text-white"}`}>
-                      <Buildings size={22} weight="fill" />
-                    </div>
-                    <div>
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <span className="font-black text-xl" style={{ fontFamily: "Chivo" }}>{r.company_name}</span>
-                        {isInactive ? (
-                          <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-sm bg-red-100 text-red-800 border border-red-200">Inattivo</span>
-                        ) : (
-                          <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-sm bg-emerald-100 text-emerald-800">Attivo</span>
+        <div className="space-y-4">
+          {/* KPI Rapidi Ricavi & Scadenze Reseller */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div className="bg-white border border-slate-200 rounded-sm p-4">
+              <div className="label-caps text-slate-500">Reseller Attivi</div>
+              <div className="text-3xl font-black tracking-tight mt-1" style={{ fontFamily: "Chivo" }}>
+                {resellers.filter((r) => r.active !== false).length} <span className="text-sm font-normal text-slate-400">/ {resellers.length}</span>
+              </div>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-sm p-4">
+              <div className="label-caps text-slate-500">Canoni Ricorrenti Mensili (MRR)</div>
+              <div className="text-3xl font-black tracking-tight text-orange-600 mt-1" style={{ fontFamily: "Chivo" }}>
+                € {totalMrr.toFixed(2)} <span className="text-xs font-normal text-slate-400">/ mese</span>
+              </div>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-sm p-4">
+              <div className="label-caps text-slate-500">Importazioni Esterno (Mese)</div>
+              <div className="text-3xl font-black tracking-tight text-slate-900 mt-1" style={{ fontFamily: "Chivo" }}>
+                {resellers.reduce((acc, r) => acc + Number(r.imported_month_count || 0), 0)} <span className="text-xs font-normal text-slate-400">tracking</span>
+              </div>
+            </div>
+          </div>
+
+          <div className="grid gap-4">
+            {resellers.map(r => {
+              const pols = r.carrier_policies || {};
+              const customMk = r.admin_carrier_markups || {};
+              const isPre = (r.billing_type || "prepaid") === "prepaid";
+              const badge = billingBadge(r);
+              const isInactive = r.active === false;
+              const activePkgs = MODULAR_PACKAGE_DEFS.filter((p) => !!r.packages?.[p.key]);
+
+              return (
+                <div key={r.id} className={`bg-white border rounded-sm p-5 ${isInactive ? "border-red-200 bg-slate-50/80 opacity-80" : "border-slate-200"}`}>
+                  <div className="flex items-start justify-between gap-4 flex-wrap">
+                    <div className="flex items-center gap-4">
+                      <div className={`w-12 h-12 rounded-sm flex items-center justify-center ${isInactive ? "bg-slate-400 text-white" : "bg-slate-900 text-white"}`}>
+                        <Buildings size={22} weight="fill" />
+                      </div>
+                      <div>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="font-black text-xl" style={{ fontFamily: "Chivo" }}>{r.company_name}</span>
+                          {isInactive ? (
+                            <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-sm bg-red-100 text-red-800 border border-red-200">Inattivo</span>
+                          ) : (
+                            <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-sm bg-emerald-100 text-emerald-800">Attivo</span>
+                          )}
+                          <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-sm bg-slate-900 text-white">
+                            Canone € {Number(r.monthly_fee || 0).toFixed(2)}/m
+                          </span>
+                          <span className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-sm ${badge.cls}`}>{badge.label}</span>
+                          {r.next_renewal_date && (
+                            <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-sm bg-sky-50 text-sky-800 border border-sky-200">
+                              <Calendar size={11} /> Rinnovo: {r.next_renewal_date}
+                            </span>
+                          )}
+                          {r.allow_ddp && (
+                            <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-sm bg-red-100 text-red-800">DDP Attivo</span>
+                          )}
+                        </div>
+
+                        {/* Pacchetti modulari attivi */}
+                        <div className="flex flex-wrap gap-1.5 mt-1.5">
+                          {activePkgs.map((p) => (
+                            <span key={p.key} className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-sm bg-orange-50 text-orange-800 border border-orange-200">
+                              <Crown size={10} weight="fill" /> {p.name.split(" · ")[0]}
+                            </span>
+                          ))}
+                          {(r.packages?.track_alert || r.packages?.audit_invoices) && (
+                            <span className="text-[10px] font-mono font-semibold px-2 py-0.5 rounded-sm bg-slate-100 text-slate-700">
+                              Import mese: {r.imported_month_count ?? 0} / {r.included_imports_limit ?? 500}
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="text-xs text-slate-500 mt-1">
+                          Login: <b>{r.admin_email}</b> · Notifiche: <b>{r.notification_email || r.admin_email}</b> {r.city && `· ${r.city} (${r.province})`} · sub-clienti: <b>{r.user_count}</b>
+                        </div>
+                        {r.packages?.ship_core !== false && (
+                          <>
+                            <div className="text-xs text-slate-600 mt-0.5">
+                              Commissione Piattaforma: <b>€ {Number(r.fee_on_admin_codes || 0).toFixed(2)}</b> (su codici Admin) · <b>€ {Number(r.per_shipment_fee || 0).toFixed(2)}</b> (su codici Reseller)
+                            </div>
+                            <div className="flex flex-wrap gap-1.5 mt-2">
+                              {CARRIERS.map(c => {
+                                const p = pols[c] || "admin_only";
+                                const isDom = DOMESTIC_ONLY_CARRIERS.has(c);
+                                const defRule = masterData.carriers?.[c]?.default_markup_rule || masterData.carriers?.[c]?.default_markup_percent || 5;
+                                const effRule = customMk[c] !== undefined && customMk[c] !== null ? customMk[c] : defRule;
+                                const bCls = p === "reseller_only" ? "bg-blue-100 text-blue-800" : p === "disabled" ? "bg-slate-100 text-slate-400 line-through" : "bg-orange-100 text-orange-800";
+                                const routeSummary = p !== "disabled" ? ` [${summarizeRoutes(c, r.carrier_routes?.[c])}]` : "";
+                                const label = p === "reseller_only"
+                                  ? `Reseller${routeSummary} (Comm. €${Number(r.per_shipment_fee || 0).toFixed(2)})`
+                                  : p === "disabled"
+                                    ? "Off"
+                                    : `Admin${routeSummary} (${formatRuleShort(effRule, isDom)} + €${Number(r.fee_on_admin_codes || 0).toFixed(2)})`;
+                                return <span key={c} className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-sm ${bCls}`}>{c}: {label}</span>;
+                              })}
+                            </div>
+                          </>
                         )}
-                        <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-sm bg-slate-900 text-white">{r.plan}</span>
-                        <span className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-sm ${badge.cls}`}>{badge.label}</span>
-                        {r.allow_ddp && (
-                          <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-sm bg-red-100 text-red-800">DDP Attivo</span>
-                        )}
-                      </div>
-                      <div className="text-xs text-slate-500 mt-0.5">
-                        Login: <b>{r.admin_email}</b> · Notifiche: <b>{r.notification_email || r.admin_email}</b> {r.city && `· ${r.city} (${r.province})`} · sub-clienti: <b>{r.user_count}</b>
-                      </div>
-                      <div className="text-xs text-slate-600 mt-0.5">
-                        Commissione Piattaforma: <b>€ {Number(r.fee_on_admin_codes || 0).toFixed(2)}</b> (su codici Admin) · <b>€ {Number(r.per_shipment_fee || 0).toFixed(2)}</b> (su codici Reseller)
-                      </div>
-                      <div className="flex flex-wrap gap-1.5 mt-2">
-                        {CARRIERS.map(c => {
-                          const p = pols[c] || "admin_only";
-                          const isDom = DOMESTIC_ONLY_CARRIERS.has(c);
-                          const defRule = masterData.carriers?.[c]?.default_markup_rule || masterData.carriers?.[c]?.default_markup_percent || 5;
-                          const effRule = customMk[c] !== undefined && customMk[c] !== null ? customMk[c] : defRule;
-                          const bCls = p === "reseller_only" ? "bg-blue-100 text-blue-800" : p === "disabled" ? "bg-slate-100 text-slate-400 line-through" : "bg-orange-100 text-orange-800";
-                          const routeSummary = p !== "disabled" ? ` [${summarizeRoutes(c, r.carrier_routes?.[c])}]` : "";
-                          const label = p === "reseller_only"
-                            ? `Reseller${routeSummary} (Comm. €${Number(r.per_shipment_fee || 0).toFixed(2)})`
-                            : p === "disabled"
-                              ? "Off"
-                              : `Admin${routeSummary} (${formatRuleShort(effRule, isDom)} + €${Number(r.fee_on_admin_codes || 0).toFixed(2)})`;
-                          return <span key={c} className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-sm ${bCls}`}>{c}: {label}</span>;
-                        })}
                       </div>
                     </div>
-                  </div>
-                  <div className="flex gap-2 flex-wrap">
-                    {isPre && (
-                      <Button variant="outline" size="sm" onClick={() => { setTopupTarget(r); setTopupAmount("250"); }} className="rounded-sm border-green-200 text-green-700 hover:bg-green-50">
-                        <Wallet size={14} className="mr-1" /> Ricarica Saldo
-                      </Button>
-                    )}
-                    <Button variant="outline" size="sm" onClick={() => showBilling(r)} className="rounded-sm"><Receipt size={14} className="mr-1" /> Contabilità</Button>
-                    {!isDemoEnv && (
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        onClick={() => toggleResellerActive(r)}
-                        className={`rounded-sm ${isInactive ? "border-green-200 text-green-700 hover:bg-green-50" : "border-red-200 text-red-700 hover:bg-red-50"}`}
-                      >
-                        {isInactive ? <><CheckCircle size={14} className="mr-1" /> Riattiva</> : <><Prohibit size={14} className="mr-1" /> Disattiva</>}
-                      </Button>
-                    )}
-                    <Button variant="outline" size="sm" onClick={() => startEdit(r)} className="rounded-sm">Configura</Button>
+                    <div className="flex gap-2 flex-wrap">
+                      {isPre && (
+                        <Button variant="outline" size="sm" onClick={() => { setTopupTarget(r); setTopupAmount("250"); }} className="rounded-sm border-green-200 text-green-700 hover:bg-green-50">
+                          <Wallet size={14} className="mr-1" /> Ricarica Saldo
+                        </Button>
+                      )}
+                      <Button variant="outline" size="sm" onClick={() => showBilling(r)} className="rounded-sm"><Receipt size={14} className="mr-1" /> Contabilità</Button>
+                      {!isDemoEnv && (
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={() => toggleResellerActive(r)}
+                          className={`rounded-sm ${isInactive ? "border-green-200 text-green-700 hover:bg-green-50" : "border-red-200 text-red-700 hover:bg-red-50"}`}
+                        >
+                          {isInactive ? <><CheckCircle size={14} className="mr-1" /> Riattiva</> : <><Prohibit size={14} className="mr-1" /> Disattiva</>}
+                        </Button>
+                      )}
+                      <Button variant="outline" size="sm" onClick={() => startEdit(r)} className="rounded-sm">Configura</Button>
+                    </div>
                   </div>
                 </div>
-              </div>
-            );
-          })}
+              );
+            })}
+          </div>
         </div>
       )}
 
@@ -1593,7 +1734,6 @@ export default function SuperAdmin() {
                   </table>
                 </div>
 
-                {/* Limiti tecnici editabili Poste Italiane */}
                 <div className="bg-amber-50/60 border border-amber-200 rounded-sm p-3.5 space-y-2">
                   <div className="label-caps text-amber-950">Limiti Tecnici & Fattibilità Poste (Filtro Preventivatore)</div>
                   <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
@@ -1827,7 +1967,6 @@ export default function SuperAdmin() {
                   </table>
                 </div>
 
-                {/* Limiti tecnici BRT / DPD */}
                 <div className="bg-red-50/50 border border-red-200 rounded-sm p-3.5 space-y-2">
                   <div className="label-caps text-red-900">Limiti Tecnici & Fattibilità (Filtro Preventivatore)</div>
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
@@ -1984,7 +2123,6 @@ export default function SuperAdmin() {
                   </table>
                 </div>
 
-                {/* Limiti tecnici GLS */}
                 <div className="bg-blue-50/50 border border-blue-200 rounded-sm p-3.5 space-y-2">
                   <div className="label-caps text-blue-950">Limiti Tecnici & Fattibilità GLS (Filtro Preventivatore)</div>
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
@@ -2212,9 +2350,9 @@ export default function SuperAdmin() {
         </DialogContent>
       </Dialog>
 
-      {/* DIALOG MODIFICA RESELLER */}
+      {/* DIALOG MODIFICA / CREAZIONE RESELLER */}
       <Dialog open={open} onOpenChange={setOpen}>
-        <DialogContent className="max-w-3xl rounded-sm max-h-[90vh] overflow-y-auto">
+        <DialogContent className="max-w-4xl rounded-sm max-h-[90vh] overflow-y-auto">
           <DialogHeader><DialogTitle style={{ fontFamily: "Chivo" }}>{editing ? "Configura" : "Nuovo"} Reseller</DialogTitle></DialogHeader>
           <div className="space-y-5">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -2222,17 +2360,6 @@ export default function SuperAdmin() {
               <div><Label className="label-caps">Email Login Reseller*</Label><Input type="email" disabled={!!editing} value={form.admin_email} onChange={(e) => setForm({ ...form, admin_email: e.target.value })} className="mt-1 rounded-sm h-10" /></div>
               <div><Label className="label-caps">Email Ricezione Notifiche (Registrazioni / Avvisi)</Label><Input type="email" value={form.notification_email || ""} onChange={(e) => setForm({ ...form, notification_email: e.target.value })} placeholder={form.admin_email || "notifiche@reseller.it"} className="mt-1 rounded-sm h-10" /></div>
               {!editing && <div><Label className="label-caps">Password*</Label><Input value={form.admin_password} onChange={(e) => setForm({ ...form, admin_password: e.target.value })} className="mt-1 rounded-sm h-10" /></div>}
-              <div>
-                <Label className="label-caps">Pacchetto Commerciale</Label>
-                <Select value={form.plan} onValueChange={handlePlanChange}>
-                  <SelectTrigger className="mt-1 rounded-sm h-10"><SelectValue /></SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="basic">Basic (Essenziale: Rubrica + Manifest)</SelectItem>
-                    <SelectItem value="full">Full (Basic + I miei pacchi)</SelectItem>
-                    <SelectItem value="premium">Premium B2B2B (Sub-Clienti + Margini + Fatture)</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
               <div>
                 <Label className="label-caps">Pagamento verso Piattaforma</Label>
                 <Select value={form.billing_type} onValueChange={handleBillingTypeChange}>
@@ -2244,37 +2371,173 @@ export default function SuperAdmin() {
                   </SelectContent>
                 </Select>
               </div>
+              <div>
+                <Label className="label-caps">Prossima Data Rinnovo Abbonamento</Label>
+                <Input type="date" value={form.next_renewal_date || ""} onChange={(e) => setForm({ ...form, next_renewal_date: e.target.value })} className="mt-1 rounded-sm h-10 font-mono" />
+              </div>
             </div>
 
-            <div className="bg-orange-50/60 border border-orange-200 rounded-sm p-3.5 space-y-3">
-              <div className="label-caps text-orange-800">Commissioni Piattaforma per Lettera di Vettura (€)</div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            {/* PACCHETTI MODULARI COMPONIBILI */}
+            <div className="bg-slate-900 text-white rounded-sm p-4 space-y-3">
+              <div className="flex items-center justify-between flex-wrap gap-2">
                 <div>
-                  <Label className="label-caps text-xs">Commissione su Codici Admin (Master) (€)</Label>
+                  <div className="label-caps text-orange-400 flex items-center gap-1.5">
+                    <Crown size={14} weight="fill" /> Pacchetti Modulari & Canone Mensile
+                  </div>
+                  <div className="text-xs text-slate-300 mt-0.5">
+                    Attiva uno o più moduli combinabili oppure seleziona un preset rapido.
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  <Button type="button" size="sm" variant="outline" onClick={() => applyPackagePreset("ship_only")} className="h-7 text-[11px] rounded-sm bg-slate-800 border-slate-700 text-white hover:bg-slate-700">
+                    Solo Ship Core
+                  </Button>
+                  <Button type="button" size="sm" variant="outline" onClick={() => applyPackagePreset("track_only")} className="h-7 text-[11px] rounded-sm bg-slate-800 border-slate-700 text-white hover:bg-slate-700">
+                    Solo Track & Alert
+                  </Button>
+                  <Button type="button" size="sm" variant="outline" onClick={() => applyPackagePreset("audit_only")} className="h-7 text-[11px] rounded-sm bg-slate-800 border-slate-700 text-white hover:bg-slate-700">
+                    Solo Audit & Fatture
+                  </Button>
+                  <Button type="button" size="sm" onClick={() => applyPackagePreset("full_suite")} className="h-7 text-[11px] rounded-sm bg-orange-600 hover:bg-orange-700 text-white">
+                    Bundle Suite Full (-15%)
+                  </Button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                {MODULAR_PACKAGE_DEFS.map((pkg) => {
+                  const checked = !!form.packages?.[pkg.key];
+                  const feeVal = form.package_fees?.[pkg.key] ?? pkg.defaultFee;
+                  return (
+                    <div key={pkg.key} className={`p-3 rounded-sm border transition-colors ${checked ? "bg-slate-800 border-orange-500" : "bg-slate-800/40 border-slate-700"}`}>
+                      <div className="flex items-start justify-between gap-2">
+                        <label className="flex items-start gap-2 cursor-pointer">
+                          <Checkbox
+                            checked={checked}
+                            onCheckedChange={(v) => toggleModularPackage(pkg.key, !!v)}
+                            className="mt-0.5 border-slate-400"
+                          />
+                          <div>
+                            <div className="text-xs font-bold text-white">{pkg.name}</div>
+                            <div className="text-[11px] text-slate-400 mt-0.5">{pkg.desc}</div>
+                          </div>
+                        </label>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <span className="text-[11px] text-slate-400">€</span>
+                          <Input
+                            type="number"
+                            step="1"
+                            min="0"
+                            value={feeVal}
+                            onChange={(e) => updatePackageFee(pkg.key, e.target.value)}
+                            className="w-16 h-7 rounded-sm bg-slate-900 border-slate-600 text-white font-mono text-xs text-right"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Plafond, Sconto Bundle e Termini Recesso */}
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 pt-2 border-t border-slate-700 text-xs">
+                <div>
+                  <Label className="label-caps text-[10px] text-slate-300">Sconto Bundle (%)</Label>
                   <Input
                     type="number"
-                    step="0.01"
+                    step="1"
                     min="0"
-                    value={form.fee_on_admin_codes}
-                    onChange={(e) => setForm({ ...form, fee_on_admin_codes: e.target.value })}
-                    className="mt-1 rounded-sm h-10 bg-white font-mono"
+                    max="100"
+                    value={form.bundle_discount_percent ?? 0}
+                    onChange={(e) => {
+                      const d = Math.max(0, Math.min(100, parseFloat(e.target.value) || 0));
+                      setForm((f) => ({
+                        ...f,
+                        bundle_discount_percent: d,
+                        monthly_fee: computeMonthlyFeeClient(f.packages, f.package_fees, d),
+                      }));
+                    }}
+                    className="mt-1 h-8 rounded-sm bg-slate-800 border-slate-600 text-white font-mono text-xs"
                   />
-                  <div className="text-[11px] text-slate-500 mt-0.5">Aggiunta ad ogni spedizione emessa sui tuoi codici Master</div>
                 </div>
                 <div>
-                  <Label className="label-caps text-xs">Commissione su Codici Reseller (Propri) (€)</Label>
+                  <Label className="label-caps text-[10px] text-orange-400">Canone Finale (€/m)</Label>
+                  <Input
+                    type="number"
+                    step="1"
+                    min="0"
+                    value={form.monthly_fee ?? 0}
+                    onChange={(e) => setForm({ ...form, monthly_fee: parseFloat(e.target.value) || 0 })}
+                    className="mt-1 h-8 rounded-sm bg-slate-800 border-orange-500 text-orange-300 font-mono text-xs font-bold"
+                  />
+                </div>
+                <div>
+                  <Label className="label-caps text-[10px] text-slate-300">Plafond Import/Mese</Label>
+                  <Input
+                    type="number"
+                    step="50"
+                    min="0"
+                    value={form.included_imports_limit ?? 500}
+                    onChange={(e) => setForm({ ...form, included_imports_limit: parseInt(e.target.value, 10) || 0 })}
+                    className="mt-1 h-8 rounded-sm bg-slate-800 border-slate-600 text-white font-mono text-xs"
+                  />
+                </div>
+                <div>
+                  <Label className="label-caps text-[10px] text-slate-300">Extra Import (€/cad)</Label>
                   <Input
                     type="number"
                     step="0.01"
                     min="0"
-                    value={form.per_shipment_fee}
-                    onChange={(e) => setForm({ ...form, per_shipment_fee: e.target.value })}
-                    className="mt-1 rounded-sm h-10 bg-white font-mono"
+                    value={form.extra_import_fee ?? 0.03}
+                    onChange={(e) => setForm({ ...form, extra_import_fee: parseFloat(e.target.value) || 0 })}
+                    className="mt-1 h-8 rounded-sm bg-slate-800 border-slate-600 text-white font-mono text-xs"
                   />
-                  <div className="text-[11px] text-slate-500 mt-0.5">Aggiunta ad ogni spedizione emessa sui codici propri del Reseller</div>
+                </div>
+                <div>
+                  <Label className="label-caps text-[10px] text-slate-300">Preavviso Recesso (gg)</Label>
+                  <Input
+                    type="number"
+                    step="1"
+                    min="0"
+                    value={form.cancellation_notice_days ?? 15}
+                    onChange={(e) => setForm({ ...form, cancellation_notice_days: parseInt(e.target.value, 10) || 0 })}
+                    className="mt-1 h-8 rounded-sm bg-slate-800 border-slate-600 text-white font-mono text-xs"
+                  />
                 </div>
               </div>
             </div>
+
+            {form.packages?.ship_core && (
+              <div className="bg-orange-50/60 border border-orange-200 rounded-sm p-3.5 space-y-3">
+                <div className="label-caps text-orange-800">Commissioni Piattaforma per Lettera di Vettura (€)</div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <Label className="label-caps text-xs">Commissione su Codici Admin (Master) (€)</Label>
+                    <Input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      value={form.fee_on_admin_codes}
+                      onChange={(e) => setForm({ ...form, fee_on_admin_codes: e.target.value })}
+                      className="mt-1 rounded-sm h-10 bg-white font-mono"
+                    />
+                    <div className="text-[11px] text-slate-500 mt-0.5">Aggiunta ad ogni spedizione emessa sui tuoi codici Master</div>
+                  </div>
+                  <div>
+                    <Label className="label-caps text-xs">Commissione su Codici Reseller (Propri) (€)</Label>
+                    <Input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      value={form.per_shipment_fee}
+                      onChange={(e) => setForm({ ...form, per_shipment_fee: e.target.value })}
+                      className="mt-1 rounded-sm h-10 bg-white font-mono"
+                    />
+                    <div className="text-[11px] text-slate-500 mt-0.5">Aggiunta ad ogni spedizione emessa sui codici propri del Reseller</div>
+                  </div>
+                </div>
+              </div>
+            )}
 
             <div className="border-t pt-4">
               <div className="label-caps text-slate-900 mb-2">Indirizzo Sede Reseller (per compilazione rapida Mittente)</div>
@@ -2288,184 +2551,186 @@ export default function SuperAdmin() {
               </div>
             </div>
 
-            <div className="border-t pt-4">
-              <div className="label-caps text-orange-600 mb-1">Assegnazione Corrieri, Direttrici (IT / UE / Mondo) & Margine Admin</div>
-              <p className="text-xs text-slate-500 mb-3">
-                Per default ogni corriere abilitato parte con <b>solo Italia (IT → IT)</b> attivo. Seleziona manualmente le eventuali tratte <b>Europa</b> o <b>Mondo</b> (Export / Import / Cross-Trade) che intendi concedere al Reseller.
-              </p>
-              <div className="space-y-2.5">
-                {CARRIERS.map(cid => {
-                  const pol = form.carrier_policies?.[cid] || "admin_only";
-                  const caps = CARRIER_CAPS[cid] || {};
-                  const routesObj = normalizeRoutesFor(cid, form.carrier_routes?.[cid]);
-                  const hasDomestic = !!routesObj.domestic;
-                  const hasEurope = !!(routesObj.europe_export || routesObj.europe_import || routesObj.europe_cross);
-                  const hasWorld = !!(routesObj.world_export || routesObj.world_import || routesObj.world_cross);
-                  const activeAreaCount = (hasDomestic ? 1 : 0) + (hasEurope ? 1 : 0) + (hasWorld ? 1 : 0);
-                  const isSingleArea = activeAreaCount <= 1;
+            {form.packages?.ship_core && (
+              <div className="border-t pt-4">
+                <div className="label-caps text-orange-600 mb-1">Assegnazione Corrieri, Direttrici (IT / UE / Mondo) & Margine Admin</div>
+                <p className="text-xs text-slate-500 mb-3">
+                  Per default ogni corriere abilitato parte con <b>solo Italia (IT → IT)</b> attivo. Seleziona manualmente le eventuali tratte <b>Europa</b> o <b>Mondo</b> (Export / Import / Cross-Trade) che intendi concedere al Reseller.
+                </p>
+                <div className="space-y-2.5">
+                  {CARRIERS.map(cid => {
+                    const pol = form.carrier_policies?.[cid] || "admin_only";
+                    const caps = CARRIER_CAPS[cid] || {};
+                    const routesObj = normalizeRoutesFor(cid, form.carrier_routes?.[cid]);
+                    const hasDomestic = !!routesObj.domestic;
+                    const hasEurope = !!(routesObj.europe_export || routesObj.europe_import || routesObj.europe_cross);
+                    const hasWorld = !!(routesObj.world_export || routesObj.world_import || routesObj.world_cross);
+                    const activeAreaCount = (hasDomestic ? 1 : 0) + (hasEurope ? 1 : 0) + (hasWorld ? 1 : 0);
+                    const isSingleArea = activeAreaCount <= 1;
 
-                  const defRule = normalizeRule(
-                    masterData.carriers?.[cid]?.default_markup_rule,
-                    masterData.carriers?.[cid]?.default_markup_percent ?? 5,
-                    0,
-                    isSingleArea
-                  );
-                  const customVal = form.admin_carrier_markups?.[cid];
-                  const hasCustom = customVal !== undefined && customVal !== null;
-                  const activeRule = hasCustom ? normalizeRule(customVal, defRule.flat, defRule.surcharge_percent ?? 0, isSingleArea) : defRule;
+                    const defRule = normalizeRule(
+                      masterData.carriers?.[cid]?.default_markup_rule,
+                      masterData.carriers?.[cid]?.default_markup_percent ?? 5,
+                      0,
+                      isSingleArea
+                    );
+                    const customVal = form.admin_carrier_markups?.[cid];
+                    const hasCustom = customVal !== undefined && customVal !== null;
+                    const activeRule = hasCustom ? normalizeRule(customVal, defRule.flat, defRule.surcharge_percent ?? 0, isSingleArea) : defRule;
 
-                  return (
-                    <div key={cid} className="bg-slate-50 p-3 rounded-sm border border-slate-200 space-y-2.5">
-                      <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
-                        <div className="sm:col-span-3 font-bold text-sm uppercase">{masterData.schemas?.[cid]?.name || cid}</div>
-                        <div className="sm:col-span-5">
-                          <Select
-                            value={pol}
-                            onValueChange={(v) => handleResellerPolicyChange(cid, v)}
-                          >
-                            <SelectTrigger className="h-9 rounded-sm bg-white text-xs"><SelectValue /></SelectTrigger>
-                            <SelectContent>
-                              {POLICY_OPTIONS.map(o => <SelectItem key={o.value} value={o.value}>{o.label}</SelectItem>)}
-                            </SelectContent>
-                          </Select>
-                        </div>
-                        <div className="sm:col-span-4 flex justify-end">
-                          {pol === "admin_only" ? (
+                    return (
+                      <div key={cid} className="bg-slate-50 p-3 rounded-sm border border-slate-200 space-y-2.5">
+                        <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
+                          <div className="sm:col-span-3 font-bold text-sm uppercase">{masterData.schemas?.[cid]?.name || cid}</div>
+                          <div className="sm:col-span-5">
                             <Select
-                              value={hasCustom ? (isSingleArea ? "flat" : activeRule.mode) : "default"}
-                              onValueChange={(v) => {
-                                if (v === "default") {
-                                  updateResellerCarrierMarkup(cid, null);
-                                } else {
-                                  updateResellerCarrierMarkup(cid, { ...activeRule, mode: isSingleArea ? "flat" : v });
-                                }
-                              }}
+                              value={pol}
+                              onValueChange={(v) => handleResellerPolicyChange(cid, v)}
                             >
-                              <SelectTrigger className="h-9 rounded-sm bg-white text-xs">
-                                <SelectValue />
-                              </SelectTrigger>
+                              <SelectTrigger className="h-9 rounded-sm bg-white text-xs"><SelectValue /></SelectTrigger>
                               <SelectContent>
-                                <SelectItem value="default">Usa Default ({formatRuleShort(defRule, isSingleArea)})</SelectItem>
-                                <SelectItem value="flat">Personalizza · Nolo Unico %</SelectItem>
-                                {!isSingleArea && <SelectItem value="area">Personalizza · Nolo per Area Attiva</SelectItem>}
+                                {POLICY_OPTIONS.map(o => <SelectItem key={o.value} value={o.value}>{o.label}</SelectItem>)}
                               </SelectContent>
                             </Select>
-                          ) : (
-                            <div className="text-xs font-semibold text-blue-700 bg-blue-50 px-2.5 py-1.5 rounded-sm">
-                              {pol === "reseller_only" ? `Comm. € ${Number(form.per_shipment_fee || 0).toFixed(2)} / sped` : "Disabilitato"}
-                            </div>
-                          )}
-                        </div>
-                      </div>
-
-                      {pol !== "disabled" && (
-                        <div className="pt-2 border-t border-slate-200 space-y-1.5">
-                          <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
-                            Direttrici di Spedizione Concesse su {masterData.schemas?.[cid]?.name || cid.toUpperCase()}
                           </div>
-                          <div className="flex flex-wrap gap-3">
-                            {ROUTE_DEFS.filter((rd) => !!caps[rd.key]).map((rd) => (
-                              <label key={rd.key} className="inline-flex items-center gap-1.5 text-xs text-slate-800 cursor-pointer bg-white px-2 py-1 rounded-sm border border-slate-200">
-                                <Checkbox
-                                  checked={!!routesObj[rd.key]}
-                                  onCheckedChange={(v) => toggleResellerRoute(cid, rd.key, !!v)}
-                                />
-                                <span>{rd.label}</span>
-                              </label>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-
-                      {pol === "admin_only" && hasCustom && (
-                        <div className="pt-2 border-t border-slate-200 flex flex-wrap items-end justify-between gap-3">
-                          <div>
-                            {isSingleArea || activeRule.mode === "flat" ? (
-                              <div className="flex items-center gap-2">
-                                <span className="text-xs text-slate-600">
-                                  Margine Nolo (%):
-                                </span>
-                                <Input
-                                  type="number"
-                                  step="0.5"
-                                  min="0"
-                                  value={activeRule.flat}
-                                  onChange={(e) => {
-                                    const num = Math.max(0, parseFloat(e.target.value) || 0);
-                                    updateResellerCarrierMarkup(cid, { ...activeRule, mode: "flat", flat: num, domestic: num, europe: num, world: num });
-                                  }}
-                                  className="h-8 w-24 rounded-sm bg-white text-xs text-right font-mono"
-                                />
-                                <span className="text-xs font-bold">%</span>
-                              </div>
+                          <div className="sm:col-span-4 flex justify-end">
+                            {pol === "admin_only" ? (
+                              <Select
+                                value={hasCustom ? (isSingleArea ? "flat" : activeRule.mode) : "default"}
+                                onValueChange={(v) => {
+                                  if (v === "default") {
+                                    updateResellerCarrierMarkup(cid, null);
+                                  } else {
+                                    updateResellerCarrierMarkup(cid, { ...activeRule, mode: isSingleArea ? "flat" : v });
+                                  }
+                                }}
+                              >
+                                <SelectTrigger className="h-9 rounded-sm bg-white text-xs">
+                                  <SelectValue />
+                                </SelectTrigger>
+                                <SelectContent>
+                                  <SelectItem value="default">Usa Default ({formatRuleShort(defRule, isSingleArea)})</SelectItem>
+                                  <SelectItem value="flat">Personalizza · Nolo Unico %</SelectItem>
+                                  {!isSingleArea && <SelectItem value="area">Personalizza · Nolo per Area Attiva</SelectItem>}
+                                </SelectContent>
+                              </Select>
                             ) : (
-                              <div className="flex flex-wrap gap-2">
-                                {hasDomestic && (
-                                  <div>
-                                    <Label className="label-caps text-[10px]">Nolo Italia %</Label>
-                                    <Input
-                                      type="number"
-                                      step="0.5"
-                                      min="0"
-                                      value={activeRule.domestic}
-                                      onChange={(e) => updateResellerCarrierMarkup(cid, { ...activeRule, mode: "area", domestic: Math.max(0, parseFloat(e.target.value) || 0) })}
-                                      className="h-8 w-24 rounded-sm bg-white text-xs text-right font-mono"
-                                    />
-                                  </div>
-                                )}
-                                {hasEurope && (
-                                  <div>
-                                    <Label className="label-caps text-[10px]">Nolo Europa %</Label>
-                                    <Input
-                                      type="number"
-                                      step="0.5"
-                                      min="0"
-                                      value={activeRule.europe}
-                                      onChange={(e) => updateResellerCarrierMarkup(cid, { ...activeRule, mode: "area", europe: Math.max(0, parseFloat(e.target.value) || 0) })}
-                                      className="h-8 w-24 rounded-sm bg-white text-xs text-right font-mono"
-                                    />
-                                  </div>
-                                )}
-                                {hasWorld && (
-                                  <div>
-                                    <Label className="label-caps text-[10px]">Nolo Mondo %</Label>
-                                    <Input
-                                      type="number"
-                                      step="0.5"
-                                      min="0"
-                                      value={activeRule.world}
-                                      onChange={(e) => updateResellerCarrierMarkup(cid, { ...activeRule, mode: "area", world: Math.max(0, parseFloat(e.target.value) || 0) })}
-                                      className="h-8 w-24 rounded-sm bg-white text-xs text-right font-mono"
-                                    />
-                                  </div>
-                                )}
+                              <div className="text-xs font-semibold text-blue-700 bg-blue-50 px-2.5 py-1.5 rounded-sm">
+                                {pol === "reseller_only" ? `Comm. € ${Number(form.per_shipment_fee || 0).toFixed(2)} / sped` : "Disabilitato"}
                               </div>
                             )}
                           </div>
-
-                          <div className="flex items-center gap-2 bg-orange-50 border border-orange-200 px-2.5 py-1.5 rounded-sm">
-                            <span className="text-xs font-semibold text-orange-900">Supplementi:</span>
-                            <Input
-                              type="number"
-                              step="0.5"
-                              min="0"
-                              value={activeRule.surcharge_percent ?? 0}
-                              onChange={(e) => updateResellerCarrierMarkup(cid, { ...activeRule, surcharge_percent: Math.max(0, parseFloat(e.target.value) || 0) })}
-                              className="h-8 w-20 rounded-sm bg-white text-xs text-right font-mono"
-                            />
-                            <span className="text-xs font-bold">%</span>
-                          </div>
                         </div>
-                      )}
-                    </div>
-                  );
-                })}
+
+                        {pol !== "disabled" && (
+                          <div className="pt-2 border-t border-slate-200 space-y-1.5">
+                            <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                              Direttrici di Spedizione Concesse su {masterData.schemas?.[cid]?.name || cid.toUpperCase()}
+                            </div>
+                            <div className="flex flex-wrap gap-3">
+                              {ROUTE_DEFS.filter((rd) => !!caps[rd.key]).map((rd) => (
+                                <label key={rd.key} className="inline-flex items-center gap-1.5 text-xs text-slate-800 cursor-pointer bg-white px-2 py-1 rounded-sm border border-slate-200">
+                                  <Checkbox
+                                    checked={!!routesObj[rd.key]}
+                                    onCheckedChange={(v) => toggleResellerRoute(cid, rd.key, !!v)}
+                                  />
+                                  <span>{rd.label}</span>
+                                </label>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        {pol === "admin_only" && hasCustom && (
+                          <div className="pt-2 border-t border-slate-200 flex flex-wrap items-end justify-between gap-3">
+                            <div>
+                              {isSingleArea || activeRule.mode === "flat" ? (
+                                <div className="flex items-center gap-2">
+                                  <span className="text-xs text-slate-600">
+                                    Margine Nolo (%):
+                                  </span>
+                                  <Input
+                                    type="number"
+                                    step="0.5"
+                                    min="0"
+                                    value={activeRule.flat}
+                                    onChange={(e) => {
+                                      const num = Math.max(0, parseFloat(e.target.value) || 0);
+                                      updateResellerCarrierMarkup(cid, { ...activeRule, mode: "flat", flat: num, domestic: num, europe: num, world: num });
+                                    }}
+                                    className="h-8 w-24 rounded-sm bg-white text-xs text-right font-mono"
+                                  />
+                                  <span className="text-xs font-bold">%</span>
+                                </div>
+                              ) : (
+                                <div className="flex flex-wrap gap-2">
+                                  {hasDomestic && (
+                                    <div>
+                                      <Label className="label-caps text-[10px]">Nolo Italia %</Label>
+                                      <Input
+                                        type="number"
+                                        step="0.5"
+                                        min="0"
+                                        value={activeRule.domestic}
+                                        onChange={(e) => updateResellerCarrierMarkup(cid, { ...activeRule, mode: "area", domestic: Math.max(0, parseFloat(e.target.value) || 0) })}
+                                        className="h-8 w-24 rounded-sm bg-white text-xs text-right font-mono"
+                                      />
+                                    </div>
+                                  )}
+                                  {hasEurope && (
+                                    <div>
+                                      <Label className="label-caps text-[10px]">Nolo Europa %</Label>
+                                      <Input
+                                        type="number"
+                                        step="0.5"
+                                        min="0"
+                                        value={activeRule.europe}
+                                        onChange={(e) => updateResellerCarrierMarkup(cid, { ...activeRule, mode: "area", europe: Math.max(0, parseFloat(e.target.value) || 0) })}
+                                        className="h-8 w-24 rounded-sm bg-white text-xs text-right font-mono"
+                                      />
+                                    </div>
+                                  )}
+                                  {hasWorld && (
+                                    <div>
+                                      <Label className="label-caps text-[10px]">Nolo Mondo %</Label>
+                                      <Input
+                                        type="number"
+                                        step="0.5"
+                                        min="0"
+                                        value={activeRule.world}
+                                        onChange={(e) => updateResellerCarrierMarkup(cid, { ...activeRule, mode: "area", world: Math.max(0, parseFloat(e.target.value) || 0) })}
+                                        className="h-8 w-24 rounded-sm bg-white text-xs text-right font-mono"
+                                      />
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+
+                            <div className="flex items-center gap-2 bg-orange-50 border border-orange-200 px-2.5 py-1.5 rounded-sm">
+                              <span className="text-xs font-semibold text-orange-900">Supplementi:</span>
+                              <Input
+                                type="number"
+                                step="0.5"
+                                min="0"
+                                value={activeRule.surcharge_percent ?? 0}
+                                onChange={(e) => updateResellerCarrierMarkup(cid, { ...activeRule, surcharge_percent: Math.max(0, parseFloat(e.target.value) || 0) })}
+                                className="h-8 w-20 rounded-sm bg-white text-xs text-right font-mono"
+                              />
+                              <span className="text-xs font-bold">%</span>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
-            </div>
+            )}
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 border-t pt-4">
               <div>
-                <div className="label-caps mb-2 text-slate-900">Moduli Piattaforma Inclusi</div>
+                <div className="label-caps mb-2 text-slate-900">Opzioni Aggiuntive & Capacità</div>
                 <div className="space-y-2">
                   {FEATURE_KEYS.map(([k, l]) => {
                     const isLockedClientPrepaid = k === "client_prepaid" && !canEnableClientPrepaid;
@@ -2482,14 +2747,30 @@ export default function SuperAdmin() {
                           />
                           <span>{l}</span>
                         </label>
-                        {isLockedClientPrepaid && (
-                          <div className="text-[11px] text-amber-700 pl-6">
-                            Bloccato: richiede pagamento Reseller a "Fatturazione Fine Mese".
-                          </div>
-                        )}
                       </div>
                     );
                   })}
+                  {form.packages?.agency_b2b && (
+                    <div className="pt-1">
+                      <Label className="label-caps text-[10px]">Scaglione Max Sub-Clienti</Label>
+                      <Input
+                        type="number"
+                        min="1"
+                        value={form.agency_max_subclients ?? 25}
+                        onChange={(e) => setForm({ ...form, agency_max_subclients: parseInt(e.target.value, 10) || 25 })}
+                        className="mt-1 h-8 w-32 rounded-sm font-mono text-xs"
+                      />
+                    </div>
+                  )}
+                  <div className="pt-1">
+                    <Label className="label-caps text-[10px]">Note Contrattuali (visibili al Reseller)</Label>
+                    <Input
+                      value={form.contract_notes || ""}
+                      onChange={(e) => setForm({ ...form, contract_notes: e.target.value })}
+                      placeholder="Es. Canone promozionale primi 6 mesi"
+                      className="mt-1 h-8 rounded-sm text-xs"
+                    />
+                  </div>
                 </div>
               </div>
               <div>
@@ -2556,11 +2837,13 @@ export default function SuperAdmin() {
 
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
                 <div className="border border-slate-200 rounded-sm p-3 bg-white">
-                  <div className="label-caps text-slate-500">Modalità</div>
-                  <div className="font-bold uppercase text-sm mt-1">{billing.reseller.billing_type || "prepaid"}</div>
-                  {(billing.reseller.billing_type || "prepaid") === "prepaid" && (
-                    <div className="text-green-700 font-semibold mt-0.5">Wallet: € {Number(billing.reseller.credit_balance || 0).toFixed(2)}</div>
-                  )}
+                  <div className="label-caps text-slate-500">Canone & Extra Import</div>
+                  <div className="font-black font-mono text-lg mt-1">
+                    € {(Number(billing.subscription_due || 0) + Number(billing.import_overage_due || 0)).toFixed(2)}
+                  </div>
+                  <div className="text-slate-500">
+                    Canone €{Number(billing.subscription_due || 0).toFixed(2)} · Extra €{Number(billing.import_overage_due || 0).toFixed(2)}
+                  </div>
                 </div>
                 <div className="border border-slate-200 rounded-sm p-3 bg-white">
                   <div className="label-caps text-slate-500">Trasporto Codici Admin</div>
@@ -2568,8 +2851,10 @@ export default function SuperAdmin() {
                   <div className="text-green-700">Margine Admin: +€ {Number(billing.admin_margin_earned || 0).toFixed(2)}</div>
                 </div>
                 <div className="border border-slate-200 rounded-sm p-3 bg-white">
-                  <div className="label-caps text-slate-500">Commissioni Piattaforma</div>
-                  <div className="font-black font-mono text-lg mt-1">€ {Number(billing.fees_due_total || 0).toFixed(2)}</div>
+                  <div className="label-caps text-slate-500">Commissioni LdV</div>
+                  <div className="font-black font-mono text-lg mt-1">
+                    € {(Number(billing.fees_due_master || 0) + Number(billing.amount_due_premium || 0)).toFixed(2)}
+                  </div>
                   <div className="text-slate-500">
                     Admin €{Number(billing.fees_due_master || 0).toFixed(2)} · Propri €{Number(billing.amount_due_premium || 0).toFixed(2)}
                   </div>
@@ -2577,7 +2862,7 @@ export default function SuperAdmin() {
                 <div className="border-2 border-slate-900 rounded-sm p-3 bg-slate-900 text-white">
                   <div className="label-caps text-orange-400">Totale Imponibile</div>
                   <div className="font-black font-mono text-xl mt-1">€ {Number(billing.amount_due_total || 0).toFixed(2)}</div>
-                  <div className="text-slate-400">{billing.shipments_total} spedizioni nel periodo</div>
+                  <div className="text-slate-400">{billing.shipments_total} spedizioni ({billing.imported_shipments_count || 0} importate)</div>
                 </div>
               </div>
 
