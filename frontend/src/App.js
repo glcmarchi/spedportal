@@ -13,6 +13,7 @@ import Dashboard from "@/pages/Dashboard";
 import QuickQuote from "@/pages/QuickQuote";
 import NewShipment from "@/pages/NewShipment";
 import Shipments from "@/pages/Shipments";
+import ImportShipments from "@/pages/ImportShipments";
 import ShipmentDetail from "@/pages/ShipmentDetail";
 import AddressBook from "@/pages/AddressBook";
 import MyParcels from "@/pages/MyParcels";
@@ -22,6 +23,7 @@ import TopUp from "@/pages/TopUp";
 import PaymentSuccess from "@/pages/PaymentSuccess";
 import PaymentCancel from "@/pages/PaymentCancel";
 import Support from "@/pages/Support";
+import MySubscription from "@/pages/MySubscription";
 import AdminUsers from "@/pages/AdminUsers";
 import AdminRates from "@/pages/AdminRates";
 import AdminBroadcast from "@/pages/AdminBroadcast";
@@ -68,6 +70,7 @@ export default function App() {
           <Route path="/dashboard" element={<Protected><ApprovedRoute><Dashboard /></ApprovedRoute></Protected>} />
           <Route path="/quote" element={<Protected><ApprovedRoute><QuickQuote /></ApprovedRoute></Protected>} />
           <Route path="/shipments/new" element={<Protected><ApprovedRoute><NewShipment /></ApprovedRoute></Protected>} />
+          <Route path="/shipments/import" element={<Protected><AdminRoute><ImportShipments /></AdminRoute></Protected>} />
           <Route path="/shipments" element={<Protected><ApprovedRoute><Shipments /></ApprovedRoute></Protected>} />
           <Route path="/shipments/:id" element={<Protected><ApprovedRoute><ShipmentDetail /></ApprovedRoute></Protected>} />
           <Route path="/address-book" element={<Protected><ApprovedRoute><AddressBook /></ApprovedRoute></Protected>} />
@@ -78,6 +81,7 @@ export default function App() {
           <Route path="/payment/success" element={<Protected><PaymentSuccess /></Protected>} />
           <Route path="/payment/cancel" element={<Protected><PaymentCancel /></Protected>} />
           <Route path="/support" element={<Protected><ApprovedRoute><Support /></ApprovedRoute></Protected>} />
+          <Route path="/admin/subscription" element={<Protected><AdminRoute><MySubscription /></AdminRoute></Protected>} />
           <Route path="/admin/users" element={<Protected><AdminRoute><AdminUsers /></AdminRoute></Protected>} />
           <Route path="/admin/rates" element={<Protected><AdminRoute><AdminRates /></AdminRoute></Protected>} />
           <Route path="/admin/carriers" element={<Protected><AdminRoute><ResellerCarriers /></AdminRoute></Protected>} />
