@@ -5,7 +5,7 @@ import { Input } from "@/components/ui/input";
 import { Checkbox } from "@/components/ui/checkbox";
 import { toast } from "sonner";
 import {
-  Crown, CheckCircle, Calendar, ArrowUpRight, Info, Receipt, Sparkles, Clock,
+  Crown, CheckCircle, Calendar, ArrowUpRight, Info, Receipt, Sparkle, Clock,
 } from "@phosphor-icons/react";
 
 const PACKAGE_ORDER = ["ship_core", "track_alert", "audit_invoices", "agency_b2b", "analytics_kpi"];
@@ -103,7 +103,7 @@ export default function MySubscription() {
       <div className="bg-slate-900 text-white rounded-sm p-6 grid grid-cols-1 lg:grid-cols-12 gap-6 items-center">
         <div className="lg:col-span-5 space-y-2">
           <div className="inline-flex items-center gap-2 text-xs font-bold uppercase tracking-wider px-2.5 py-1 rounded-sm bg-orange-600 text-white">
-            <Sparkles size={13} weight="fill" />
+            <Sparkle size={13} weight="fill" />
             {isFullBundle ? "Suite Completa (All-in-One)" : `${activeCount} ${activeCount === 1 ? "Modulo Attivo" : "Moduli Attivi"}`}
           </div>
           <div className="text-4xl sm:text-5xl font-black tracking-tighter text-white pt-1" style={{ fontFamily: "Chivo" }}>
