@@ -10,6 +10,7 @@ import { toast } from "sonner";
 import {
   Package, Truck, AddressBook, Cube, ClipboardText, Receipt,
   Lifebuoy, Users, CurrencyEur, Megaphone, SignOut, List, X, House, Key, Lightning, LockKey, Sliders,
+  UploadSimple, Crown,
 } from "@phosphor-icons/react";
 
 const NavItem = ({ to, icon: Icon, label, end, onClick }) => (
@@ -52,24 +53,30 @@ export default function Layout({ children }) {
   const isSuper = user?.role === "super_admin";
   const isReseller = user?.role === "reseller_admin";
   const f = user?.features || {};
+  const pkgs = user?.packages || { ship_core: true };
+
+  const hasShipCore = isSuper || (pkgs.ship_core !== false && f.shipment_creation !== false);
+  const hasImportAccess = isSuper || ((isReseller || user?.role === "admin") && (pkgs.track_alert || pkgs.audit_invoices || f.tracking_control || f.invoice_reconciliation));
   const show = (k) => isSuper || f[k] !== false;
 
   const userNav = [
     { to: "/dashboard", icon: House, label: "Dashboard", ok: true },
-    { to: "/shipments/new", icon: Package, label: "Nuova Spedizione", ok: true },
-    { to: "/quote", icon: Lightning, label: "Preventivo Rapido", ok: true },
+    { to: "/shipments/new", icon: Package, label: "Nuova Spedizione", ok: hasShipCore },
+    { to: "/quote", icon: Lightning, label: "Preventivo Rapido", ok: hasShipCore },
     { to: "/shipments", icon: Truck, label: "Spedizioni", end: true, ok: true },
-    { to: "/address-book", icon: AddressBook, label: "Rubrica", ok: show("address_book") },
-    { to: "/parcels", icon: Cube, label: "I miei pacchi", ok: show("parcels") },
-    { to: "/manifests", icon: ClipboardText, label: "Manifest", ok: show("manifests") },
+    { to: "/shipments/import", icon: UploadSimple, label: "Importa Spedizioni", ok: hasImportAccess },
+    { to: "/address-book", icon: AddressBook, label: "Rubrica", ok: hasShipCore && show("address_book") },
+    { to: "/parcels", icon: Cube, label: "I miei pacchi", ok: hasShipCore && show("parcels") },
+    { to: "/manifests", icon: ClipboardText, label: "Manifest", ok: hasShipCore && show("manifests") },
     { to: "/billing", icon: Receipt, label: "Fatturazione", ok: true },
     { to: "/support", icon: Lifebuoy, label: "Assistenza", ok: true },
   ].filter((x) => x.ok);
 
   const adminNav = [
+    { to: "/admin/subscription", icon: Crown, label: "Il Mio Abbonamento", ok: isReseller },
     { to: "/admin/users", icon: Users, label: "Sub-Clienti & Contabilità", ok: show("sub_clients") },
     { to: "/admin/rates", icon: CurrencyEur, label: "Margini Clienti", ok: show("rate_tables") },
-    { to: "/admin/carriers", icon: Key, label: "I Miei Corrieri", ok: isReseller || !!user?.can_manage_own_carriers },
+    { to: "/admin/carriers", icon: Key, label: "I Miei Corrieri", ok: hasShipCore && (isReseller || !!user?.can_manage_own_carriers) },
     { to: "/admin/preferences", icon: Sliders, label: "Le Mie Preferenze", ok: isReseller },
     { to: "/admin/broadcasts", icon: Megaphone, label: "Comunicazioni", ok: show("broadcasts") },
   ].filter((x) => x.ok);
