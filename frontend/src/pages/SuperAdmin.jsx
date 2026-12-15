@@ -12,20 +12,21 @@ import {
   Buildings, Plus, Receipt, Gear, Key, CheckCircle,
   WarningCircle, ShieldCheck, Wallet, EnvelopeSimple, PaperPlaneTilt, DownloadSimple,
   Pulse, ArrowsClockwise, HardDrives, Globe, Envelope, Check, LockKey, Prohibit,
-  Table, UploadSimple, Trash, MapPin, Crown, Calendar
+  Table, UploadSimple, Trash, MapPin, Crown, Calendar, BellRinging
 } from "@phosphor-icons/react";
 
 const MODULAR_PACKAGE_DEFS = [
-  { key: "ship_core", name: "Ship Core · Spedizioni Dirette", defaultFee: 0, desc: "Creazione LdV, preventivi, rubrica, pacchi e manifest." },
-  { key: "track_alert", name: "Track & Alert · Control Tower", defaultFee: 39, desc: "Import spedizioni, tracking centralizzato, eccezioni e alert." },
-  { key: "audit_invoices", name: "Audit & Fatture · Controllo Costi", defaultFee: 49, desc: "Riconciliazione fatture corrieri, delta peso/supplementi e KPI." },
-  { key: "agency_b2b", name: "Agency B2B2B · Rete Clienti", defaultFee: 59, desc: "Sub-clienti, listini margini, comunicazioni e fatturazione clienti." },
-  { key: "analytics_kpi", name: "Analytics & KPI · Reportistica", defaultFee: 19, desc: "Statistiche vendita e marginalità (incluso a € 0 nel Bundle Full)." },
+  { key: "ship_core", name: "Ship Core · Spedizioni Dirette", defaultFee: 0, desc: "Creazione LdV, preventivi, rubrica, pacchi e manifest.", comingSoon: false },
+  { key: "track_alert", name: "Track & Alert · Control Tower", defaultFee: 39, desc: "Importazione spedizioni, tracking centralizzato, eccezioni e alert.", comingSoon: false },
+  { key: "customs_tools", name: "Trade & Dogana Tools", defaultFee: 29, desc: "Validazione indirizzi, EORI/VIES, stima dazi, Proforma e Dual Use PDF.", comingSoon: false },
+  { key: "agency_b2b", name: "Agency B2B2B · Rete Clienti", defaultFee: 59, desc: "Sub-clienti, listini margini, comunicazioni e fatturazione clienti.", comingSoon: false },
+  { key: "audit_invoices", name: "Audit & Fatture · Controllo Costi", defaultFee: 49, desc: "Riconciliazione fatture corrieri e conguagli automatici.", comingSoon: true },
+  { key: "analytics_kpi", name: "Analytics & KPI · Reportistica", defaultFee: 19, desc: "Statistiche avanzate di vendita e marginalità.", comingSoon: true },
 ];
 
 const FEATURE_KEYS = [
   ["parcels", "I miei pacchi (solo se Ship Core attivo)"],
-  ["client_prepaid", "Prepagato Sub-Clienti (solo se Agency + Fine Mese)"],
+  ["client_prepaid", "Prepagato Sub-Clienti (solo se Agency + Spedizioni Fine Mese)"],
 ];
 
 const SURCHARGE_KEYS = [
@@ -261,11 +262,9 @@ const summarizeRoutes = (cid, routesObj) => {
 };
 
 const computeMonthlyFeeClient = (pkgs, pkgFees, discountPct) => {
-  const allActive = MODULAR_PACKAGE_DEFS.every((p) => !!pkgs?.[p.key]);
   let gross = 0;
   MODULAR_PACKAGE_DEFS.forEach((p) => {
-    if (!pkgs?.[p.key]) return;
-    if (p.key === "analytics_kpi" && allActive) return;
+    if (p.comingSoon || !pkgs?.[p.key]) return;
     gross += Number(pkgFees?.[p.key] ?? p.defaultFee) || 0;
   });
   const disc = Math.max(0, Math.min(100, Number(discountPct) || 0));
@@ -285,6 +284,7 @@ export default function SuperAdmin() {
 
   const [tab, setTab] = useState("resellers");
   const [resellers, setResellers] = useState([]);
+  const [upgradeRequests, setUpgradeRequests] = useState([]);
   const [masterData, setMasterData] = useState({ schemas: {}, carriers: {} });
   const [masterDrafts, setMasterDrafts] = useState({});
   const [masterRules, setMasterRules] = useState({});
@@ -332,8 +332,9 @@ export default function SuperAdmin() {
   const defaultPackagesMap = {
     ship_core: true,
     track_alert: false,
-    audit_invoices: false,
+    customs_tools: false,
     agency_b2b: false,
+    audit_invoices: false,
     analytics_kpi: false,
   };
 
@@ -356,6 +357,7 @@ export default function SuperAdmin() {
     cancellation_notice_days: 15,
     contract_notes: "",
     billing_type: "prepaid",
+    subscription_billing_type: "instant",
     allow_ddp: false,
     features: { parcels: true, client_prepaid: false },
     enabled_surcharges: Object.fromEntries(SURCHARGE_KEYS.map(([k]) => [k, true])),
@@ -383,6 +385,7 @@ export default function SuperAdmin() {
 
   const load = () => {
     api.get("/super/resellers").then(r => setResellers(r.data));
+    api.get("/super/subscription-requests").then(r => setUpgradeRequests(r.data || [])).catch(() => {});
     api.get("/super/settings").then(r => {
       const em = r.data?.notification_email || "";
       setSuperNotifEmail(em);
@@ -430,6 +433,26 @@ export default function SuperAdmin() {
     load();
     loadHealth();
   }, []);
+
+  const handleApproveUpgrade = async (reqId) => {
+    try {
+      await api.post(`/super/subscription-requests/${reqId}/approve`);
+      toast.success("Richiesta approvata e moduli attivati!");
+      load();
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || "Errore approvazione richiesta");
+    }
+  };
+
+  const handleRejectUpgrade = async (reqId) => {
+    try {
+      await api.post(`/super/subscription-requests/${reqId}/reject`);
+      toast.info("Richiesta rifiutata");
+      load();
+    } catch {
+      toast.error("Errore rifiuto richiesta");
+    }
+  };
 
   const openGlsRateCardModal = () => {
     const savedCard = masterData.carriers?.gls?.rate_card;
@@ -669,13 +692,20 @@ export default function SuperAdmin() {
       let nextPkgs = { ...defaultPackagesMap };
       let nextDisc = 0;
       if (presetKey === "ship_only") {
-        nextPkgs = { ship_core: true, track_alert: false, audit_invoices: false, agency_b2b: false, analytics_kpi: false };
+        nextPkgs = { ...defaultPackagesMap, ship_core: true };
       } else if (presetKey === "track_only") {
-        nextPkgs = { ship_core: false, track_alert: true, audit_invoices: false, agency_b2b: false, analytics_kpi: false };
-      } else if (presetKey === "audit_only") {
-        nextPkgs = { ship_core: false, track_alert: false, audit_invoices: true, agency_b2b: false, analytics_kpi: false };
+        nextPkgs = { ...defaultPackagesMap, ship_core: false, track_alert: true };
+      } else if (presetKey === "customs_only") {
+        nextPkgs = { ...defaultPackagesMap, ship_core: false, customs_tools: true };
       } else if (presetKey === "full_suite") {
-        nextPkgs = { ship_core: true, track_alert: true, audit_invoices: true, agency_b2b: true, analytics_kpi: true };
+        nextPkgs = {
+          ship_core: true,
+          track_alert: true,
+          customs_tools: true,
+          agency_b2b: true,
+          audit_invoices: false,
+          analytics_kpi: false,
+        };
         nextDisc = 15;
       }
       const nextMonthly = computeMonthlyFeeClient(nextPkgs, f.package_fees, nextDisc);
@@ -689,10 +719,12 @@ export default function SuperAdmin() {
   };
 
   const toggleModularPackage = (pkgKey, checked) => {
+    const def = MODULAR_PACKAGE_DEFS.find((p) => p.key === pkgKey);
+    if (def?.comingSoon) return;
     setForm((f) => {
       const nextPkgs = { ...(f.packages || defaultPackagesMap), [pkgKey]: !!checked };
-      const allActive = MODULAR_PACKAGE_DEFS.every((p) => !!nextPkgs[p.key]);
-      const nextDisc = allActive && Number(f.bundle_discount_percent || 0) === 0 ? 15 : Number(f.bundle_discount_percent || 0);
+      const availableActive = MODULAR_PACKAGE_DEFS.filter((p) => !p.comingSoon).every((p) => !!nextPkgs[p.key]);
+      const nextDisc = availableActive && Number(f.bundle_discount_percent || 0) === 0 ? 15 : Number(f.bundle_discount_percent || 0);
       const nextMonthly = computeMonthlyFeeClient(nextPkgs, f.package_fees, nextDisc);
       return {
         ...f,
@@ -855,6 +887,7 @@ export default function SuperAdmin() {
       cancellation_notice_days: r.cancellation_notice_days ?? 15,
       contract_notes: r.contract_notes || "",
       billing_type: effBilling,
+      subscription_billing_type: r.subscription_billing_type || (effBilling === "postpaid" ? "postpaid" : "instant"),
       fee_on_admin_codes: r.fee_on_admin_codes ?? 0,
       per_shipment_fee: r.per_shipment_fee ?? 0,
       notification_email: r.notification_email || r.admin_email || "",
@@ -965,18 +998,18 @@ export default function SuperAdmin() {
     if (bt === "prepaid") {
       return {
         cls: "bg-green-100 text-green-800",
-        label: `Prepagato · € ${Number(r.credit_balance || 0).toFixed(2)}`,
+        label: `Spedizioni: Wallet € ${Number(r.credit_balance || 0).toFixed(2)}`,
       };
     }
     if (bt === "instant") {
       return {
         cls: "bg-blue-100 text-blue-800",
-        label: "Pagamento Istantaneo",
+        label: "Spedizioni: Istantaneo",
       };
     }
     return {
       cls: "bg-amber-100 text-amber-800",
-      label: "Fatturazione Fine Mese",
+      label: "Spedizioni: Fine Mese",
     };
   };
 
@@ -1036,6 +1069,11 @@ export default function SuperAdmin() {
         <Button variant={tab === "resellers" ? "default" : "outline"} onClick={() => setTab("resellers")}
           className={`rounded-sm ${tab === "resellers" ? "bg-slate-900" : ""}`}>
           <Buildings size={16} className="mr-2" /> Reseller & Pacchetti
+          {upgradeRequests.length > 0 && (
+            <span className="ml-2 px-1.5 py-0.5 text-[10px] font-bold rounded-sm bg-orange-600 text-white">
+              {upgradeRequests.length}
+            </span>
+          )}
         </Button>
         <Button variant={tab === "master_carriers" ? "default" : "outline"} onClick={() => setTab("master_carriers")}
           className={`rounded-sm ${tab === "master_carriers" ? "bg-slate-900" : ""}`}>
@@ -1272,6 +1310,44 @@ export default function SuperAdmin() {
       {/* TAB RESELLER & PERMESSI */}
       {tab === "resellers" && (
         <div className="space-y-4">
+          {/* Richieste Upgrade Moduli in Attesa (Fine Mese) */}
+          {upgradeRequests.length > 0 && (
+            <div className="bg-amber-50 border-2 border-amber-300 rounded-sm p-4 space-y-2.5">
+              <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-amber-950">
+                <BellRinging size={16} weight="fill" className="text-orange-600" />
+                Richieste Attivazione Moduli in Attesa ({upgradeRequests.length})
+              </div>
+              <div className="space-y-2">
+                {upgradeRequests.map((rq) => (
+                  <div key={rq.id} className="bg-white border border-amber-200 rounded-sm p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+                    <div>
+                      <div className="font-bold text-slate-900">
+                        {rq.reseller_name} <span className="font-normal text-slate-500">({rq.reseller_email})</span>
+                      </div>
+                      <div className="text-slate-700 mt-0.5">
+                        Moduli richiesti:{" "}
+                        <b>
+                          {(rq.requested_packages || [])
+                            .map((k) => MODULAR_PACKAGE_DEFS.find((p) => p.key === k)?.name || k)
+                            .join(", ")}
+                        </b>
+                        {rq.notes && <span className="text-slate-500"> · Note: &ldquo;{rq.notes}&rdquo;</span>}
+                      </div>
+                    </div>
+                    <div className="flex gap-2 shrink-0">
+                      <Button size="sm" onClick={() => handleApproveUpgrade(rq.id)} className="bg-emerald-600 hover:bg-emerald-700 rounded-sm h-8 text-xs">
+                        Approva & Attiva
+                      </Button>
+                      <Button size="sm" variant="outline" onClick={() => handleRejectUpgrade(rq.id)} className="border-red-200 text-red-700 hover:bg-red-50 rounded-sm h-8 text-xs">
+                        Rifiuta
+                      </Button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* KPI Rapidi Ricavi & Scadenze Reseller */}
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div className="bg-white border border-slate-200 rounded-sm p-4">
@@ -1301,7 +1377,8 @@ export default function SuperAdmin() {
               const isPre = (r.billing_type || "prepaid") === "prepaid";
               const badge = billingBadge(r);
               const isInactive = r.active === false;
-              const activePkgs = MODULAR_PACKAGE_DEFS.filter((p) => !!r.packages?.[p.key]);
+              const activePkgs = MODULAR_PACKAGE_DEFS.filter((p) => !p.comingSoon && !!r.packages?.[p.key]);
+              const subBillingLabel = r.subscription_billing_type === "postpaid" ? "Pacchetti: Fine Mese" : "Pacchetti: Istantaneo";
 
               return (
                 <div key={r.id} className={`bg-white border rounded-sm p-5 ${isInactive ? "border-red-200 bg-slate-50/80 opacity-80" : "border-slate-200"}`}>
@@ -1321,6 +1398,9 @@ export default function SuperAdmin() {
                           <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-sm bg-slate-900 text-white">
                             Canone € {Number(r.monthly_fee || 0).toFixed(2)}/m
                           </span>
+                          <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-sm bg-purple-100 text-purple-800">
+                            {subBillingLabel}
+                          </span>
                           <span className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-sm ${badge.cls}`}>{badge.label}</span>
                           {r.next_renewal_date && (
                             <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-sm bg-sky-50 text-sky-800 border border-sky-200">
@@ -1339,7 +1419,7 @@ export default function SuperAdmin() {
                               <Crown size={10} weight="fill" /> {p.name.split(" · ")[0]}
                             </span>
                           ))}
-                          {(r.packages?.track_alert || r.packages?.audit_invoices) && (
+                          {r.packages?.track_alert && (
                             <span className="text-[10px] font-mono font-semibold px-2 py-0.5 rounded-sm bg-slate-100 text-slate-700">
                               Import mese: {r.imported_month_count ?? 0} / {r.included_imports_limit ?? 500}
                             </span>
@@ -2361,13 +2441,26 @@ export default function SuperAdmin() {
               <div><Label className="label-caps">Email Ricezione Notifiche (Registrazioni / Avvisi)</Label><Input type="email" value={form.notification_email || ""} onChange={(e) => setForm({ ...form, notification_email: e.target.value })} placeholder={form.admin_email || "notifiche@reseller.it"} className="mt-1 rounded-sm h-10" /></div>
               {!editing && <div><Label className="label-caps">Password*</Label><Input value={form.admin_password} onChange={(e) => setForm({ ...form, admin_password: e.target.value })} className="mt-1 rounded-sm h-10" /></div>}
               <div>
-                <Label className="label-caps">Pagamento verso Piattaforma</Label>
+                <Label className="label-caps">Pagamento Spedizioni (Consumo LdV)</Label>
                 <Select value={form.billing_type} onValueChange={handleBillingTypeChange}>
                   <SelectTrigger className="mt-1 rounded-sm h-10"><SelectValue /></SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="prepaid">Prepagato (Wallet Reseller)</SelectItem>
+                    <SelectItem value="prepaid">Wallet Prepagato (Solo Spedizioni)</SelectItem>
                     <SelectItem value="postpaid">Fatturazione Fine Mese</SelectItem>
-                    <SelectItem value="instant">Pagamento Istantaneo (Pay-per-Shipment)</SelectItem>
+                    <SelectItem value="instant">Pagamento Istantaneo per LdV</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+              <div>
+                <Label className="label-caps">Pagamento Pacchetti & Abbonamento</Label>
+                <Select
+                  value={form.subscription_billing_type || "instant"}
+                  onValueChange={(v) => setForm({ ...form, subscription_billing_type: v })}
+                >
+                  <SelectTrigger className="mt-1 rounded-sm h-10"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="instant">Pagamento Istantaneo (Attivazione Autonoma)</SelectItem>
+                    <SelectItem value="postpaid">Fatturazione Fine Mese (Approvazione Admin)</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
@@ -2395,30 +2488,47 @@ export default function SuperAdmin() {
                   <Button type="button" size="sm" variant="outline" onClick={() => applyPackagePreset("track_only")} className="h-7 text-[11px] rounded-sm bg-slate-800 border-slate-700 text-white hover:bg-slate-700">
                     Solo Track & Alert
                   </Button>
-                  <Button type="button" size="sm" variant="outline" onClick={() => applyPackagePreset("audit_only")} className="h-7 text-[11px] rounded-sm bg-slate-800 border-slate-700 text-white hover:bg-slate-700">
-                    Solo Audit & Fatture
+                  <Button type="button" size="sm" variant="outline" onClick={() => applyPackagePreset("customs_only")} className="h-7 text-[11px] rounded-sm bg-slate-800 border-slate-700 text-white hover:bg-slate-700">
+                    Solo Trade & Dogana
                   </Button>
                   <Button type="button" size="sm" onClick={() => applyPackagePreset("full_suite")} className="h-7 text-[11px] rounded-sm bg-orange-600 hover:bg-orange-700 text-white">
-                    Bundle Suite Full (-15%)
+                    Bundle Suite (-15%)
                   </Button>
                 </div>
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
                 {MODULAR_PACKAGE_DEFS.map((pkg) => {
-                  const checked = !!form.packages?.[pkg.key];
+                  const checked = !pkg.comingSoon && !!form.packages?.[pkg.key];
                   const feeVal = form.package_fees?.[pkg.key] ?? pkg.defaultFee;
                   return (
-                    <div key={pkg.key} className={`p-3 rounded-sm border transition-colors ${checked ? "bg-slate-800 border-orange-500" : "bg-slate-800/40 border-slate-700"}`}>
+                    <div
+                      key={pkg.key}
+                      className={`p-3 rounded-sm border transition-colors ${
+                        pkg.comingSoon
+                          ? "bg-slate-800/20 border-slate-800 opacity-60"
+                          : checked
+                          ? "bg-slate-800 border-orange-500"
+                          : "bg-slate-800/40 border-slate-700"
+                      }`}
+                    >
                       <div className="flex items-start justify-between gap-2">
-                        <label className="flex items-start gap-2 cursor-pointer">
+                        <label className={`flex items-start gap-2 ${pkg.comingSoon ? "cursor-not-allowed" : "cursor-pointer"}`}>
                           <Checkbox
                             checked={checked}
+                            disabled={pkg.comingSoon}
                             onCheckedChange={(v) => toggleModularPackage(pkg.key, !!v)}
                             className="mt-0.5 border-slate-400"
                           />
                           <div>
-                            <div className="text-xs font-bold text-white">{pkg.name}</div>
+                            <div className="text-xs font-bold text-white flex items-center gap-1.5">
+                              <span>{pkg.name}</span>
+                              {pkg.comingSoon && (
+                                <span className="text-[9px] uppercase px-1.5 py-0.5 rounded-sm bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                                  In arrivo
+                                </span>
+                              )}
+                            </div>
                             <div className="text-[11px] text-slate-400 mt-0.5">{pkg.desc}</div>
                           </div>
                         </label>
@@ -2428,6 +2538,7 @@ export default function SuperAdmin() {
                             type="number"
                             step="1"
                             min="0"
+                            disabled={pkg.comingSoon}
                             value={feeVal}
                             onChange={(e) => updatePackageFee(pkg.key, e.target.value)}
                             className="w-16 h-7 rounded-sm bg-slate-900 border-slate-600 text-white font-mono text-xs text-right"
