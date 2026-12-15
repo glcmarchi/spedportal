@@ -5,10 +5,17 @@ import { Input } from "@/components/ui/input";
 import { Checkbox } from "@/components/ui/checkbox";
 import { toast } from "sonner";
 import {
-  Crown, CheckCircle, Calendar, ArrowUpRight, Info, Receipt, Sparkle, Clock,
+  Crown, CheckCircle, Calendar, ArrowUpRight, Info, Receipt, Sparkle, Clock, CreditCard,
 } from "@phosphor-icons/react";
 
-const PACKAGE_ORDER = ["ship_core", "track_alert", "audit_invoices", "agency_b2b", "analytics_kpi"];
+const PACKAGE_ORDER = [
+  "ship_core",
+  "track_alert",
+  "customs_tools",
+  "agency_b2b",
+  "audit_invoices",
+  "analytics_kpi",
+];
 
 export default function MySubscription() {
   const [data, setData] = useState(null);
@@ -44,11 +51,12 @@ export default function MySubscription() {
   const invoices = data.platform_invoices || [];
   const upgradeReqs = data.upgrade_requests || [];
 
-  const activeCount = PACKAGE_ORDER.filter((k) => !!pkgs[k]).length;
-  const isFullBundle = activeCount === PACKAGE_ORDER.length;
+  const availableKeys = PACKAGE_ORDER.filter((k) => !catalog[k]?.coming_soon);
+  const activeCount = availableKeys.filter((k) => !!pkgs[k]).length;
+  const isFullBundle = activeCount === availableKeys.length;
 
   const hasShipCore = !!pkgs.ship_core;
-  const hasImportModule = !!(pkgs.track_alert || pkgs.audit_invoices);
+  const hasTrackAlert = !!pkgs.track_alert;
   const hasAgencyModule = !!pkgs.agency_b2b;
 
   const policyValues = Object.values(policies);
@@ -56,44 +64,79 @@ export default function MySubscription() {
   const hasOwnCarriers = policyValues.includes("reseller_only");
   const showFeeCard = hasShipCore && (hasMasterCarriers || hasOwnCarriers);
 
+  const isInstantPackages = (data.subscription_billing_type || "instant") === "instant";
+  const discPct = Number(data.bundle_discount_percent || 0);
+
+  const selectedNetTotal = (() => {
+    const gross = selectedUpgrade.reduce(
+      (acc, k) => acc + Number(pkgFees[k] ?? catalog[k]?.default_monthly_fee ?? 0),
+      0
+    );
+    return Math.round(gross * (1 - discPct / 100) * 100) / 100;
+  })();
+  const selectedVatTotal = Math.round(selectedNetTotal * 0.22 * 100) / 100;
+  const selectedGrandTotal = Math.round((selectedNetTotal + selectedVatTotal) * 100) / 100;
+
   const pctImports = usage.included_imports_limit > 0
     ? Math.min(100, Math.round((usage.imported_this_month / usage.included_imports_limit) * 100))
     : 0;
 
   const toggleUpgradePkg = (k) => {
+    if (catalog[k]?.coming_soon) return;
     setSelectedUpgrade((prev) =>
       prev.includes(k) ? prev.filter((x) => x !== k) : [...prev, k]
     );
   };
 
-  const submitUpgradeRequest = async () => {
+  const handleActivatePackages = async () => {
     if (selectedUpgrade.length === 0) {
       toast.error("Seleziona almeno un modulo da attivare");
       return;
     }
     setSubmittingUpgrade(true);
     try {
-      await api.post("/reseller/subscription/upgrade-request", {
-        requested_packages: selectedUpgrade,
-        notes: upgradeNotes,
-      });
-      toast.success("Richiesta di upgrade inviata all'amministratore!");
-      setSelectedUpgrade([]);
-      setUpgradeNotes("");
-      load();
+      if (isInstantPackages) {
+        const r = await api.post("/reseller/subscription/upgrade-checkout", {
+          requested_packages: selectedUpgrade,
+          notes: upgradeNotes,
+        });
+        if (r.data?.activated_immediately) {
+          toast.success("Moduli attivati immediatamente!");
+          setSelectedUpgrade([]);
+          load();
+          return;
+        }
+        if (r.data?.checkout_url) {
+          window.location.href = r.data.checkout_url;
+          return;
+        }
+      } else {
+        await api.post("/reseller/subscription/upgrade-request", {
+          requested_packages: selectedUpgrade,
+          notes: upgradeNotes,
+        });
+        toast.success("Richiesta inviata all'amministratore! Riceverai conferma appena attivata.");
+        setSelectedUpgrade([]);
+        setUpgradeNotes("");
+        load();
+      }
     } catch (err) {
-      toast.error(err?.response?.data?.detail || "Errore invio richiesta upgrade");
+      toast.error(err?.response?.data?.detail || "Errore durante l'attivazione dei moduli");
     } finally {
       setSubmittingUpgrade(false);
     }
   };
 
-  const billingLabel =
+  const shipmentBillingLabel =
     data.billing_type === "prepaid"
       ? `Wallet Prepagato (Saldo € ${Number(data.credit_balance || 0).toFixed(2)})`
       : data.billing_type === "postpaid"
       ? "Fatturazione Fine Mese"
-      : "Pagamento Istantaneo";
+      : "Pagamento Istantaneo per LdV";
+
+  const packageBillingLabel = isInstantPackages
+    ? "Pagamento Istantaneo (Attivazione Immediata)"
+    : "Fatturazione Fine Mese (Previa Approvazione Admin)";
 
   return (
     <div className="space-y-6">
@@ -114,19 +157,22 @@ export default function MySubscription() {
         <div className="lg:col-span-5 space-y-2">
           <div className="inline-flex items-center gap-2 text-xs font-bold uppercase tracking-wider px-2.5 py-1 rounded-sm bg-orange-600 text-white">
             <Sparkle size={13} weight="fill" />
-            {isFullBundle ? "Suite Completa (All-in-One)" : `${activeCount} ${activeCount === 1 ? "Modulo Attivo" : "Moduli Attivi"}`}
+            {isFullBundle ? "Suite Completa Attiva" : `${activeCount} ${activeCount === 1 ? "Modulo Attivo" : "Moduli Attivi"}`}
           </div>
           <div className="text-4xl sm:text-5xl font-black tracking-tighter text-white pt-1" style={{ fontFamily: "Chivo" }}>
             € {Number(data.monthly_fee || 0).toFixed(2)}
             <span className="text-sm font-normal text-slate-400"> / mese + IVA</span>
           </div>
-          {Number(data.bundle_discount_percent || 0) > 0 && (
+          {discPct > 0 && (
             <div className="text-xs text-emerald-400 font-semibold">
-              Sconto Bundle applicato: -{Number(data.bundle_discount_percent).toFixed(0)}% sul canone cumulativo
+              Sconto Bundle applicato: -{discPct.toFixed(0)}% sul canone cumulativo
             </div>
           )}
-          <div className="text-xs text-slate-300 pt-1">
-            Modalità addebito: <b>{billingLabel}</b>
+          <div className="text-xs text-slate-300 pt-1 space-y-0.5">
+            <div>Pagamento Pacchetti: <b>{packageBillingLabel}</b></div>
+            {hasShipCore && (
+              <div>Pagamento Spedizioni: <b>{shipmentBillingLabel}</b></div>
+            )}
           </div>
         </div>
 
@@ -171,10 +217,10 @@ export default function MySubscription() {
         </div>
       </div>
 
-      {/* Plafond & Consumi del Mese (visibili solo se i relativi moduli sono attivi) */}
-      {(hasImportModule || hasAgencyModule) && (
-        <div className={`grid grid-cols-1 ${hasImportModule && hasAgencyModule ? "md:grid-cols-2" : ""} gap-4`}>
-          {hasImportModule && (
+      {/* Plafond & Consumi del Mese (visibili solo se Track & Alert o Agency B2B2B sono attivi) */}
+      {(hasTrackAlert || hasAgencyModule) && (
+        <div className={`grid grid-cols-1 ${hasTrackAlert && hasAgencyModule ? "md:grid-cols-2" : ""} gap-4`}>
+          {hasTrackAlert && (
             <div className="bg-white border border-slate-200 rounded-sm p-5 space-y-3">
               <div className="flex items-center justify-between">
                 <div className="label-caps text-slate-800">Consumo Importazioni ({usage.month})</div>
@@ -236,7 +282,9 @@ export default function MySubscription() {
               Moduli della Piattaforma
             </h3>
             <p className="text-xs text-slate-500">
-              Puoi espandere in qualsiasi momento il tuo abbonamento aggiungendo nuovi moduli operativi.
+              {isInstantPackages
+                ? "Seleziona i moduli aggiuntivi da attivare subito con pagamento istantaneo."
+                : "Seleziona i moduli aggiuntivi da richiedere per l'attivazione sul tuo piano."}
             </p>
           </div>
         </div>
@@ -244,15 +292,18 @@ export default function MySubscription() {
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
           {PACKAGE_ORDER.map((k) => {
             const meta = catalog[k] || {};
-            const isActive = !!pkgs[k];
+            const isComingSoon = !!meta.coming_soon;
+            const isActive = !isComingSoon && !!pkgs[k];
             const feeVal = Number(pkgFees[k] ?? meta.default_monthly_fee ?? 0);
-            const isCheckedForUpgrade = selectedUpgrade.includes(k);
+            const isCheckedForUpgrade = !isComingSoon && selectedUpgrade.includes(k);
 
             return (
               <div
                 key={k}
                 className={`border rounded-sm p-4 flex flex-col justify-between gap-3 transition-all ${
-                  isActive
+                  isComingSoon
+                    ? "border-slate-200 bg-slate-50/80 opacity-75"
+                    : isActive
                     ? "border-emerald-300 bg-emerald-50/40"
                     : isCheckedForUpgrade
                     ? "border-orange-500 bg-orange-50/40"
@@ -262,12 +313,16 @@ export default function MySubscription() {
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-bold text-sm text-slate-900">{meta.name || k}</span>
-                    {isActive ? (
-                      <span className="inline-flex items-center gap-1 text-[10px] font-bold uppercase px-2 py-0.5 rounded-sm bg-emerald-100 text-emerald-800">
+                    {isComingSoon ? (
+                      <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-sm bg-amber-100 text-amber-800 border border-amber-200 shrink-0">
+                        In arrivo
+                      </span>
+                    ) : isActive ? (
+                      <span className="inline-flex items-center gap-1 text-[10px] font-bold uppercase px-2 py-0.5 rounded-sm bg-emerald-100 text-emerald-800 shrink-0">
                         <CheckCircle size={12} weight="fill" /> Attivo
                       </span>
                     ) : (
-                      <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-sm bg-slate-100 text-slate-600">
+                      <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-sm bg-slate-100 text-slate-600 shrink-0">
                         Disponibile
                       </span>
                     )}
@@ -277,13 +332,9 @@ export default function MySubscription() {
 
                 <div className="pt-2 border-t border-slate-200/70 flex items-center justify-between">
                   <div className="font-mono text-sm font-black text-slate-900">
-                    {k === "analytics_kpi" && isFullBundle
-                      ? "Incluso (€ 0,00)"
-                      : feeVal === 0
-                      ? "A consumo"
-                      : `€ ${feeVal.toFixed(2)} / mese`}
+                    {feeVal === 0 ? "A consumo" : `€ ${feeVal.toFixed(2)} / mese`}
                   </div>
-                  {!isActive && (
+                  {!isComingSoon && !isActive && (
                     <label className="inline-flex items-center gap-1.5 text-xs font-bold text-orange-700 cursor-pointer">
                       <Checkbox
                         checked={isCheckedForUpgrade}
@@ -300,40 +351,58 @@ export default function MySubscription() {
 
         {selectedUpgrade.length > 0 && (
           <div className="bg-orange-50 border border-orange-200 rounded-sm p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="space-y-1 flex-1">
+            <div className="space-y-1.5 flex-1">
               <div className="text-xs font-bold text-orange-950">
-                Richiedi attivazione di {selectedUpgrade.length}{" "}
-                {selectedUpgrade.length === 1 ? "nuovo modulo" : "nuovi moduli"}
+                {isInstantPackages
+                  ? `Attivazione immediata di ${selectedUpgrade.length} ${selectedUpgrade.length === 1 ? "modulo" : "moduli"} · Totale € ${selectedGrandTotal.toFixed(2)} (IVA 22% incl.)`
+                  : `Richiesta attivazione di ${selectedUpgrade.length} ${selectedUpgrade.length === 1 ? "nuovo modulo" : "nuovi moduli"} · Canone aggiuntivo € ${selectedNetTotal.toFixed(2)}/mese + IVA`}
               </div>
-              <Input
-                value={upgradeNotes}
-                onChange={(e) => setUpgradeNotes(e.target.value)}
-                placeholder="Note opzionali per l'amministrazione (es. decorrenza desiderata)"
-                className="h-9 rounded-sm bg-white text-xs"
-              />
+              {!isInstantPackages && (
+                <Input
+                  value={upgradeNotes}
+                  onChange={(e) => setUpgradeNotes(e.target.value)}
+                  placeholder="Note opzionali per l'amministrazione (es. decorrenza desiderata)"
+                  className="h-9 rounded-sm bg-white text-xs"
+                />
+              )}
             </div>
             <Button
-              onClick={submitUpgradeRequest}
+              onClick={handleActivatePackages}
               disabled={submittingUpgrade}
               className="bg-orange-600 hover:bg-orange-700 rounded-sm h-10 text-xs font-bold shrink-0"
             >
-              <ArrowUpRight size={15} className="mr-1.5" />
-              {submittingUpgrade ? "Invio…" : "Invia Richiesta Upgrade"}
+              {isInstantPackages ? (
+                <>
+                  <CreditCard size={15} className="mr-1.5" />
+                  {submittingUpgrade ? "Reindirizzamento…" : `Attiva e Paga Ora (€ ${selectedGrandTotal.toFixed(2)})`}
+                </>
+              ) : (
+                <>
+                  <ArrowUpRight size={15} className="mr-1.5" />
+                  {submittingUpgrade ? "Invio…" : "Invia Richiesta all'Admin"}
+                </>
+              )}
             </Button>
           </div>
         )}
 
         {upgradeReqs.length > 0 && (
           <div className="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-sm p-3 space-y-1">
-            <div className="font-bold text-slate-800">Ultime richieste di modifica piano:</div>
+            <div className="font-bold text-slate-800">Ultime richieste di attivazione moduli (Fine Mese):</div>
             {upgradeReqs.slice(0, 3).map((rq) => (
               <div key={rq.id} className="flex items-center justify-between">
                 <span>
                   {(rq.created_at || "").slice(0, 10)} · Moduli:{" "}
                   <b>{(rq.requested_packages || []).map((k) => catalog[k]?.name || k).join(", ")}</b>
                 </span>
-                <span className="uppercase font-bold text-[10px] px-2 py-0.5 rounded-sm bg-amber-100 text-amber-800">
-                  {rq.status}
+                <span className={`uppercase font-bold text-[10px] px-2 py-0.5 rounded-sm ${
+                  rq.status === "approved"
+                    ? "bg-emerald-100 text-emerald-800"
+                    : rq.status === "rejected"
+                    ? "bg-red-100 text-red-800"
+                    : "bg-amber-100 text-amber-800"
+                }`}>
+                  {rq.status === "approved" ? "Approvata" : rq.status === "rejected" ? "Rifiutata" : "In attesa"}
                 </span>
               </div>
             ))}
@@ -348,14 +417,14 @@ export default function MySubscription() {
         </div>
         <ul className="list-disc pl-5 space-y-1 leading-relaxed">
           <li>
-            L&apos;abbonamento ha durata mensile con rinnovo tacito alla data indicata nel riquadro superiore (<b>{data.next_renewal_date}</b>).
+            L&apos;abbonamento ha durata mensile con rinnovo tacito alla data indicata nel riquadro superiore (<b>{data.next_renewal_date}</b>). Il Wallet prepagato è riservato esclusivamente al consumo delle spedizioni e non viene mai utilizzato per i canoni dei pacchetti.
           </li>
           <li>
             Puoi richiedere il recesso o la disattivazione di singoli moduli in qualsiasi momento con un preavviso di almeno{" "}
             <b>{data.cancellation_notice_days ?? 15} giorni</b> prima della data di rinnovo successivo, senza penali.
           </li>
           <li>
-            Gli eventuali importi maturati a consumo{hasImportModule ? " (lettere di vettura emesse o importazioni oltre il plafond mensile)" : " (lettere di vettura emesse)"} restano dovuti fino alla data di effettiva cessazione del servizio.
+            Gli eventuali importi maturati a consumo{hasTrackAlert ? " (lettere di vettura emesse o importazioni oltre il plafond mensile)" : " (lettere di vettura emesse)"} restano dovuti fino alla data di effettiva cessazione del servizio.
           </li>
           {data.contract_notes && (
             <li className="text-slate-900 font-semibold">Note contrattuali specifiche: {data.contract_notes}</li>
