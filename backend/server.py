@@ -178,19 +178,28 @@ def create_token(user_id: str, role: str) -> str:
     }
     return pyjwt.encode(payload, JWT_SECRET, algorithm=JWT_ALG)
 
+def _reseller_has_agency_b2b(res: Optional[dict]) -> bool:
+    if not res:
+        return False
+    pkgs = res.get("packages")
+    if isinstance(pkgs, dict):
+        return bool(pkgs.get("agency_b2b", False))
+    feats = res.get("features") or {}
+    return bool(feats.get("sub_clients") or feats.get("rate_tables") or res.get("plan") in ("premium", "pro", "enterprise"))
+
 async def _ensure_account_active(user: dict):
-    if DEMO_MODE:
-        return
     role = user.get("role")
     if role == "super_admin":
         return
-    if user.get("status") == "suspended":
+    if not DEMO_MODE and user.get("status") == "suspended":
         raise HTTPException(403, "Account disattivato. Contatta l'amministratore.")
     rid = user.get("reseller_id")
     if rid:
-        res = await db.resellers.find_one({"id": rid}, {"_id": 0, "active": 1})
-        if res and res.get("active") is False:
+        res = await db.resellers.find_one({"id": rid}, {"_id": 0, "active": 1, "packages": 1, "features": 1, "plan": 1})
+        if res and not DEMO_MODE and res.get("active") is False:
             raise HTTPException(403, "Account agenzia temporaneamente sospeso. Contatta il supporto.")
+        if role == "user" and not _reseller_has_agency_b2b(res):
+            raise HTTPException(403, "Il portale sub-clienti (Agency B2B2B) non è attivo per questa agenzia. Contatta il tuo referente.")
 
 async def get_current_user(creds: HTTPAuthorizationCredentials = Depends(security)):
     if not creds:
@@ -547,9 +556,16 @@ async def register(inp: RegisterInput):
     reseller = None
     if inp.reseller_slug:
         reseller = await db.resellers.find_one({"slug": inp.reseller_slug.lower(), "active": True})
-    if not reseller:
-        reseller = await db.resellers.find_one({"active": True})
-    reseller_id = reseller["id"] if reseller else None
+        if not reseller:
+            raise HTTPException(404, "Agenzia non trovata o non attiva")
+        if not _reseller_has_agency_b2b(reseller):
+            raise HTTPException(403, "Questa agenzia non ha abilitato le registrazioni dei sub-clienti.")
+    else:
+        all_active = await db.resellers.find({"active": True}).to_list(100)
+        reseller = next((r for r in all_active if _reseller_has_agency_b2b(r)), None)
+        if not reseller:
+            raise HTTPException(403, "Nessuna agenzia disponibile per la registrazione clienti al momento.")
+    reseller_id = reseller["id"]
     std_rt = await ensure_reseller_standard_rate_table(reseller_id)
     reseller_carriers = await _get_reseller_enabled_carrier_ids(reseller_id)
     eff_routes = await _get_reseller_effective_routes(reseller_id)
@@ -814,6 +830,10 @@ async def create_client_user(inp: CreateClientInput, admin=Depends(require_admin
     rid = admin.get("reseller_id")
     if not rid and admin.get("role") != "super_admin":
         raise HTTPException(400, "Agenzia Reseller non associata")
+    if rid:
+        res_doc = await db.resellers.find_one({"id": rid}, {"_id": 0, "packages": 1, "features": 1, "plan": 1})
+        if not _reseller_has_agency_b2b(res_doc):
+            raise HTTPException(403, "Attiva il pacchetto 'Agency B2B2B' per creare e gestire sub-clienti.")
     b_type = inp.billing_type if inp.billing_type in VALID_BILLING_TYPES else "instant"
     await _validate_client_billing_allowed(rid, b_type)
     await _validate_rate_table_ownership(rid if admin.get("role") != "super_admin" else None, inp.rate_table_id)
