@@ -791,7 +791,8 @@ async def get_master_carriers(_=Depends(require_super)):
     carriers_out = {}
     for c in ALL_CARRIERS:
         cid = c["id"]
-        entry = dict((doc["carriers") or {}).get(cid) or {})
+        all_c = doc.get("carriers") or {}
+        entry = dict(all_c.get(cid) or {})
         entry["values"] = _filter_allowed_carrier_fields(cid, entry.get("values") or {})
         if cid == "brt":
             entry["values"].setdefault("autoconfirm", False)
