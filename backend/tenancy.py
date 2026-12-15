@@ -791,7 +791,7 @@ async def get_master_carriers(_=Depends(require_super)):
     carriers_out = {}
     for c in ALL_CARRIERS:
         cid = c["id"]
-        entry = dict((doc["carriers"] or {}).get(cid) or {})
+        entry = dict((doc["carriers") or {}).get(cid) or {})
         entry["values"] = _filter_allowed_carrier_fields(cid, entry.get("values") or {})
         if cid == "brt":
             entry["values"].setdefault("autoconfirm", False)
@@ -1814,13 +1814,14 @@ async def request_subscription_upgrade(inp: UpgradeRequestInput, user=Depends(re
     if not valid_reqs:
         raise HTTPException(400, "Seleziona almeno un modulo disponibile da attivare")
 
+    clean_notes = (inp.notes or "").strip()
     doc = {
         "id": new_id(),
         "reseller_id": rid,
         "reseller_name": res.get("company_name", ""),
         "reseller_email": res.get("admin_email", ""),
         "requested_packages": valid_reqs,
-        "notes": (inp.notes or "").strip(),
+        "notes": clean_notes,
         "status": "pending",
         "created_at": now_iso(),
     }
@@ -1831,6 +1832,7 @@ async def request_subscription_upgrade(inp: UpgradeRequestInput, user=Depends(re
         s_doc = await db.system_settings.find_one({"id": "platform_settings"}, {"_id": 0})
         super_to = (s_doc or {}).get("notification_email") or "admin@spedportal.it"
         pkg_names = ", ".join(MODULAR_PACKAGES[k]["name"] for k in valid_reqs)
+        notes_html = f"<p>Note: {clean_notes}</p>" if clean_notes else ""
         await send_email(
             to=super_to,
             subject=f"SpedPortal · Richiesta Upgrade Moduli ({res.get('company_name', '')})",
@@ -1838,7 +1840,7 @@ async def request_subscription_upgrade(inp: UpgradeRequestInput, user=Depends(re
                 f"<p>Il reseller <b>{res.get('company_name', '')}</b> ({res.get('admin_email', '')}) ha richiesto "
                 f"l'attivazione dei seguenti moduli (fatturazione fine mese):</p>"
                 f"<p><b>{pkg_names}</b></p>"
-                f"{f'<p>Note: {doc[\"notes\"]}</p>' if doc['notes'] else ''}"
+                f"{notes_html}"
                 f"<p>Accedi al Pannello Super Admin per approvare l'attivazione.</p>"
             ),
         )
