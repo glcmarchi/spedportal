@@ -201,63 +201,78 @@ CARRIER_SCHEMAS: Dict[str, Dict[str, Any]] = {
     },
 }
 
+# Catalogo pacchetti modulari componibili
 MODULAR_PACKAGES = {
     "ship_core": {
         "id": "ship_core",
         "name": "Ship Core · Spedizioni Dirette",
         "description": "Preventivatore, creazione lettere di vettura, rubrica, pacchi e chiusura manifest.",
         "default_monthly_fee": 0.0,
+        "coming_soon": False,
     },
     "track_alert": {
         "id": "track_alert",
         "name": "Track & Alert · Control Tower",
-        "description": "Importazione spedizioni esterne, monitoraggio tracking centralizzato, eccezioni e notifiche.",
+        "description": "Importazione massiva spedizioni esterne, monitoraggio tracking centralizzato, eccezioni e notifiche.",
         "default_monthly_fee": 39.0,
+        "coming_soon": False,
     },
-    "audit_invoices": {
-        "id": "audit_invoices",
-        "name": "Audit & Fatture · Controllo Costi",
-        "description": "Importazione spedizioni e fatture corrieri, analisi scostamenti peso/supplementi e KPI.",
-        "default_monthly_fee": 49.0,
+    "customs_tools": {
+        "id": "customs_tools",
+        "name": "Trade & Dogana Tools",
+        "description": "Validazione indirizzi internazionale, verifica EORI/VIES, stima dazi, generatore Proforma e Dual Use PDF.",
+        "default_monthly_fee": 29.0,
+        "coming_soon": False,
     },
     "agency_b2b": {
         "id": "agency_b2b",
         "name": "Agency B2B2B · Rete Clienti",
         "description": "Gestione sub-clienti, listini margini personalizzati, comunicazioni e fatturazione clienti.",
         "default_monthly_fee": 59.0,
+        "coming_soon": False,
+    },
+    "audit_invoices": {
+        "id": "audit_invoices",
+        "name": "Audit & Fatture · Controllo Costi",
+        "description": "Riconciliazione fatture corrieri, analisi scostamenti peso/supplementi e conguagli automatici.",
+        "default_monthly_fee": 49.0,
+        "coming_soon": True,
     },
     "analytics_kpi": {
         "id": "analytics_kpi",
         "name": "Analytics & KPI · Reportistica",
-        "description": "Statistiche avanzate di vendita, marginalità e performance corrieri (incluso nel Bundle Full).",
+        "description": "Statistiche avanzate di vendita, marginalità e performance corrieri.",
         "default_monthly_fee": 19.0,
+        "coming_soon": True,
     },
 }
 
 DEFAULT_PACKAGES = {
     "ship_core": True,
     "track_alert": False,
-    "audit_invoices": False,
+    "customs_tools": False,
     "agency_b2b": False,
+    "audit_invoices": False,
     "analytics_kpi": False,
 }
 
 PLANS = {
     "ship_core": {"name": "Ship Core", "monthly_fee": 0.0, "default_per_shipment_fee": 0.25, "max_users": 25},
     "track_alert": {"name": "Track & Alert", "monthly_fee": 39.0, "default_per_shipment_fee": 0.25, "max_users": 25},
-    "audit_invoices": {"name": "Audit & Fatture", "monthly_fee": 49.0, "default_per_shipment_fee": 0.25, "max_users": 25},
+    "customs_tools": {"name": "Trade & Dogana Tools", "monthly_fee": 29.0, "default_per_shipment_fee": 0.25, "max_users": 25},
     "agency_b2b": {"name": "Agency B2B2B", "monthly_fee": 59.0, "default_per_shipment_fee": 0.20, "max_users": 250},
-    "full_suite": {"name": "Suite Completa (Full)", "monthly_fee": 129.0, "default_per_shipment_fee": 0.15, "max_users": 10000},
+    "full_suite": {"name": "Suite Completa", "monthly_fee": 109.0, "default_per_shipment_fee": 0.15, "max_users": 10000},
     "basic": {"name": "Ship Core", "monthly_fee": 0.0, "default_per_shipment_fee": 0.25, "max_users": 25},
     "full": {"name": "Ship Core + Parcels", "monthly_fee": 0.0, "default_per_shipment_fee": 0.25, "max_users": 25},
     "pro": {"name": "Agency B2B2B", "monthly_fee": 59.0, "default_per_shipment_fee": 0.20, "max_users": 250},
     "premium": {"name": "Agency B2B2B", "monthly_fee": 59.0, "default_per_shipment_fee": 0.20, "max_users": 250},
-    "enterprise": {"name": "Suite Completa (Full)", "monthly_fee": 129.0, "default_per_shipment_fee": 0.15, "max_users": 10000},
+    "enterprise": {"name": "Suite Completa", "monthly_fee": 109.0, "default_per_shipment_fee": 0.15, "max_users": 10000},
 }
 
 DEFAULT_FEATURES = {
     "shipment_creation": True,
     "tracking_control": False,
+    "customs_tools": False,
     "invoice_reconciliation": False,
     "analytics_kpi": False,
     "address_book": True,
@@ -288,12 +303,14 @@ def sync_features_from_packages(packages: Dict[str, bool], cur_features: Optiona
 
     has_ship = bool(packages.get("ship_core", False))
     has_track = bool(packages.get("track_alert", False))
+    has_customs = bool(packages.get("customs_tools", False))
     has_audit = bool(packages.get("audit_invoices", False))
     has_agency = bool(packages.get("agency_b2b", False))
     has_kpi = bool(packages.get("analytics_kpi", False))
 
     f["shipment_creation"] = has_ship
     f["tracking_control"] = has_track
+    f["customs_tools"] = has_customs
     f["invoice_reconciliation"] = has_audit
     f["analytics_kpi"] = has_kpi
 
@@ -318,8 +335,9 @@ def infer_packages_from_legacy(r: Dict[str, Any]) -> Dict[str, bool]:
     return {
         "ship_core": feats.get("shipment_creation", True) is not False,
         "track_alert": bool(feats.get("tracking_control", False)),
-        "audit_invoices": bool(feats.get("invoice_reconciliation", False)),
+        "customs_tools": bool(feats.get("customs_tools", False)),
         "agency_b2b": has_agency,
+        "audit_invoices": bool(feats.get("invoice_reconciliation", False)),
         "analytics_kpi": bool(feats.get("analytics_kpi", False)),
     }
 
@@ -538,6 +556,7 @@ class CreateResellerInput(BaseModel):
     cancellation_notice_days: int = 15
     contract_notes: Optional[str] = ""
     billing_type: str = "prepaid"
+    subscription_billing_type: str = "instant"
     per_shipment_fee: Optional[float] = None
     fee_on_admin_codes: float = 0.50
     carrier_policies: Dict[str, str] = {}
@@ -571,6 +590,7 @@ class UpdateResellerInput(BaseModel):
     cancellation_notice_days: Optional[int] = None
     contract_notes: Optional[str] = None
     billing_type: Optional[str] = None
+    subscription_billing_type: Optional[str] = None
     per_shipment_fee: Optional[float] = None
     fee_on_admin_codes: Optional[float] = None
     carrier_policies: Optional[Dict[str, str]] = None
@@ -621,11 +641,8 @@ class AdminTopUpInput(BaseModel):
 
 def _compute_effective_monthly_fee(pkgs: Dict[str, bool], pkg_fees: Dict[str, float], discount_pct: float) -> float:
     gross = 0.0
-    all_active = all(bool(pkgs.get(k)) for k in MODULAR_PACKAGES)
     for k, meta in MODULAR_PACKAGES.items():
         if not pkgs.get(k):
-            continue
-        if k == "analytics_kpi" and all_active:
             continue
         fee_val = float(pkg_fees.get(k, meta["default_monthly_fee"]) or 0.0)
         gross += fee_val
@@ -681,6 +698,11 @@ def _enrich_reseller_doc(r: Dict[str, Any]) -> Dict[str, Any]:
     r["next_renewal_date"] = r.get("next_renewal_date") or _default_next_renewal_date()
     r["cancellation_notice_days"] = int(r.get("cancellation_notice_days") if r.get("cancellation_notice_days") is not None else 15)
     r["contract_notes"] = r.get("contract_notes") or ""
+
+    sub_bt = r.get("subscription_billing_type")
+    if sub_bt not in ("instant", "postpaid"):
+        sub_bt = "postpaid" if r.get("billing_type") == "postpaid" else "instant"
+    r["subscription_billing_type"] = sub_bt
 
     if r.get("monthly_fee") is None:
         r["monthly_fee"] = _compute_effective_monthly_fee(pkgs, norm_pkg_fees, r["bundle_discount_percent"])
@@ -1005,6 +1027,50 @@ async def list_resellers(_=Depends(require_super)):
     return resellers
 
 
+@super_router.get("/subscription-requests")
+async def list_super_subscription_requests(_=Depends(require_super)):
+    return await db.subscription_requests.find({"status": "pending"}, {"_id": 0}).sort("created_at", -1).to_list(100)
+
+
+@super_router.post("/subscription-requests/{req_id}/approve")
+async def approve_super_subscription_request(req_id: str, _=Depends(require_super)):
+    req = await db.subscription_requests.find_one({"id": req_id, "status": "pending"})
+    if not req:
+        raise HTTPException(404, "Richiesta non trovata o già gestita")
+    rid = req["reseller_id"]
+    res = await db.resellers.find_one({"id": rid})
+    if not res:
+        raise HTTPException(404, "Reseller non trovato")
+    _enrich_reseller_doc(res)
+
+    pkgs = dict(res["packages"])
+    for k in req.get("requested_packages") or []:
+        if k in MODULAR_PACKAGES and not MODULAR_PACKAGES[k].get("coming_soon"):
+            pkgs[k] = True
+
+    new_monthly = _compute_effective_monthly_fee(pkgs, res["package_fees"], res["bundle_discount_percent"])
+    new_feats = sync_features_from_packages(pkgs, res.get("features") or {}, billing_type=res.get("billing_type", "prepaid"))
+
+    await db.resellers.update_one(
+        {"id": rid},
+        {"$set": {"packages": pkgs, "monthly_fee": new_monthly, "features": new_feats}},
+    )
+    await db.subscription_requests.update_one(
+        {"id": req_id},
+        {"$set": {"status": "approved", "approved_at": now_iso()}},
+    )
+    return {"ok": True, "monthly_fee": new_monthly}
+
+
+@super_router.post("/subscription-requests/{req_id}/reject")
+async def reject_super_subscription_request(req_id: str, _=Depends(require_super)):
+    await db.subscription_requests.update_one(
+        {"id": req_id, "status": "pending"},
+        {"$set": {"status": "rejected", "rejected_at": now_iso()}},
+    )
+    return {"ok": True}
+
+
 @super_router.post("/resellers")
 async def create_reseller(inp: CreateResellerInput, _=Depends(require_super)):
     raw_slug = inp.slug or inp.company_name
@@ -1016,7 +1082,10 @@ async def create_reseller(inp: CreateResellerInput, _=Depends(require_super)):
     if await db.users.find_one({"email": admin_email_norm}) or await db.resellers.find_one({"admin_email": admin_email_norm}):
         raise HTTPException(400, "Questa email amministratore è già registrata in questo ambiente")
 
-    pkgs = {k: bool((inp.packages or DEFAULT_PACKAGES).get(k, False)) for k in MODULAR_PACKAGES}
+    pkgs = {
+        k: bool((inp.packages or DEFAULT_PACKAGES).get(k, False)) and not meta.get("coming_soon")
+        for k, meta in MODULAR_PACKAGES.items()
+    }
     if not any(pkgs.values()):
         pkgs["ship_core"] = True
 
@@ -1046,6 +1115,7 @@ async def create_reseller(inp: CreateResellerInput, _=Depends(require_super)):
         if v is not None
     }
     b_type = inp.billing_type if inp.billing_type in ("prepaid", "postpaid", "instant") else "prepaid"
+    sub_b_type = inp.subscription_billing_type if inp.subscription_billing_type in ("instant", "postpaid") else "instant"
     features = sync_features_from_packages(pkgs, inp.features, billing_type=b_type)
     surcharges = {**DEFAULT_SURCHARGES, **inp.enabled_surcharges}
     rid = new_id()
@@ -1076,6 +1146,7 @@ async def create_reseller(inp: CreateResellerInput, _=Depends(require_super)):
         "per_shipment_fee": inp.per_shipment_fee if inp.per_shipment_fee is not None else 0.20,
         "fee_on_admin_codes": round(float(inp.fee_on_admin_codes), 2),
         "billing_type": b_type,
+        "subscription_billing_type": sub_b_type,
         "credit_balance": 0.0,
         "carrier_policies": policies,
         "carrier_scopes": scopes,
@@ -1133,9 +1204,9 @@ async def update_reseller(rid: str, inp: UpdateResellerInput, _=Depends(require_
 
     pkgs = dict(enriched_cur["packages"])
     if "packages" in upd and upd["packages"] is not None:
-        for k in MODULAR_PACKAGES:
+        for k, meta in MODULAR_PACKAGES.items():
             if k in upd["packages"]:
-                pkgs[k] = bool(upd["packages"][k])
+                pkgs[k] = bool(upd["packages"][k]) and not meta.get("coming_soon")
         upd["packages"] = pkgs
 
     pkg_fees = dict(enriched_cur["package_fees"])
@@ -1321,7 +1392,7 @@ async def _compute_reseller_billing_data(rid: str, date_from: str = "", date_to:
     extra_fee_unit = float(res.get("extra_import_fee") or 0.0)
     overage_imports = max(0, imported_count - inc_limit)
     import_overage_due = round(overage_imports * extra_fee_unit, 2)
-    subscription_due = round(float(res.get("monthly_fee") or 0.0), 2)
+    subscription_due = round(float(res.get("monthly_fee") or 0.0), 2) if res.get("subscription_billing_type") == "postpaid" else 0.0
 
     fees_due_total = round(fees_due_master + amount_due_premium + import_overage_due, 2)
     amount_due_total = round(amount_due_standard + fees_due_total + subscription_due, 2)
@@ -1538,7 +1609,7 @@ async def generate_platform_invoice(rid: str, _=Depends(require_super)):
         {"_id": 0, "id": 1, "applied_fee": 1, "reseller_transport_cost": 1, "reseller_cost": 1, "on_master_codes": 1, "contract_owner": 1}
     ).to_list(5000)
     is_postpaid = res.get("billing_type") == "postpaid"
-    subscription = float(res.get("monthly_fee") or 0)
+    subscription = float(res.get("monthly_fee") or 0) if res.get("subscription_billing_type") == "postpaid" else 0.0
     fees = sum(float(s.get("applied_fee") or 0) for s in ships)
     master_transport = 0.0
     if is_postpaid:
@@ -1584,6 +1655,7 @@ async def get_reseller_subscription(user=Depends(require_admin)):
             "carrier_policies": {c["id"]: "admin_only" for c in ALL_CARRIERS},
             "modular_packages": MODULAR_PACKAGES,
             "monthly_fee": 0.0,
+            "subscription_billing_type": "postpaid",
             "usage": {"imported_this_month": 0, "included_imports_limit": 999999, "extra_import_fee": 0.0, "subclients_count": 0, "agency_max_subclients": 999999},
         }
     res = await db.resellers.find_one({"id": rid}, {"_id": 0})
@@ -1610,6 +1682,7 @@ async def get_reseller_subscription(user=Depends(require_admin)):
         "reseller_id": rid,
         "company_name": res.get("company_name", ""),
         "billing_type": res.get("billing_type", "prepaid"),
+        "subscription_billing_type": res.get("subscription_billing_type", "instant"),
         "credit_balance": round(float(res.get("credit_balance") or 0.0), 2),
         "packages": res["packages"],
         "carrier_policies": res["carrier_policies"],
@@ -1637,17 +1710,109 @@ async def get_reseller_subscription(user=Depends(require_admin)):
     }
 
 
-@reseller_router.post("/subscription/upgrade-request")
-async def request_subscription_upgrade(inp: UpgradeRequestInput, user=Depends(require_admin)):
+@reseller_router.post("/subscription/upgrade-checkout")
+async def checkout_subscription_upgrade(inp: UpgradeRequestInput, user=Depends(require_admin)):
+    import stripe
+    from mail import FRONTEND_URL
+
     rid = user.get("reseller_id")
     if not rid:
         raise HTTPException(400, "Reseller non associato")
     res = await db.resellers.find_one({"id": rid}, {"_id": 0})
     if not res:
         raise HTTPException(404, "Reseller non trovato")
-    valid_reqs = [p for p in inp.requested_packages if p in MODULAR_PACKAGES]
+    _enrich_reseller_doc(res)
+
+    if res.get("subscription_billing_type") != "instant":
+        raise HTTPException(400, "Il tuo piano pacchetti è regolato a fine mese: usa la richiesta di attivazione.")
+
+    valid_reqs = [
+        p for p in inp.requested_packages
+        if p in MODULAR_PACKAGES and not MODULAR_PACKAGES[p].get("coming_soon") and not res["packages"].get(p)
+    ]
     if not valid_reqs:
-        raise HTTPException(400, "Seleziona almeno un modulo da attivare")
+        raise HTTPException(400, "Seleziona almeno un modulo disponibile da attivare")
+
+    disc = float(res.get("bundle_discount_percent") or 0.0)
+    added_gross = sum(float(res["package_fees"].get(k, MODULAR_PACKAGES[k]["default_monthly_fee"]) or 0.0) for k in valid_reqs)
+    added_net = round(added_gross * (1.0 - disc / 100.0), 2)
+    vat = round(added_net * 0.22, 2)
+    grand_total = round(added_net + vat, 2)
+
+    if grand_total <= 0:
+        pkgs = dict(res["packages"])
+        for k in valid_reqs:
+            pkgs[k] = True
+        new_monthly = _compute_effective_monthly_fee(pkgs, res["package_fees"], disc)
+        new_feats = sync_features_from_packages(pkgs, res.get("features") or {}, billing_type=res.get("billing_type", "prepaid"))
+        await db.resellers.update_one({"id": rid}, {"$set": {"packages": pkgs, "monthly_fee": new_monthly, "features": new_feats}})
+        return {"activated_immediately": True}
+
+    if not stripe.api_key:
+        raise HTTPException(400, "Gateway di pagamento istantaneo (Stripe) non configurato")
+
+    names_str = ", ".join(MODULAR_PACKAGES[k]["name"] for k in valid_reqs)
+    origin = FRONTEND_URL.rstrip("/")
+    try:
+        session = stripe.checkout.Session.create(
+            mode="payment",
+            line_items=[{
+                "price_data": {
+                    "currency": "eur",
+                    "product_data": {
+                        "name": f"Attivazione Moduli SpedPortal: {names_str}",
+                        "description": f"Canone mensile + IVA 22% (Imponibile € {added_net:.2f} + IVA € {vat:.2f})",
+                    },
+                    "unit_amount": int(round(grand_total * 100)),
+                },
+                "quantity": 1,
+            }],
+            success_url=f"{origin}/payment/success?session_id={{CHECKOUT_SESSION_ID}}",
+            cancel_url=f"{origin}/admin/subscription",
+            metadata={
+                "kind": "package_upgrade",
+                "reseller_id": rid,
+                "user_id": user["id"],
+                "packages": ",".join(valid_reqs),
+            },
+        )
+    except Exception as e:
+        raise HTTPException(500, f"Errore inizializzazione pagamento Stripe: {e}")
+
+    await db.payment_transactions.insert_one({
+        "session_id": session.id,
+        "kind": "package_upgrade",
+        "user_id": user["id"],
+        "reseller_id": rid,
+        "requested_packages": valid_reqs,
+        "subtotal": added_net,
+        "vat": vat,
+        "amount": grand_total,
+        "currency": "eur",
+        "status": "initiated",
+        "payment_status": "pending",
+        "created_at": now_iso(),
+        "updated_at": now_iso(),
+    })
+    return {"checkout_url": session.url, "session_id": session.id}
+
+
+@reseller_router.post("/subscription/upgrade-request")
+async def request_subscription_upgrade(inp: UpgradeRequestInput, user=Depends(require_admin)):
+    from mail import send_email
+
+    rid = user.get("reseller_id")
+    if not rid:
+        raise HTTPException(400, "Reseller non associato")
+    res = await db.resellers.find_one({"id": rid}, {"_id": 0})
+    if not res:
+        raise HTTPException(404, "Reseller non trovato")
+    valid_reqs = [
+        p for p in inp.requested_packages
+        if p in MODULAR_PACKAGES and not MODULAR_PACKAGES[p].get("coming_soon")
+    ]
+    if not valid_reqs:
+        raise HTTPException(400, "Seleziona almeno un modulo disponibile da attivare")
 
     doc = {
         "id": new_id(),
@@ -1661,6 +1826,25 @@ async def request_subscription_upgrade(inp: UpgradeRequestInput, user=Depends(re
     }
     await db.subscription_requests.insert_one(doc)
     doc.pop("_id", None)
+
+    try:
+        s_doc = await db.system_settings.find_one({"id": "platform_settings"}, {"_id": 0})
+        super_to = (s_doc or {}).get("notification_email") or "admin@spedportal.it"
+        pkg_names = ", ".join(MODULAR_PACKAGES[k]["name"] for k in valid_reqs)
+        await send_email(
+            to=super_to,
+            subject=f"SpedPortal · Richiesta Upgrade Moduli ({res.get('company_name', '')})",
+            html=(
+                f"<p>Il reseller <b>{res.get('company_name', '')}</b> ({res.get('admin_email', '')}) ha richiesto "
+                f"l'attivazione dei seguenti moduli (fatturazione fine mese):</p>"
+                f"<p><b>{pkg_names}</b></p>"
+                f"{f'<p>Note: {doc[\"notes\"]}</p>' if doc['notes'] else ''}"
+                f"<p>Accedi al Pannello Super Admin per approvare l'attivazione.</p>"
+            ),
+        )
+    except Exception:
+        pass
+
     return {"ok": True, "request": doc}
 
 
@@ -1941,7 +2125,7 @@ async def bootstrap_multitenant():
 
     demo_policies = {c["id"]: "admin_only" for c in ALL_CARRIERS}
     demo_routes = {c["id"]: default_carrier_routes(c["id"]) for c in ALL_CARRIERS}
-    demo_packages = {k: True for k in MODULAR_PACKAGES}
+    demo_packages = {k: not meta.get("coming_soon") for k, meta in MODULAR_PACKAGES.items()}
     demo_pkg_fees = {k: meta["default_monthly_fee"] for k, meta in MODULAR_PACKAGES.items()}
     demo_features = sync_features_from_packages(demo_packages, {}, billing_type="postpaid")
     demo_surcharges = dict(DEFAULT_SURCHARGES)
@@ -1975,6 +2159,7 @@ async def bootstrap_multitenant():
             "per_shipment_fee": 0.15,
             "fee_on_admin_codes": 0.50,
             "billing_type": "postpaid",
+            "subscription_billing_type": "postpaid",
             "credit_balance": 0.0,
             "carrier_policies": demo_policies,
             "carrier_scopes": {"brt": "both"},
@@ -2024,6 +2209,7 @@ async def bootstrap_multitenant():
                 "included_imports_limit": 2500,
                 "extra_import_fee": 0.03,
                 "billing_type": "postpaid",
+                "subscription_billing_type": "postpaid",
                 "carrier_policies": demo_policies,
                 "carrier_scopes": {"brt": "both"},
                 "carrier_routes": demo_routes,
