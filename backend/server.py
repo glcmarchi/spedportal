@@ -634,7 +634,7 @@ async def me(user=Depends(get_current_user)):
     if user.get("role") == "super_admin":
         user["packages"] = {k: True for k in MODULAR_PACKAGES}
         user["features"] = {
-            "shipment_creation": True, "tracking_control": True,
+            "shipment_creation": True, "tracking_control": True, "customs_tools": True,
             "invoice_reconciliation": True, "analytics_kpi": True,
             "address_book": True, "manifests": True, "parcels": True,
             "sub_clients": True, "rate_tables": True, "broadcasts": True,
@@ -661,6 +661,7 @@ async def me(user=Depends(get_current_user)):
 
         user["packages"] = pkgs
         user["features"] = feats
+        user["subscription_billing_type"] = (res or {}).get("subscription_billing_type", "instant")
         user["monthly_fee"] = float((res or {}).get("monthly_fee") or 0.0)
         user["next_renewal_date"] = (res or {}).get("next_renewal_date", "")
         user["cancellation_notice_days"] = int((res or {}).get("cancellation_notice_days") or 15)
@@ -731,7 +732,6 @@ async def me(user=Depends(get_current_user)):
         if user.get("role") == "reseller_admin":
             user["billing_type"] = res_billing
             user["credit_balance"] = float((res or {}).get("credit_balance") or user.get("credit_balance") or 0.0)
-        # Menu "I miei corrieri" visibile solo se attivo il pacchetto Ship Core
         user["can_manage_own_carriers"] = bool(pkgs.get("ship_core", True))
     return user
 
@@ -2987,6 +2987,49 @@ async def wallet_topup(inp: TopUpRequest, user=Depends(require_approved)):
 async def _process_confirmed_stripe_transaction(rec: dict):
     kind = rec.get("kind", "wallet_topup")
     session_id = rec["session_id"]
+
+    if kind == "package_upgrade" and rec.get("reseller_id"):
+        from tenancy import (
+            _enrich_reseller_doc,
+            MODULAR_PACKAGES,
+            _compute_effective_monthly_fee,
+            sync_features_from_packages,
+        )
+        rid = rec["reseller_id"]
+        res = await db.resellers.find_one({"id": rid})
+        if res:
+            _enrich_reseller_doc(res)
+            pkgs = dict(res["packages"])
+            for k in rec.get("requested_packages") or []:
+                if k in MODULAR_PACKAGES and not MODULAR_PACKAGES[k].get("coming_soon"):
+                    pkgs[k] = True
+            new_monthly = _compute_effective_monthly_fee(pkgs, res["package_fees"], res["bundle_discount_percent"])
+            new_feats = sync_features_from_packages(pkgs, res.get("features") or {}, billing_type=res.get("billing_type", "prepaid"))
+            await db.resellers.update_one(
+                {"id": rid},
+                {"$set": {"packages": pkgs, "monthly_fee": new_monthly, "features": new_feats}},
+            )
+            sub_net = round(float(rec.get("subtotal") or 0.0), 2)
+            vat_val = round(float(rec.get("vat") or round(sub_net * 0.22, 2)), 2)
+            grand_val = round(float(rec.get("amount") or round(sub_net + vat_val, 2)), 2)
+            await db.platform_invoices.insert_one({
+                "id": new_id(),
+                "reseller_id": rid,
+                "reseller_name": res.get("company_name", ""),
+                "invoice_number": f"PLT-{datetime.now(timezone.utc).strftime('%Y%m')}-{random.randint(1000,9999)}",
+                "billing_type": "instant",
+                "subscription_amount": sub_net,
+                "master_transport_amount": 0.0,
+                "fees_amount": 0.0,
+                "shipments_billed": 0,
+                "subtotal": sub_net,
+                "vat": vat_val,
+                "grand_total": grand_val,
+                "status": "paid",
+                "stripe_session_id": session_id,
+                "created_at": now_iso(),
+            })
+        return
 
     if kind == "shipment_instant" and rec.get("shipment_id"):
         ship = await db.shipments.find_one({"id": rec["shipment_id"]})
