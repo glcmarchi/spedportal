@@ -19,7 +19,18 @@ import {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Badge } from "@/components/ui/badge";
+
+const Badge = ({ children, className = "", variant }) => (
+  <span
+    className={`inline-flex items-center px-2 py-0.5 text-xs font-semibold rounded-sm ${
+      variant === "outline"
+        ? "border border-slate-300 text-slate-700 bg-white"
+        : "bg-slate-100 text-slate-800"
+    } ${className}`}
+  >
+    {children}
+  </span>
+);
 
 const TABS = [
   { id: "controller", label: "Controllore Tratte", icon: Globe },
@@ -472,7 +483,7 @@ export default function CustomsTools() {
                 ) : (
                   <WarningCircle size={20} className="text-red-600" />
                 )}
-                <span>{taxResult.code} — {taxResult.valid ? "VALIdo" : "NON VALIDO"}</span>
+                <span>{taxResult.code} — {taxResult.valid ? "VALIDO" : "NON VALIDO"}</span>
               </div>
               {taxResult.company_name && <div><strong>Ragione sociale:</strong> {taxResult.company_name}</div>}
               {taxResult.address && <div><strong>Indirizzo:</strong> {taxResult.address}</div>}
