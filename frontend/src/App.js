@@ -30,6 +30,7 @@ import AdminBroadcast from "@/pages/AdminBroadcast";
 import ResellerCarriers from "@/pages/ResellerCarriers";
 import ResellerPreferences from "@/pages/ResellerPreferences";
 import SuperAdmin from "@/pages/SuperAdmin";
+import CustomsTools from "@/pages/CustomsTools";
 
 function Protected({ children }) {
   const { user, loading } = useAuth();
@@ -90,6 +91,7 @@ export default function App() {
           <Route path="/super-admin" element={<Protected><SuperRoute><SuperAdmin /></SuperRoute></Protected>} />
           <Route path="/super" element={<Protected><SuperRoute><SuperAdmin /></SuperRoute></Protected>} />
           <Route path="*" element={<Navigate to="/" replace />} />
+  <Route path="/customs-tools" element={<CustomsTools />} />
         </Routes>
       </BrowserRouter>
       <Toaster richColors position="top-right" />
