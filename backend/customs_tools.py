@@ -45,42 +45,166 @@ async def _ensure_customs_tools_enabled(user: dict):
 
 
 # =========================================================================
-# 1. CONTROLLORE CORRIERI, REGOLE DESTINAZIONE & SERVICE ALERTS
+# 1. CONTROLLORE CORRIERI, REGOLE DESTINAZIONE & SERVICE ALERTS INTERNI
 # =========================================================================
 
-CARRIER_ALERT_LINKS = {
-    "dhl": "https://www.dhl.com/it-it/home/avvisi-di-servizio.html",
-    "ups": "https://www.ups.com/it/it/service-alerts.page",
-    "tnt": "https://www.fedex.com/it-it/service-alerts.html",
-    "brt": "https://www.brt.it/it/info-servizio/",
-    "gls": "https://gls-group.com/IT/it/news/",
-    "poste": "https://www.poste.it/",
-}
-
 COUNTRY_CARRIER_RULES: Dict[str, Dict[str, Any]] = {
-    "US": {
-        "country_name": "Stati Uniti (USA)",
-        "tax_id_label": "EIN (Aziende) / SSN (Privati)",
-        "tax_id_help": "Obbligatorio per valori > $2.500 o merci regolamentate FDA/FCC.",
-        "de_minimis_eur": 750.0,
-        "vat_name": "Sales Tax / MPF",
-        "vat_pct": 0.0,
+    "AE": {
+        "country_name": "Emirati Arabi Uniti (AE)",
+        "tax_id_label": "TRN (Tax Registration Number)",
+        "tax_id_help": "Equivalente della Partita IVA locale. Va richiesto al destinatario aziendale (si trova sul certificato fiscale emesso dalla Federal Tax Authority).",
+        "de_minimis_eur": 75.0,
+        "vat_name": "UAE VAT",
+        "vat_pct": 5.0,
         "clearance_fee_eur": 18.0,
         "general_alerts": [
-            "Esenzione De Minimis fino a $800 per spedizioni standard (esclusi alimentari, cosmetici, dispositivi medici soggetti a FDA).",
-            "Obbligatoria descrizione merce dettagliata + HS Code almeno a 6 cifre.",
+            "IVA locale 5% e dazio standard 5% oltre la soglia di esenzione.",
+            "Consigliato indicare telefono ed email del destinatario in fattura per lo sdoganamento rapido.",
         ],
         "carriers": {
-            "dhl": {"paperless": True, "ddp_allowed": True, "max_kg": 70, "status": "green", "note": "PLT attivo. FDA/Prior Notice richiesto per alimentari e cosmetici."},
-            "tnt": {"paperless": True, "ddp_allowed": True, "max_kg": 68, "status": "green", "note": "ETD attivo. Verificare requisiti FDA/FCC se elettronica o food."},
-            "ups": {"paperless": True, "ddp_allowed": True, "max_kg": 70, "status": "green", "note": "Paperless Invoice attivo. No caselle postali (PO Box)."},
-            "poste": {"paperless": False, "ddp_allowed": False, "max_kg": 30, "status": "yellow", "note": "Allegare copie cartacee fattura proforma/commerciale."},
+            "dhl": {"paperless": True, "ddp_allowed": True, "max_kg": 70, "status": "green", "note": "PLT attivo."},
+            "tnt": {"paperless": True, "ddp_allowed": True, "max_kg": 68, "status": "green", "note": "ETD attivo."},
+            "ups": {"paperless": True, "ddp_allowed": True, "max_kg": 70, "status": "green", "note": "Paperless attivo."},
+        },
+    },
+    "AR": {
+        "country_name": "Argentina (AR)",
+        "tax_id_label": "CUIT (Aziende) / CUIL o DNI (Privati)",
+        "tax_id_help": "Codice fiscale argentino obbligatorio per sdoganare. Va richiesto direttamente al destinatario prima della partenza.",
+        "de_minimis_eur": 0.0,
+        "vat_name": "IVA Argentina",
+        "vat_pct": 21.0,
+        "clearance_fee_eur": 25.0,
+        "general_alerts": [
+            "Obbligatorio indicare CUIT/CUIL/DNI del destinatario in fattura.",
+        ],
+        "carriers": {
+            "ups": {"paperless": False, "ddp_allowed": False, "max_kg": 70, "status": "red", "note": "Paperless NON supportato in Sudamerica: allegare 3 copie cartacee firmate."},
+            "dhl": {"paperless": True, "ddp_allowed": False, "max_kg": 70, "status": "yellow", "note": "Consigliate 2 copie cartacee di backup + CUIT/CUIL."},
+            "tnt": {"paperless": False, "ddp_allowed": False, "max_kg": 68, "status": "yellow", "note": "Allegare copie cartacee firmate."},
+        },
+    },
+    "AU": {
+        "country_name": "Australia (AU)",
+        "tax_id_label": "ABN (Australian Business Number)",
+        "tax_id_help": "Identificativo fiscale per aziende australiane. Per privati non è obbligatorio salvo valori elevati.",
+        "de_minimis_eur": 600.0,
+        "vat_name": "GST Australia",
+        "vat_pct": 10.0,
+        "clearance_fee_eur": 20.0,
+        "general_alerts": [
+            "Esenzione standard fino a AUD 1.000 (circa €600). Controlli biosecurity molto severi su legno, alimenti e prodotti di origine animale/vegetale.",
+        ],
+        "carriers": {
+            "dhl": {"paperless": True, "ddp_allowed": True, "max_kg": 70, "status": "green", "note": "PLT attivo."},
+            "tnt": {"paperless": True, "ddp_allowed": True, "max_kg": 68, "status": "green", "note": "ETD attivo."},
+            "ups": {"paperless": True, "ddp_allowed": True, "max_kg": 70, "status": "green", "note": "Paperless attivo."},
+        },
+    },
+    "BR": {
+        "country_name": "Brasile (BR)",
+        "tax_id_label": "CPF (Privati) / CNPJ (Aziende)",
+        "tax_id_help": "OBBLIGATORIO. CPF (11 cifre) è il codice fiscale delle persone fisiche; CNPJ (14 cifre) è la Partita IVA delle aziende. Senza questo codice il pacco resta bloccato in dogana: va chiesto sempre al destinatario prima di spedire.",
+        "de_minimis_eur": 0.0,
+        "vat_name": "ICMS / Imposte Federali",
+        "vat_pct": 18.0,
+        "clearance_fee_eur": 25.0,
+        "general_alerts": [
+            "Obbligatorio indicare CPF/CNPJ del destinatario in fattura e nei dati spedizione.",
+            "Vietata importazione express di beni usati o effetti personali su molti canali.",
+        ],
+        "carriers": {
+            "ups": {"paperless": False, "ddp_allowed": False, "max_kg": 70, "status": "red", "note": "Paperless NON supportato in Sudamerica: allegare 3 copie cartacee firmate. Resa DDP non ammessa."},
+            "dhl": {"paperless": True, "ddp_allowed": False, "max_kg": 70, "status": "yellow", "note": "Richiesto CPF/CNPJ obbligatorio. Consigliate 2 copie cartacee di backup."},
+            "tnt": {"paperless": False, "ddp_allowed": False, "max_kg": 68, "status": "yellow", "note": "Allegare copie cartacee firmate + CPF/CNPJ."},
+        },
+    },
+    "CA": {
+        "country_name": "Canada (CA)",
+        "tax_id_label": "BN (Business Number) / GST",
+        "tax_id_help": "Codice fiscale per aziende importatrici in Canada (rilasciato dalla Canada Revenue Agency). Per privati non richiesto su valori bassi.",
+        "de_minimis_eur": 25.0,
+        "vat_name": "GST / HST Canada",
+        "vat_pct": 5.0,
+        "clearance_fee_eur": 18.0,
+        "general_alerts": [
+            "Soglia De Minimis bassa (~CAD 40 per dazi/tasse standard su corrieri express).",
+        ],
+        "carriers": {
+            "dhl": {"paperless": True, "ddp_allowed": True, "max_kg": 70, "status": "green", "note": "PLT attivo."},
+            "tnt": {"paperless": True, "ddp_allowed": True, "max_kg": 68, "status": "green", "note": "ETD attivo."},
+            "ups": {"paperless": True, "ddp_allowed": True, "max_kg": 70, "status": "green", "note": "Paperless attivo."},
+        },
+    },
+    "CH": {
+        "country_name": "Svizzera (CH)",
+        "tax_id_label": "IDI / Numero IVA CH",
+        "tax_id_help": "Numero di identificazione delle imprese svizzere (formato CHE-123.456.789). Facoltativo per privati, utile per aziende.",
+        "de_minimis_eur": 65.0,
+        "vat_name": "IVA Svizzera (MWST)",
+        "vat_pct": 8.1,
+        "clearance_fee_eur": 22.0,
+        "general_alerts": [
+            "Dazi svizzeri calcolati spesso a peso lordo. IVA locale 8,1%.",
+            "Fino a €6.000 di merce di origine UE basta la dichiarazione in fattura per l'esenzione dazi.",
+        ],
+        "carriers": {
+            "dhl": {"paperless": True, "ddp_allowed": True, "max_kg": 70, "status": "green", "note": "PLT attivo."},
+            "tnt": {"paperless": True, "ddp_allowed": True, "max_kg": 68, "status": "green", "note": "ETD attivo."},
+            "ups": {"paperless": True, "ddp_allowed": True, "max_kg": 70, "status": "green", "note": "Paperless attivo."},
+            "brt": {"paperless": False, "ddp_allowed": False, "max_kg": 31.5, "status": "yellow", "note": "Richiesta documentazione doganale completa."},
+        },
+    },
+    "CL": {
+        "country_name": "Cile (CL)",
+        "tax_id_label": "RUT (Rol Único Tributario)",
+        "tax_id_help": "Codice fiscale cileno (aziende e privati). Obbligatorio per lo sdoganamento: va richiesto al destinatario.",
+        "de_minimis_eur": 35.0,
+        "vat_name": "IVA Cile",
+        "vat_pct": 19.0,
+        "clearance_fee_eur": 22.0,
+        "general_alerts": ["Obbligatorio indicare RUT del destinatario in fattura."],
+        "carriers": {
+            "ups": {"paperless": False, "ddp_allowed": False, "max_kg": 70, "status": "red", "note": "Paperless NON supportato in Sudamerica: allegare 3 copie cartacee firmate."},
+            "dhl": {"paperless": True, "ddp_allowed": False, "max_kg": 70, "status": "yellow", "note": "Indicare RUT obbligatorio."},
+            "tnt": {"paperless": False, "ddp_allowed": False, "max_kg": 68, "status": "yellow", "note": "Allegare copie cartacee firmate."},
+        },
+    },
+    "CN": {
+        "country_name": "Cina (CN)",
+        "tax_id_label": "USCI / CR Code Importatore",
+        "tax_id_help": "USCI (18 caratteri) è il codice unificato delle aziende cinesi; CR Code è il codice di registrazione doganale. Si richiedono all'importatore cinese.",
+        "de_minimis_eur": 0.0,
+        "vat_name": "Import VAT Cina",
+        "vat_pct": 13.0,
+        "clearance_fee_eur": 25.0,
+        "general_alerts": [
+            "Richiesto codice CR/USCI dell'importatore e HS Code a 8-10 cifre.",
+        ],
+        "carriers": {
+            "dhl": {"paperless": True, "ddp_allowed": True, "max_kg": 70, "status": "yellow", "note": "PLT attivo. Obbligatoria descrizione tecnica precisa in inglese."},
+            "tnt": {"paperless": True, "ddp_allowed": True, "max_kg": 68, "status": "yellow", "note": "ETD attivo. Allegare scheda tecnica se elettronica."},
+            "ups": {"paperless": True, "ddp_allowed": True, "max_kg": 70, "status": "yellow", "note": "Paperless attivo con fattura dettagliata."},
+        },
+    },
+    "CO": {
+        "country_name": "Colombia (CO)",
+        "tax_id_label": "NIT (Aziende) / Cédula (Privati)",
+        "tax_id_help": "Identificativo fiscale colombiano obbligatorio in fattura. Va richiesto al destinatario.",
+        "de_minimis_eur": 180.0,
+        "vat_name": "IVA Colombia",
+        "vat_pct": 19.0,
+        "clearance_fee_eur": 22.0,
+        "general_alerts": ["Obbligatorio NIT o Cédula del destinatario."],
+        "carriers": {
+            "ups": {"paperless": False, "ddp_allowed": False, "max_kg": 70, "status": "red", "note": "Paperless NON supportato in Sudamerica: allegare 3 copie cartacee firmate."},
+            "dhl": {"paperless": True, "ddp_allowed": False, "max_kg": 70, "status": "yellow", "note": "Consigliate 2 copie cartacee di backup."},
         },
     },
     "GB": {
-        "country_name": "Regno Unito (UK)",
+        "country_name": "Regno Unito (GB)",
         "tax_id_label": "UK VAT / EORI GB",
-        "tax_id_help": "Richiesto per sdoganamento B2B e per vendite e-commerce sotto £135.",
+        "tax_id_help": "Richiesto per sdoganamento B2B (inizia con GB seguito da 9 o 12 cifre). Va richiesto all'azienda destinataria inglese.",
         "de_minimis_eur": 155.0,
         "vat_name": "UK VAT",
         "vat_pct": 20.0,
@@ -96,64 +220,25 @@ COUNTRY_CARRIER_RULES: Dict[str, Dict[str, Any]] = {
             "brt": {"paperless": False, "ddp_allowed": False, "max_kg": 31.5, "status": "yellow", "note": "DPD/BRT richiede dati doganali completi e max 31,5 kg per collo."},
         },
     },
-    "CH": {
-        "country_name": "Svizzera",
-        "tax_id_label": "IDI / Numero IVA CH",
-        "tax_id_help": "Facoltativo per privati, consigliato per aziende svizzere.",
-        "de_minimis_eur": 65.0,
-        "vat_name": "IVA Svizzera (MWST)",
-        "vat_pct": 8.1,
-        "clearance_fee_eur": 22.0,
-        "general_alerts": [
-            "Dazi svizzeri calcolati spesso a peso lordo (tariffa svizzera). IVA locale 8,1%.",
-            "Fino a €6.000 di merce di origine UE basta la dichiarazione in fattura per l'esenzione dazi.",
-        ],
+    "HK": {
+        "country_name": "Hong Kong (HK)",
+        "tax_id_label": "Non obbligatorio (BR Number opzionale)",
+        "tax_id_help": "Porto franco: generalmente non serve codice fiscale per spedizioni standard.",
+        "de_minimis_eur": 999999.0,
+        "vat_name": "Nessuna IVA / GST",
+        "vat_pct": 0.0,
+        "clearance_fee_eur": 0.0,
+        "general_alerts": ["Porto franco: nessun dazio o IVA sulla quasi totalità delle merci commerciali."],
         "carriers": {
             "dhl": {"paperless": True, "ddp_allowed": True, "max_kg": 70, "status": "green", "note": "PLT attivo."},
             "tnt": {"paperless": True, "ddp_allowed": True, "max_kg": 68, "status": "green", "note": "ETD attivo."},
             "ups": {"paperless": True, "ddp_allowed": True, "max_kg": 70, "status": "green", "note": "Paperless attivo."},
-            "brt": {"paperless": False, "ddp_allowed": False, "max_kg": 31.5, "status": "yellow", "note": "Richiesta documentazione doganale completa."},
-        },
-    },
-    "BR": {
-        "country_name": "Brasile",
-        "tax_id_label": "CPF (Privati) / CNPJ (Aziende)",
-        "tax_id_help": "OBBLIGATORIO. Senza CPF o CNPJ del destinatario la spedizione resta bloccata in dogana.",
-        "de_minimis_eur": 0.0,
-        "vat_name": "ICMS / Imposte Federali",
-        "vat_pct": 18.0,
-        "clearance_fee_eur": 25.0,
-        "general_alerts": [
-            "Obbligatorio indicare CPF/CNPJ del destinatario in fattura e nei dati spedizione.",
-            "Vietata importazione express di beni usati o effetti personali su molti canali.",
-        ],
-        "carriers": {
-            "ups": {"paperless": False, "ddp_allowed": False, "max_kg": 70, "status": "red", "note": "Paperless NON supportato in Sudamerica: allegare 3 copie cartacee firmate. Resa DDP non ammessa."},
-            "dhl": {"paperless": True, "ddp_allowed": False, "max_kg": 70, "status": "yellow", "note": "Richiesto CPF/CNPJ obbligatorio. Consigliate 2 copie cartacee di backup."},
-            "tnt": {"paperless": False, "ddp_allowed": False, "max_kg": 68, "status": "yellow", "note": "Verificare supporto ETD; consigliato allegare copie cartacee firmate + CPF/CNPJ."},
-        },
-    },
-    "CN": {
-        "country_name": "Cina",
-        "tax_id_label": "USCI / CR Code Importatore",
-        "tax_id_help": "Codice doganale obbligatorio per aziende importatrici in Cina.",
-        "de_minimis_eur": 0.0,
-        "vat_name": "Import VAT Cina",
-        "vat_pct": 13.0,
-        "clearance_fee_eur": 25.0,
-        "general_alerts": [
-            "Richiesto codice CR/USCI dell'importatore e HS Code a 8-10 cifre.",
-        ],
-        "carriers": {
-            "dhl": {"paperless": True, "ddp_allowed": True, "max_kg": 70, "status": "yellow", "note": "PLT attivo. Obbligatoria descrizione tecnica precisa in inglese."},
-            "tnt": {"paperless": True, "ddp_allowed": True, "max_kg": 68, "status": "yellow", "note": "ETD attivo. Allegare scheda tecnica se elettronica."},
-            "ups": {"paperless": True, "ddp_allowed": True, "max_kg": 70, "status": "yellow", "note": "Paperless attivo con fattura dettagliata."},
         },
     },
     "IN": {
-        "country_name": "India",
-        "tax_id_label": "IEC / GSTIN (Aziende) / KYC",
-        "tax_id_help": "Il destinatario deve completare la procedura KYC con il corriere prima dello sdoganamento.",
+        "country_name": "India (IN)",
+        "tax_id_label": "IEC / GSTIN (Aziende) + KYC",
+        "tax_id_help": "IEC (Importer Exporter Code) e GSTIN vanno richiesti all'azienda indiana. Il destinatario deve anche completare la procedura KYC (documento identità + procura) direttamente sul portale del corriere prima dello sdoganamento.",
         "de_minimis_eur": 0.0,
         "vat_name": "IGST India",
         "vat_pct": 18.0,
@@ -165,6 +250,161 @@ COUNTRY_CARRIER_RULES: Dict[str, Dict[str, Any]] = {
             "dhl": {"paperless": True, "ddp_allowed": False, "max_kg": 70, "status": "yellow", "note": "KYC obbligatorio del destinatario."},
             "tnt": {"paperless": True, "ddp_allowed": False, "max_kg": 68, "status": "yellow", "note": "KYC obbligatorio del destinatario."},
             "ups": {"paperless": True, "ddp_allowed": False, "max_kg": 70, "status": "yellow", "note": "KYC obbligatorio del destinatario."},
+        },
+    },
+    "JP": {
+        "country_name": "Giappone (JP)",
+        "tax_id_label": "Corporate Number (opzionale)",
+        "tax_id_help": "Per import B2B può essere richiesto il codice importatore giapponese; normalmente basta telefono ed email del destinatario.",
+        "de_minimis_eur": 60.0,
+        "vat_name": "Consumption Tax JP",
+        "vat_pct": 10.0,
+        "clearance_fee_eur": 18.0,
+        "general_alerts": ["Consigliato indicare la composizione esatta per tessili e calzature."],
+        "carriers": {
+            "dhl": {"paperless": True, "ddp_allowed": True, "max_kg": 70, "status": "green", "note": "PLT attivo."},
+            "tnt": {"paperless": True, "ddp_allowed": True, "max_kg": 68, "status": "green", "note": "ETD attivo."},
+            "ups": {"paperless": True, "ddp_allowed": True, "max_kg": 70, "status": "green", "note": "Paperless attivo."},
+        },
+    },
+    "KR": {
+        "country_name": "Corea del Sud (KR)",
+        "tax_id_label": "PCCC (Privati) / BRN (Aziende)",
+        "tax_id_help": "Il PCCC (Personal Customs Clearance Code, formato P + 12 cifre) è obbligatorio per i privati in Corea del Sud: va chiesto al destinatario.",
+        "de_minimis_eur": 135.0,
+        "vat_name": "VAT Corea del Sud",
+        "vat_pct": 10.0,
+        "clearance_fee_eur": 18.0,
+        "general_alerts": ["Obbligatorio PCCC per destinazioni private (B2C)."],
+        "carriers": {
+            "dhl": {"paperless": True, "ddp_allowed": True, "max_kg": 70, "status": "green", "note": "PLT attivo."},
+            "tnt": {"paperless": True, "ddp_allowed": True, "max_kg": 68, "status": "green", "note": "ETD attivo."},
+            "ups": {"paperless": True, "ddp_allowed": True, "max_kg": 70, "status": "green", "note": "Paperless attivo."},
+        },
+    },
+    "MX": {
+        "country_name": "Messico (MX)",
+        "tax_id_label": "RFC (Registro Federal de Contribuyentes)",
+        "tax_id_help": "Codice fiscale messicano (12-13 caratteri). Obbligatorio per sdoganamento commerciale: si richiede al destinatario.",
+        "de_minimis_eur": 45.0,
+        "vat_name": "IVA Messico",
+        "vat_pct": 16.0,
+        "clearance_fee_eur": 20.0,
+        "general_alerts": ["Indicare sempre RFC del destinatario in fattura."],
+        "carriers": {
+            "dhl": {"paperless": True, "ddp_allowed": True, "max_kg": 70, "status": "yellow", "note": "Indicare RFC obbligatorio."},
+            "tnt": {"paperless": True, "ddp_allowed": True, "max_kg": 68, "status": "yellow", "note": "Indicare RFC obbligatorio."},
+            "ups": {"paperless": True, "ddp_allowed": True, "max_kg": 70, "status": "yellow", "note": "Indicare RFC obbligatorio."},
+        },
+    },
+    "NO": {
+        "country_name": "Norvegia (NO)",
+        "tax_id_label": "Organisasjonsnummer / VOEC",
+        "tax_id_help": "Per aziende norvegesi serve il numero organizzazione (9 cifre). Per e-commerce sotto 3.000 NOK esiste il regime VOEC.",
+        "de_minimis_eur": 0.0,
+        "vat_name": "MVA Norvegia",
+        "vat_pct": 25.0,
+        "clearance_fee_eur": 20.0,
+        "general_alerts": ["IVA norvegese 25%. Consigliata dichiarazione di origine preferenziale UE in fattura."],
+        "carriers": {
+            "dhl": {"paperless": True, "ddp_allowed": True, "max_kg": 70, "status": "green", "note": "PLT attivo."},
+            "tnt": {"paperless": True, "ddp_allowed": True, "max_kg": 68, "status": "green", "note": "ETD attivo."},
+            "ups": {"paperless": True, "ddp_allowed": True, "max_kg": 70, "status": "green", "note": "Paperless attivo."},
+        },
+    },
+    "PE": {
+        "country_name": "Perù (PE)",
+        "tax_id_label": "RUC (Aziende) / DNI (Privati)",
+        "tax_id_help": "Codice fiscale peruviano obbligatorio in fattura. Va richiesto al destinatario.",
+        "de_minimis_eur": 180.0,
+        "vat_name": "IGV Perù",
+        "vat_pct": 18.0,
+        "clearance_fee_eur": 22.0,
+        "general_alerts": ["Obbligatorio RUC o DNI del destinatario."],
+        "carriers": {
+            "ups": {"paperless": False, "ddp_allowed": False, "max_kg": 70, "status": "red", "note": "Paperless NON supportato in Sudamerica: allegare 3 copie cartacee firmate."},
+            "dhl": {"paperless": True, "ddp_allowed": False, "max_kg": 70, "status": "yellow", "note": "Consigliate copie cartacee di backup."},
+        },
+    },
+    "SA": {
+        "country_name": "Arabia Saudita (SA)",
+        "tax_id_label": "CR Number / VAT Number / National ID",
+        "tax_id_help": "Per aziende serve il CR Number (Commercial Registration); per privati il National ID o Iqama. Va richiesto al destinatario.",
+        "de_minimis_eur": 0.0,
+        "vat_name": "VAT Arabia Saudita",
+        "vat_pct": 15.0,
+        "clearance_fee_eur": 22.0,
+        "general_alerts": ["Per molte categorie merceologiche è richiesta registrazione SABER/SASO dell'importatore."],
+        "carriers": {
+            "dhl": {"paperless": True, "ddp_allowed": False, "max_kg": 70, "status": "yellow", "note": "Verificare certificazione SABER se merce regolamentata."},
+            "tnt": {"paperless": True, "ddp_allowed": False, "max_kg": 68, "status": "yellow", "note": "Verificare certificazione SABER se merce regolamentata."},
+            "ups": {"paperless": True, "ddp_allowed": False, "max_kg": 70, "status": "yellow", "note": "Indicare CR/National ID."},
+        },
+    },
+    "SG": {
+        "country_name": "Singapore (SG)",
+        "tax_id_label": "UEN (Unique Entity Number)",
+        "tax_id_help": "Identificativo unico delle aziende registrate a Singapore. Consigliato per spedizioni B2B.",
+        "de_minimis_eur": 0.0,
+        "vat_name": "GST Singapore",
+        "vat_pct": 9.0,
+        "clearance_fee_eur": 15.0,
+        "general_alerts": ["GST locale 9% applicata su importazioni."],
+        "carriers": {
+            "dhl": {"paperless": True, "ddp_allowed": True, "max_kg": 70, "status": "green", "note": "PLT attivo."},
+            "tnt": {"paperless": True, "ddp_allowed": True, "max_kg": 68, "status": "green", "note": "ETD attivo."},
+            "ups": {"paperless": True, "ddp_allowed": True, "max_kg": 70, "status": "green", "note": "Paperless attivo."},
+        },
+    },
+    "TR": {
+        "country_name": "Turchia (TR)",
+        "tax_id_label": "VKN (Aziende) / TCKN (Privati)",
+        "tax_id_help": "Codice fiscale turco obbligatorio per lo sdoganamento. Va richiesto al destinatario.",
+        "de_minimis_eur": 30.0,
+        "vat_name": "KDV Turchia",
+        "vat_pct": 20.0,
+        "clearance_fee_eur": 22.0,
+        "general_alerts": [
+            "Per beneficiare dell'esenzione dazi tra UE e Turchia su merci industriali serve spesso il certificato A.TR. vidimato dalla Dogana.",
+        ],
+        "carriers": {
+            "dhl": {"paperless": True, "ddp_allowed": False, "max_kg": 70, "status": "yellow", "note": "Indicare VKN/TCKN obbligatorio."},
+            "tnt": {"paperless": True, "ddp_allowed": False, "max_kg": 68, "status": "yellow", "note": "Indicare VKN/TCKN obbligatorio."},
+            "ups": {"paperless": True, "ddp_allowed": False, "max_kg": 70, "status": "yellow", "note": "Indicare VKN/TCKN obbligatorio."},
+        },
+    },
+    "US": {
+        "country_name": "Stati Uniti (US)",
+        "tax_id_label": "EIN (Aziende) / SSN (Privati)",
+        "tax_id_help": "EIN (Employer Identification Number) è il codice fiscale delle aziende USA (formato XX-XXXXXXX); SSN è per i privati. È obbligatorio per valori > $2.500 o merci regolamentate FDA/FCC: si richiede al destinatario.",
+        "de_minimis_eur": 750.0,
+        "vat_name": "Sales Tax / MPF",
+        "vat_pct": 0.0,
+        "clearance_fee_eur": 18.0,
+        "general_alerts": [
+            "Esenzione De Minimis fino a $800 per spedizioni standard (esclusi alimentari, cosmetici, dispositivi medici soggetti a FDA).",
+            "Obbligatoria descrizione merce dettagliata + HS Code almeno a 6 cifre.",
+        ],
+        "carriers": {
+            "dhl": {"paperless": True, "ddp_allowed": True, "max_kg": 70, "status": "green", "note": "PLT attivo. FDA/Prior Notice richiesto per alimentari e cosmetici."},
+            "tnt": {"paperless": True, "ddp_allowed": True, "max_kg": 68, "status": "green", "note": "ETD attivo. Verificare requisiti FDA/FCC se elettronica o food."},
+            "ups": {"paperless": True, "ddp_allowed": True, "max_kg": 70, "status": "green", "note": "Paperless Invoice attivo. No caselle postali (PO Box)."},
+            "poste": {"paperless": False, "ddp_allowed": False, "max_kg": 30, "status": "yellow", "note": "Allegare copie cartacee fattura proforma/commerciale."},
+        },
+    },
+    "ZA": {
+        "country_name": "Sudafrica (ZA)",
+        "tax_id_label": "Importer Code / VAT Number",
+        "tax_id_help": "Codice importatore rilasciato da SARS (South African Revenue Service). Va richiesto al destinatario.",
+        "de_minimis_eur": 25.0,
+        "vat_name": "VAT Sudafrica",
+        "vat_pct": 15.0,
+        "clearance_fee_eur": 22.0,
+        "general_alerts": ["Consigliato indicare il codice importatore in fattura per spedizioni B2B."],
+        "carriers": {
+            "dhl": {"paperless": True, "ddp_allowed": True, "max_kg": 70, "status": "green", "note": "PLT attivo."},
+            "tnt": {"paperless": True, "ddp_allowed": True, "max_kg": 68, "status": "green", "note": "ETD attivo."},
+            "ups": {"paperless": True, "ddp_allowed": True, "max_kg": 70, "status": "green", "note": "Paperless attivo."},
         },
     },
 }
@@ -179,7 +419,7 @@ async def get_country_carrier_rules(country_code: str, user=Depends(require_appr
         rule = {
             "country_name": cc,
             "tax_id_label": "Tax ID / Partita IVA Destinatario",
-            "tax_id_help": "Consigliato per accelerare lo sdoganamento nel Paese di destinazione.",
+            "tax_id_help": "Codice fiscale o Partita IVA locale del destinatario. Consigliato per accelerare lo sdoganamento: va richiesto al cliente estero.",
             "de_minimis_eur": 50.0,
             "vat_name": "IVA / Imposta Locale Import",
             "vat_pct": 15.0,
@@ -196,8 +436,14 @@ async def get_country_carrier_rules(country_code: str, user=Depends(require_appr
     return {
         "country_code": cc,
         **rule,
-        "official_alert_links": CARRIER_ALERT_LINKS,
     }
+
+
+@customs_router.get("/alerts")
+async def list_carrier_alerts(user=Depends(require_approved)):
+    await _ensure_customs_tools_enabled(user)
+    docs = await db.carrier_alerts.find({"active": {"$ne": False}}, {"_id": 0}).sort("created_at", -1).limit(50).to_list(50)
+    return docs
 
 
 # =========================================================================
@@ -300,7 +546,9 @@ async def standalone_validate_address(inp: StandaloneValidateAddressInput, user=
             "province": (addr.province or "").upper(),
             "country": cc,
         },
-        "messages": res_osm.get("messages") or ["Verifica stradario completata."],
+        "messages": res_osm.get("messages") or [
+            "Verifica stradario completata. La classificazione Residenziale/Commerciale richiede i connettori corriere attivi (Ship Core)."
+        ],
     }
 
 
@@ -343,6 +591,7 @@ async def verify_vat_or_eori(inp: VerifyTaxCodeInput, user=Depends(require_appro
             "vies_linked": vies_valid,
             "company_name": vies_company,
             "address": vies_address,
+            "request_date": now_iso(),
             "note": (
                 "Formato EORI UE conforme."
                 + (" Anagrafica fiscale confermata su VIES UE." if vies_valid else " Verificare attivazione doganale presso l'Agenzia delle Dogane se non già abilitato.")
@@ -375,25 +624,34 @@ async def verify_vat_or_eori(inp: VerifyTaxCodeInput, user=Depends(require_appro
 
 
 # =========================================================================
-# 4. CATALOGO HS CODE & STIMA DAZI / IVA (100% INTERNA, COSTO ZERO)
+# 4. CATALOGO HS CODE AMPLIATO & STIMA DAZI / IVA (100% INTERNA, COSTO ZERO)
 # =========================================================================
 
 HS_CATALOG = [
-    {"hs": "620342", "category": "Abbigliamento", "desc": "Pantaloni e shorts da uomo/bambino in cotone", "duty_pct": 12.0, "keywords": ["abbigliamento", "pantaloni", "cotone", "jeans"]},
-    {"hs": "610910", "category": "Abbigliamento", "desc": "T-shirt e magliette in cotone a maglia", "duty_pct": 12.0, "keywords": ["maglietta", "t-shirt", "polo", "maglieria"]},
-    {"hs": "640399", "category": "Calzature", "desc": "Calzature con suola in gomma/plastica e tomaia in pelle", "duty_pct": 8.0, "keywords": ["scarpe", "calzature", "sneakers", "pelle"], "eudr": True},
-    {"hs": "420221", "category": "Pelletteria", "desc": "Borse a mano e zaini in cuoio/pelle", "duty_pct": 3.7, "keywords": ["borse", "borsa", "zaino", "pelletteria", "pelle"], "eudr": True},
-    {"hs": "847130", "category": "Elettronica / IT", "desc": "Computer portatili, laptop e tablet (< 10 kg)", "duty_pct": 0.0, "keywords": ["computer", "laptop", "tablet", "pc"]},
-    {"hs": "851713", "category": "Elettronica / IT", "desc": "Smartphone e telefoni cellulari", "duty_pct": 0.0, "keywords": ["telefono", "smartphone", "cellulare"]},
-    {"hs": "850440", "category": "Elettronica / Componenti", "desc": "Alimentatori, inverter e convertitori statici", "duty_pct": 2.5, "keywords": ["alimentatore", "caricabatterie", "inverter"]},
-    {"hs": "848180", "category": "Meccanica", "desc": "Rubinetti, valvole e componenti meccanici industriali", "duty_pct": 2.2, "keywords": ["valvola", "rubinetto", "meccanica", "ricambi"]},
-    {"hs": "732690", "category": "Metallurgia", "desc": "Altri lavori in ferro o acciaio", "duty_pct": 2.7, "keywords": ["ferro", "acciaio", "minuteria", "metallo"]},
-    {"hs": "392690", "category": "Materie Plastiche", "desc": "Articoli in materie plastiche", "duty_pct": 6.5, "keywords": ["plastica", "contenitore", "cover"]},
-    {"hs": "330499", "category": "Cosmetica", "desc": "Prodotti di bellezza, creme e skincare", "duty_pct": 0.0, "keywords": ["cosmetici", "crema", "profumo", "skincare"]},
-    {"hs": "220421", "category": "Vini & Bevande", "desc": "Vini di uve fresche in bottiglia <= 2 litri", "duty_pct": 4.5, "keywords": ["vino", "prosecco", "spumante", "bottiglia"]},
-    {"hs": "090121", "category": "Alimentari", "desc": "Caffè torrefatto non decaffeinato", "duty_pct": 7.5, "keywords": ["caffe", "caffè", "espresso", "cialde"], "eudr": True},
-    {"hs": "940360", "category": "Arredamento", "desc": "Mobili in legno e complementi d'arredo", "duty_pct": 0.0, "keywords": ["mobili", "tavolo", "sedia", "legno"], "eudr": True},
-    {"hs": "490199", "category": "Editoria / Stampa", "desc": "Libri, cataloghi e stampati commerciali", "duty_pct": 0.0, "keywords": ["libri", "catalogo", "brochure", "stampa"], "eudr": True},
+    {"hs": "620342", "category": "Abbigliamento", "desc": "Pantaloni e shorts da uomo/bambino in cotone", "duty_pct": 12.0, "keywords": ["abbigliamento", "pantaloni", "cotone", "jeans", "vestiti", "moda"]},
+    {"hs": "610910", "category": "Abbigliamento", "desc": "T-shirt, polo e magliette in cotone a maglia", "duty_pct": 12.0, "keywords": ["maglietta", "t-shirt", "polo", "maglieria", "felpa", "camicia"]},
+    {"hs": "621490", "category": "Accessori Moda", "desc": "Sciarpe, scialli, foulard e mantiglie", "duty_pct": 8.0, "keywords": ["sciarpa", "sciarpe", "foulard", "scialle", "stola", "accessori"]},
+    {"hs": "650500", "category": "Accessori Moda", "desc": "Cappelli, berretti e copricapo", "duty_pct": 2.7, "keywords": ["cappello", "cappelli", "berretto", "cappellino", "copricapo"]},
+    {"hs": "640399", "category": "Calzature", "desc": "Calzature con suola in gomma/plastica e tomaia in pelle", "duty_pct": 8.0, "keywords": ["scarpe", "calzature", "sneakers", "stivali", "pelle"], "eudr": True},
+    {"hs": "420221", "category": "Pelletteria", "desc": "Borse a mano, zaini e portafogli in cuoio/pelle", "duty_pct": 3.7, "keywords": ["borse", "borsa", "zaino", "portafoglio", "pelletteria", "pelle", "cuoio"], "eudr": True},
+    {"hs": "731815", "category": "Ferramenta / Minuteria", "desc": "Viti, bulloni, dadi e rondelle in ferro o acciaio", "duty_pct": 3.7, "keywords": ["bulloni", "bullone", "viti", "vite", "dado", "dadi", "ferramenta", "minuteria", "rondella", "fissaggio"]},
+    {"hs": "732690", "category": "Metallurgia", "desc": "Altri lavori in ferro o acciaio", "duty_pct": 2.7, "keywords": ["ferro", "acciaio", "metallo", "staffa", "carpenteria", "ricambi"]},
+    {"hs": "401693", "category": "Gomma / Guarnizioni", "desc": "Guarnizioni, O-ring e giunti in gomma vulcanizzata", "duty_pct": 2.5, "keywords": ["guarnizione", "guarnizioni", "o-ring", "gomma", "giunto"], "eudr": True},
+    {"hs": "847130", "category": "Elettronica / IT", "desc": "Computer portatili, laptop e tablet (< 10 kg)", "duty_pct": 0.0, "keywords": ["computer", "laptop", "tablet", "pc", "notebook"]},
+    {"hs": "851713", "category": "Elettronica / IT", "desc": "Smartphone e telefoni cellulari", "duty_pct": 0.0, "keywords": ["telefono", "smartphone", "cellulare", "iphone"]},
+    {"hs": "850440", "category": "Elettronica / Componenti", "desc": "Alimentatori, inverter e convertitori statici", "duty_pct": 2.5, "keywords": ["alimentatore", "caricabatterie", "inverter", "trasformatore", "cavo"]},
+    {"hs": "848180", "category": "Meccanica", "desc": "Rubinetti, valvole e componenti meccanici industriali", "duty_pct": 2.2, "keywords": ["valvola", "rubinetto", "meccanica", "ricambi", "pompa", "cuscinetto"]},
+    {"hs": "392690", "category": "Materie Plastiche", "desc": "Articoli in materie plastiche e cover", "duty_pct": 6.5, "keywords": ["plastica", "contenitore", "cover", "custodia", "scatola"]},
+    {"hs": "330499", "category": "Cosmetica", "desc": "Prodotti di bellezza, creme e skincare", "duty_pct": 0.0, "keywords": ["cosmetici", "crema", "profumo", "skincare", "make-up", "shampoo"]},
+    {"hs": "220421", "category": "Vini & Bevande", "desc": "Vini di uve fresche in bottiglia <= 2 litri", "duty_pct": 4.5, "keywords": ["vino", "prosecco", "spumante", "bottiglia", "liquore"]},
+    {"hs": "150920", "category": "Alimentari", "desc": "Olio d'oliva extravergine", "duty_pct": 3.5, "keywords": ["olio", "extravergine", "oliva", "food", "alimentari"]},
+    {"hs": "090121", "category": "Alimentari", "desc": "Caffè torrefatto non decaffeinato", "duty_pct": 7.5, "keywords": ["caffe", "caffè", "espresso", "cialde", "capsule"], "eudr": True},
+    {"hs": "940360", "category": "Arredamento", "desc": "Mobili in legno e complementi d'arredo", "duty_pct": 0.0, "keywords": ["mobili", "tavolo", "sedia", "legno", "armadio", "design"], "eudr": True},
+    {"hs": "691200", "category": "Casa / Ceramica", "desc": "Stoviglie e articoli per la casa in ceramica/porcellana", "duty_pct": 5.0, "keywords": ["ceramica", "porcellana", "piatti", "tazze", "stoviglie"]},
+    {"hs": "701349", "category": "Casa / Vetro", "desc": "Bicchieri, calici e oggetti in vetro per la tavola", "duty_pct": 6.0, "keywords": ["vetro", "bicchieri", "calici", "vaso", "cristallo"]},
+    {"hs": "950300", "category": "Giocattoli", "desc": "Giocattoli, modelli ridotti e giochi da tavolo", "duty_pct": 4.7, "keywords": ["giocattoli", "gioco", "bambini", "puzzle", "lego"]},
+    {"hs": "711319", "category": "Gioielleria", "desc": "Gioielli e minuterie in metalli preziosi / bigiotteria", "duty_pct": 4.0, "keywords": ["gioielli", "anello", "collana", "bracciale", "bigiotteria", "orologio"]},
+    {"hs": "490199", "category": "Editoria / Stampa", "desc": "Libri, cataloghi e stampati commerciali", "duty_pct": 0.0, "keywords": ["libri", "libro", "catalogo", "brochure", "stampa", "rivista"], "eudr": True},
 ]
 
 
@@ -412,7 +670,9 @@ async def search_hs_codes(q: str = "", user=Depends(require_approved)):
         if score > 0:
             scored.append((score, item))
     scored.sort(key=lambda x: -x[0])
-    return {"items": [x[1] for x in scored]}
+    if not scored:
+        return {"items": HS_CATALOG[:8], "fallback": True}
+    return {"items": [x[1] for x in scored], "fallback": False}
 
 
 class DutyEstimateInput(BaseModel):
@@ -465,7 +725,7 @@ async def estimate_customs_duties(inp: DutyEstimateInput, user=Depends(require_a
 
 
 # =========================================================================
-# 5. GENERAZIONE PDF (PROFORMA / COMMERCIAL + EUDR/PID + FIRMA + DUAL USE)
+# 5. GENERAZIONE PDF (PROFORMA / COMMERCIAL + EUDR/PID + FIRMA)
 # =========================================================================
 
 class InvoiceLineItem(BaseModel):
@@ -475,11 +735,9 @@ class InvoiceLineItem(BaseModel):
     quantity: int = 1
     unit_weight_kg: float = 1.0
     unit_value: float = 10.0
-    # Campi opzionali PID (Rimozione De Minimis UE)
     merchant_pid: Optional[str] = ""
     standard_pid: Optional[str] = ""
     non_standard_pid: Optional[str] = ""
-    # Campi opzionali EUDR (Regolamento Deforestazione UE)
     eudr_applicable: bool = False
     eudr_cy_code: Optional[str] = ""
     eudr_dds_ref: Optional[str] = ""
@@ -685,7 +943,6 @@ async def generate_proforma_pdf(inp: ProformaPdfInput, user=Depends(require_appr
 
 def _extract_cde_mrn_fields(text: str) -> Dict[str, Any]:
     clean = re.sub(r"\s+", " ", text or "")
-    # MRN standard UE: 18 caratteri (es. 26ITQ0B1THQ77005B0)
     mrn_match = re.search(r"\b(\d{2}[A-Z]{2}[A-Z0-9]{14})\b", clean.upper())
     awb_match = re.search(r"AWB\s*(?:NR\.?|NO\.?|N\.?)?\s*[:\-]?\s*([A-Z0-9]{8,20})", clean, re.IGNORECASE)
     inv_match = re.search(r"Rif\.?\s*Vs\.?\s*Fattura\s*[:\-]?\s*([A-Z0-9\-\/ ]{3,28})", clean, re.IGNORECASE)
