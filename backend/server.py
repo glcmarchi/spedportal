@@ -3272,6 +3272,9 @@ app.include_router(reseller_router)
 app.include_router(health_router)
 app.include_router(imports_router)
 
+from customs_tools import customs_router
+app.include_router(customs_router)
+
 app.add_middleware(
     CORSMiddleware, allow_credentials=True,
     allow_origins=os.environ.get('CORS_ORIGINS', '*').split(','),
