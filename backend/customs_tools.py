@@ -1,0 +1,749 @@
+from fastapi import APIRouter, HTTPException, Depends, UploadFile, File
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
+from typing import List, Optional, Dict, Any
+import io, re, base64, httpx, uuid
+from datetime import datetime, timezone
+from reportlab.lib.pagesizes import A4
+from reportlab.pdfgen import canvas
+from reportlab.lib.units import mm
+from reportlab.lib import colors as rl_colors
+from reportlab.lib.utils import ImageReader
+
+from server import (
+    db,
+    require_approved,
+    Address,
+    _resolve_tenant_carrier_options,
+    _validate_generic_address_osm,
+    DEMO_MODE,
+    now_iso,
+)
+from carriers.base import get_provider
+
+customs_router = APIRouter(prefix="/api/customs-tools", tags=["customs_tools"])
+
+
+async def _ensure_customs_tools_enabled(user: dict):
+    if user.get("role") == "super_admin":
+        return
+    rid = user.get("reseller_id")
+    if not rid:
+        return
+    res = await db.resellers.find_one({"id": rid}, {"_id": 0, "packages": 1, "features": 1})
+    if not res:
+        return
+    pkgs = res.get("packages")
+    if isinstance(pkgs, dict) and not pkgs.get("customs_tools", False):
+        raise HTTPException(
+            403,
+            "Il pacchetto 'Trade & Dogana Tools' non è attivo su questo account. Attivalo da Il Mio Abbonamento.",
+        )
+    feats = res.get("features") or {}
+    if feats.get("customs_tools") is False and not (isinstance(pkgs, dict) and pkgs.get("customs_tools")):
+        raise HTTPException(403, "Funzionalità 'Trade & Dogana Tools' non abilitata.")
+
+
+# =========================================================================
+# 1. CONTROLLORE CORRIERI, REGOLE DESTINAZIONE & SERVICE ALERTS
+# =========================================================================
+
+CARRIER_ALERT_LINKS = {
+    "dhl": "https://www.dhl.com/it-it/home/avvisi-di-servizio.html",
+    "ups": "https://www.ups.com/it/it/service-alerts.page",
+    "tnt": "https://www.fedex.com/it-it/service-alerts.html",
+    "brt": "https://www.brt.it/it/info-servizio/",
+    "gls": "https://gls-group.com/IT/it/news/",
+    "poste": "https://www.poste.it/",
+}
+
+COUNTRY_CARRIER_RULES: Dict[str, Dict[str, Any]] = {
+    "US": {
+        "country_name": "Stati Uniti (USA)",
+        "tax_id_label": "EIN (Aziende) / SSN (Privati)",
+        "tax_id_help": "Obbligatorio per valori > $2.500 o merci regolamentate FDA/FCC.",
+        "de_minimis_eur": 750.0,
+        "vat_name": "Sales Tax / MPF",
+        "vat_pct": 0.0,
+        "clearance_fee_eur": 18.0,
+        "general_alerts": [
+            "Esenzione De Minimis fino a $800 per spedizioni standard (esclusi alimentari, cosmetici, dispositivi medici soggetti a FDA).",
+            "Obbligatoria descrizione merce dettagliata + HS Code almeno a 6 cifre.",
+        ],
+        "carriers": {
+            "dhl": {"paperless": True, "ddp_allowed": True, "max_kg": 70, "status": "green", "note": "PLT attivo. FDA/Prior Notice richiesto per alimentari e cosmetici."},
+            "tnt": {"paperless": True, "ddp_allowed": True, "max_kg": 68, "status": "green", "note": "ETD attivo. Verificare requisiti FDA/FCC se elettronica o food."},
+            "ups": {"paperless": True, "ddp_allowed": True, "max_kg": 70, "status": "green", "note": "Paperless Invoice attivo. No caselle postali (PO Box)."},
+            "poste": {"paperless": False, "ddp_allowed": False, "max_kg": 30, "status": "yellow", "note": "Allegare copie cartacee fattura proforma/commerciale."},
+        },
+    },
+    "GB": {
+        "country_name": "Regno Unito (UK)",
+        "tax_id_label": "UK VAT / EORI GB",
+        "tax_id_help": "Richiesto per sdoganamento B2B e per vendite e-commerce sotto £135.",
+        "de_minimis_eur": 155.0,
+        "vat_name": "UK VAT",
+        "vat_pct": 20.0,
+        "clearance_fee_eur": 16.0,
+        "general_alerts": [
+            "Sotto £135 la UK VAT va gestita dal venditore (registrazione UK VAT). Oltre £135 dazi e IVA 20% in dogana.",
+            "Consigliata dichiarazione di origine preferenziale UE in fattura (fino a €6.000 per dazio zero su merce di origine UE).",
+        ],
+        "carriers": {
+            "dhl": {"paperless": True, "ddp_allowed": True, "max_kg": 70, "status": "green", "note": "PLT attivo. Inserire EORI mittente e importatore."},
+            "tnt": {"paperless": True, "ddp_allowed": True, "max_kg": 68, "status": "green", "note": "ETD attivo."},
+            "ups": {"paperless": True, "ddp_allowed": True, "max_kg": 70, "status": "green", "note": "Paperless attivo."},
+            "brt": {"paperless": False, "ddp_allowed": False, "max_kg": 31.5, "status": "yellow", "note": "DPD/BRT richiede dati doganali completi e max 31,5 kg per collo."},
+        },
+    },
+    "CH": {
+        "country_name": "Svizzera",
+        "tax_id_label": "IDI / Numero IVA CH",
+        "tax_id_help": "Facoltativo per privati, consigliato per aziende svizzere.",
+        "de_minimis_eur": 65.0,
+        "vat_name": "IVA Svizzera (MWST)",
+        "vat_pct": 8.1,
+        "clearance_fee_eur": 22.0,
+        "general_alerts": [
+            "Dazi svizzeri calcolati spesso a peso lordo (tariffa svizzera). IVA locale 8,1%.",
+            "Fino a €6.000 di merce di origine UE basta la dichiarazione in fattura per l'esenzione dazi.",
+        ],
+        "carriers": {
+            "dhl": {"paperless": True, "ddp_allowed": True, "max_kg": 70, "status": "green", "note": "PLT attivo."},
+            "tnt": {"paperless": True, "ddp_allowed": True, "max_kg": 68, "status": "green", "note": "ETD attivo."},
+            "ups": {"paperless": True, "ddp_allowed": True, "max_kg": 70, "status": "green", "note": "Paperless attivo."},
+            "brt": {"paperless": False, "ddp_allowed": False, "max_kg": 31.5, "status": "yellow", "note": "Richiesta documentazione doganale completa."},
+        },
+    },
+    "BR": {
+        "country_name": "Brasile",
+        "tax_id_label": "CPF (Privati) / CNPJ (Aziende)",
+        "tax_id_help": "OBBLIGATORIO. Senza CPF o CNPJ del destinatario la spedizione resta bloccata in dogana.",
+        "de_minimis_eur": 0.0,
+        "vat_name": "ICMS / Imposte Federali",
+        "vat_pct": 18.0,
+        "clearance_fee_eur": 25.0,
+        "general_alerts": [
+            "Obbligatorio indicare CPF/CNPJ del destinatario in fattura e nei dati spedizione.",
+            "Vietata importazione express di beni usati o effetti personali su molti canali.",
+        ],
+        "carriers": {
+            "ups": {"paperless": False, "ddp_allowed": False, "max_kg": 70, "status": "red", "note": "Paperless NON supportato in Sudamerica: allegare 3 copie cartacee firmate. Resa DDP non ammessa."},
+            "dhl": {"paperless": True, "ddp_allowed": False, "max_kg": 70, "status": "yellow", "note": "Richiesto CPF/CNPJ obbligatorio. Consigliate 2 copie cartacee di backup."},
+            "tnt": {"paperless": False, "ddp_allowed": False, "max_kg": 68, "status": "yellow", "note": "Verificare supporto ETD; consigliato allegare copie cartacee firmate + CPF/CNPJ."},
+        },
+    },
+    "CN": {
+        "country_name": "Cina",
+        "tax_id_label": "USCI / CR Code Importatore",
+        "tax_id_help": "Codice doganale obbligatorio per aziende importatrici in Cina.",
+        "de_minimis_eur": 0.0,
+        "vat_name": "Import VAT Cina",
+        "vat_pct": 13.0,
+        "clearance_fee_eur": 25.0,
+        "general_alerts": [
+            "Richiesto codice CR/USCI dell'importatore e HS Code a 8-10 cifre.",
+        ],
+        "carriers": {
+            "dhl": {"paperless": True, "ddp_allowed": True, "max_kg": 70, "status": "yellow", "note": "PLT attivo. Obbligatoria descrizione tecnica precisa in inglese."},
+            "tnt": {"paperless": True, "ddp_allowed": True, "max_kg": 68, "status": "yellow", "note": "ETD attivo. Allegare scheda tecnica se elettronica."},
+            "ups": {"paperless": True, "ddp_allowed": True, "max_kg": 70, "status": "yellow", "note": "Paperless attivo con fattura dettagliata."},
+        },
+    },
+    "IN": {
+        "country_name": "India",
+        "tax_id_label": "IEC / GSTIN (Aziende) / KYC",
+        "tax_id_help": "Il destinatario deve completare la procedura KYC con il corriere prima dello sdoganamento.",
+        "de_minimis_eur": 0.0,
+        "vat_name": "IGST India",
+        "vat_pct": 18.0,
+        "clearance_fee_eur": 22.0,
+        "general_alerts": [
+            "Procedura KYC (Know Your Customer) obbligatoria per il destinatario prima dell'arrivo in dogana.",
+        ],
+        "carriers": {
+            "dhl": {"paperless": True, "ddp_allowed": False, "max_kg": 70, "status": "yellow", "note": "KYC obbligatorio del destinatario."},
+            "tnt": {"paperless": True, "ddp_allowed": False, "max_kg": 68, "status": "yellow", "note": "KYC obbligatorio del destinatario."},
+            "ups": {"paperless": True, "ddp_allowed": False, "max_kg": 70, "status": "yellow", "note": "KYC obbligatorio del destinatario."},
+        },
+    },
+}
+
+
+@customs_router.get("/country-rules/{country_code}")
+async def get_country_carrier_rules(country_code: str, user=Depends(require_approved)):
+    await _ensure_customs_tools_enabled(user)
+    cc = (country_code or "US").strip().upper()
+    rule = COUNTRY_CARRIER_RULES.get(cc)
+    if not rule:
+        rule = {
+            "country_name": cc,
+            "tax_id_label": "Tax ID / Partita IVA Destinatario",
+            "tax_id_help": "Consigliato per accelerare lo sdoganamento nel Paese di destinazione.",
+            "de_minimis_eur": 50.0,
+            "vat_name": "IVA / Imposta Locale Import",
+            "vat_pct": 15.0,
+            "clearance_fee_eur": 20.0,
+            "general_alerts": [
+                "Verifica eventuali restrizioni locali e allega sempre Fattura Proforma/Commerciale con HS Code e Paese d'origine.",
+            ],
+            "carriers": {
+                "dhl": {"paperless": True, "ddp_allowed": True, "max_kg": 70, "status": "green", "note": "Verificare copertura PLT locale."},
+                "tnt": {"paperless": True, "ddp_allowed": True, "max_kg": 68, "status": "green", "note": "Verificare copertura ETD locale."},
+                "ups": {"paperless": False, "ddp_allowed": True, "max_kg": 70, "status": "yellow", "note": "Consigliate copie cartacee di backup se area remota."},
+            },
+        }
+    return {
+        "country_code": cc,
+        **rule,
+        "official_alert_links": CARRIER_ALERT_LINKS,
+    }
+
+
+# =========================================================================
+# 2. VALIDAZIONE INDIRIZZI STANDALONE
+# =========================================================================
+
+class StandaloneValidateAddressInput(BaseModel):
+    address: Address
+    carrier_id: Optional[str] = "auto"
+
+
+@customs_router.post("/validate-address")
+async def standalone_validate_address(inp: StandaloneValidateAddressInput, user=Depends(require_approved)):
+    await _ensure_customs_tools_enabled(user)
+    addr = inp.address
+    cc = (addr.country or "IT").strip().upper()
+
+    if DEMO_MODE:
+        has_num = bool(re.search(r"\d+", addr.address or ""))
+        is_res = "via" in (addr.address or "").lower()
+        return {
+            "source": "demo",
+            "resolved": has_num and len((addr.postal_code or "").strip()) >= 4,
+            "classification": "RESIDENTIAL" if is_res else "BUSINESS",
+            "is_residential": is_res,
+            "normalized": {
+                "address": addr.address,
+                "postal_code": addr.postal_code,
+                "city": addr.city,
+                "province": (addr.province or "").upper(),
+                "country": cc,
+            },
+            "messages": [] if has_num else ["Numero civico mancante o non rilevato nell'indirizzo."],
+        }
+
+    zone_macro = "NAZ" if cc == "IT" else "WORLD"
+    route_key = "domestic" if cc == "IT" else "world_export"
+    opts = await _resolve_tenant_carrier_options(user, zone_macro, route_key)
+    preferred = (inp.carrier_id or "auto").lower()
+    candidates = [preferred] if preferred != "auto" else (["gls", "tnt", "ups", "osm"] if cc == "IT" else ["tnt", "ups", "osm"])
+
+    for cid in candidates:
+        if cid == "osm":
+            res_osm = await _validate_generic_address_osm(addr)
+            if res_osm.get("supported"):
+                return {
+                    "source": "OpenStreetMap / Stradario",
+                    "resolved": bool(res_osm.get("resolved")),
+                    "classification": res_osm.get("classification", "UNKNOWN"),
+                    "is_residential": bool(res_osm.get("is_residential")),
+                    "normalized": {
+                        "address": addr.address,
+                        "postal_code": addr.postal_code,
+                        "city": addr.city,
+                        "province": (addr.province or "").upper(),
+                        "country": cc,
+                    },
+                    "messages": res_osm.get("messages") or [],
+                }
+            continue
+        if cid not in opts:
+            continue
+        provider = get_provider(cid)
+        if not provider or not provider.is_configured():
+            continue
+        try:
+            if cid == "gls":
+                gls_vals = (opts.get("gls") or {}).get("carrier_values") or {}
+                v_res = await provider.validate_address(addr.model_dump(), carrier_values=gls_vals)
+            else:
+                v_res = await provider.validate_address(addr.model_dump())
+            if v_res.get("supported"):
+                return {
+                    "source": provider.carrier_name,
+                    "resolved": bool(v_res.get("resolved")),
+                    "classification": v_res.get("classification", "UNKNOWN"),
+                    "is_residential": bool(v_res.get("is_residential")),
+                    "normalized": v_res.get("normalized") or {
+                        "address": addr.address,
+                        "postal_code": addr.postal_code,
+                        "city": addr.city,
+                        "province": (addr.province or "").upper(),
+                        "country": cc,
+                    },
+                    "messages": v_res.get("messages") or [],
+                }
+        except Exception:
+            continue
+
+    res_osm = await _validate_generic_address_osm(addr)
+    return {
+        "source": "Stradario Internazionale",
+        "resolved": bool(res_osm.get("resolved")),
+        "classification": "UNKNOWN",
+        "is_residential": False,
+        "normalized": {
+            "address": addr.address,
+            "postal_code": addr.postal_code,
+            "city": addr.city,
+            "province": (addr.province or "").upper(),
+            "country": cc,
+        },
+        "messages": res_osm.get("messages") or ["Verifica stradario completata."],
+    }
+
+
+# =========================================================================
+# 3. VERIFICA P.IVA UE (VIES) & CODICE EORI (FONTI UFFICIALI UE)
+# =========================================================================
+
+class VerifyTaxCodeInput(BaseModel):
+    code: str
+    kind: str = "vat"  # "vat" | "eori"
+
+
+@customs_router.post("/verify-tax-id")
+async def verify_vat_or_eori(inp: VerifyTaxCodeInput, user=Depends(require_approved)):
+    await _ensure_customs_tools_enabled(user)
+    raw = re.sub(r"[\s\.\-]", "", (inp.code or "").upper())
+    if len(raw) < 4 or not raw[:2].isalpha():
+        raise HTTPException(400, "Inserisci un codice valido con prefisso Paese (es. IT01234567890)")
+
+    country_code, number_part = raw[:2], raw[2:]
+
+    if inp.kind == "eori":
+        is_format_ok = bool(re.match(r"^[A-Z]{2}[A-Z0-9]{4,15}$", raw))
+        vies_valid, vies_company, vies_address = False, "", ""
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                r = await client.get(f"https://ec.europa.eu/taxation_customs/vies/rest-api/ms/{country_code}/vat/{number_part}")
+                if r.status_code == 200:
+                    data = r.json()
+                    vies_valid = bool(data.get("isValid"))
+                    vies_company = "" if (data.get("name") or "").strip() == "---" else (data.get("name") or "").strip()
+                    vies_address = "" if (data.get("address") or "").strip() == "---" else (data.get("address") or "").strip()
+        except Exception:
+            pass
+        return {
+            "kind": "eori",
+            "code": raw,
+            "country_code": country_code,
+            "valid": is_format_ok,
+            "vies_linked": vies_valid,
+            "company_name": vies_company,
+            "address": vies_address,
+            "note": (
+                "Formato EORI UE conforme."
+                + (" Anagrafica fiscale confermata su VIES UE." if vies_valid else " Verificare attivazione doganale presso l'Agenzia delle Dogane se non già abilitato.")
+            ),
+        }
+
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            r = await client.get(f"https://ec.europa.eu/taxation_customs/vies/rest-api/ms/{country_code}/vat/{number_part}")
+            if r.status_code != 200:
+                raise HTTPException(502, "Servizio europeo VIES temporaneamente non raggiungibile")
+            data = r.json()
+            is_valid = bool(data.get("isValid"))
+            c_name = "" if (data.get("name") or "").strip() == "---" else (data.get("name") or "").strip()
+            c_addr = "" if (data.get("address") or "").strip() == "---" else (data.get("address") or "").strip()
+            return {
+                "kind": "vat",
+                "code": raw,
+                "country_code": country_code,
+                "valid": is_valid,
+                "company_name": c_name,
+                "address": c_addr,
+                "request_date": data.get("requestDate", now_iso()),
+                "note": "Partita IVA abilitata alle operazioni intracomunitarie (VIES UE)." if is_valid else "Partita IVA non valida o non iscritta all'archivio VIES.",
+            }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(502, f"Errore interrogazione VIES: {e}")
+
+
+# =========================================================================
+# 4. CATALOGO HS CODE & STIMA DAZI / IVA (100% INTERNA, COSTO ZERO)
+# =========================================================================
+
+HS_CATALOG = [
+    {"hs": "620342", "category": "Abbigliamento", "desc": "Pantaloni e shorts da uomo/bambino in cotone", "duty_pct": 12.0, "keywords": ["abbigliamento", "pantaloni", "cotone", "jeans"]},
+    {"hs": "610910", "category": "Abbigliamento", "desc": "T-shirt e magliette in cotone a maglia", "duty_pct": 12.0, "keywords": ["maglietta", "t-shirt", "polo", "maglieria"]},
+    {"hs": "640399", "category": "Calzature", "desc": "Calzature con suola in gomma/plastica e tomaia in pelle", "duty_pct": 8.0, "keywords": ["scarpe", "calzature", "sneakers", "pelle"], "eudr": True},
+    {"hs": "420221", "category": "Pelletteria", "desc": "Borse a mano e zaini in cuoio/pelle", "duty_pct": 3.7, "keywords": ["borse", "borsa", "zaino", "pelletteria", "pelle"], "eudr": True},
+    {"hs": "847130", "category": "Elettronica / IT", "desc": "Computer portatili, laptop e tablet (< 10 kg)", "duty_pct": 0.0, "keywords": ["computer", "laptop", "tablet", "pc"]},
+    {"hs": "851713", "category": "Elettronica / IT", "desc": "Smartphone e telefoni cellulari", "duty_pct": 0.0, "keywords": ["telefono", "smartphone", "cellulare"]},
+    {"hs": "850440", "category": "Elettronica / Componenti", "desc": "Alimentatori, inverter e convertitori statici", "duty_pct": 2.5, "keywords": ["alimentatore", "caricabatterie", "inverter"]},
+    {"hs": "848180", "category": "Meccanica", "desc": "Rubinetti, valvole e componenti meccanici industriali", "duty_pct": 2.2, "keywords": ["valvola", "rubinetto", "meccanica", "ricambi"]},
+    {"hs": "732690", "category": "Metallurgia", "desc": "Altri lavori in ferro o acciaio", "duty_pct": 2.7, "keywords": ["ferro", "acciaio", "minuteria", "metallo"]},
+    {"hs": "392690", "category": "Materie Plastiche", "desc": "Articoli in materie plastiche", "duty_pct": 6.5, "keywords": ["plastica", "contenitore", "cover"]},
+    {"hs": "330499", "category": "Cosmetica", "desc": "Prodotti di bellezza, creme e skincare", "duty_pct": 0.0, "keywords": ["cosmetici", "crema", "profumo", "skincare"]},
+    {"hs": "220421", "category": "Vini & Bevande", "desc": "Vini di uve fresche in bottiglia <= 2 litri", "duty_pct": 4.5, "keywords": ["vino", "prosecco", "spumante", "bottiglia"]},
+    {"hs": "090121", "category": "Alimentari", "desc": "Caffè torrefatto non decaffeinato", "duty_pct": 7.5, "keywords": ["caffe", "caffè", "espresso", "cialde"], "eudr": True},
+    {"hs": "940360", "category": "Arredamento", "desc": "Mobili in legno e complementi d'arredo", "duty_pct": 0.0, "keywords": ["mobili", "tavolo", "sedia", "legno"], "eudr": True},
+    {"hs": "490199", "category": "Editoria / Stampa", "desc": "Libri, cataloghi e stampati commerciali", "duty_pct": 0.0, "keywords": ["libri", "catalogo", "brochure", "stampa"], "eudr": True},
+]
+
+
+@customs_router.get("/hs-search")
+async def search_hs_codes(q: str = "", user=Depends(require_approved)):
+    await _ensure_customs_tools_enabled(user)
+    term = (q or "").strip().lower()
+    if not term:
+        return {"items": HS_CATALOG}
+    scored = []
+    for item in HS_CATALOG:
+        score = (10 if term in item["hs"] else 0) + (5 if term in item["desc"].lower() or term in item["category"].lower() else 0)
+        for kw in item["keywords"]:
+            if term in kw or kw in term:
+                score += 4
+        if score > 0:
+            scored.append((score, item))
+    scored.sort(key=lambda x: -x[0])
+    return {"items": [x[1] for x in scored]}
+
+
+class DutyEstimateInput(BaseModel):
+    destination_country: str
+    goods_value_eur: float
+    shipping_cost_eur: float = 0.0
+    duty_percent: float = 5.0
+    incoterms: str = "DAP"
+
+
+@customs_router.post("/estimate-duties")
+async def estimate_customs_duties(inp: DutyEstimateInput, user=Depends(require_approved)):
+    await _ensure_customs_tools_enabled(user)
+    cc = (inp.destination_country or "US").strip().upper()
+    rule = COUNTRY_CARRIER_RULES.get(cc, {
+        "country_name": cc,
+        "vat_name": "IVA / Imposta Locale Import",
+        "vat_pct": 15.0,
+        "de_minimis_eur": 50.0,
+        "clearance_fee_eur": 20.0,
+        "general_alerts": ["Stima indicativa basata sulle aliquote doganali medie Extra-UE."],
+    })
+    goods_val = max(0.0, float(inp.goods_value_eur or 0.0))
+    ship_val = max(0.0, float(inp.shipping_cost_eur or 0.0))
+    cif_value = round(goods_val + ship_val, 2)
+    below_de_minimis = goods_val <= float(rule["de_minimis_eur"])
+    duty_pct = 0.0 if below_de_minimis else max(0.0, float(inp.duty_percent or 0.0))
+    estimated_duty = round(cif_value * (duty_pct / 100.0), 2)
+    vat_pct = 0.0 if below_de_minimis else float(rule["vat_pct"])
+    estimated_vat = round((cif_value + estimated_duty) * (vat_pct / 100.0), 2)
+    carrier_clearance = 0.0 if below_de_minimis else float(rule["clearance_fee_eur"])
+    ddp_advancement = 15.0 if (inp.incoterms or "DAP").upper() == "DDP" else 0.0
+    return {
+        "destination_country": cc,
+        "country_name": rule["country_name"],
+        "cif_value_eur": cif_value,
+        "below_de_minimis": below_de_minimis,
+        "de_minimis_eur": rule["de_minimis_eur"],
+        "duty_percent": duty_pct,
+        "estimated_duty_eur": estimated_duty,
+        "vat_name": rule["vat_name"],
+        "vat_percent": vat_pct,
+        "estimated_vat_eur": estimated_vat,
+        "carrier_clearance_eur": carrier_clearance,
+        "ddp_advancement_eur": ddp_advancement,
+        "total_customs_estimate_eur": round(estimated_duty + estimated_vat + carrier_clearance + ddp_advancement, 2),
+        "payer": "Mittente (Resa DDP)" if (inp.incoterms or "DAP").upper() == "DDP" else "Destinatario (Resa DAP)",
+        "note": (rule.get("general_alerts") or [""])[0],
+    }
+
+
+# =========================================================================
+# 5. GENERAZIONE PDF (PROFORMA / COMMERCIAL + EUDR/PID + FIRMA + DUAL USE)
+# =========================================================================
+
+class InvoiceLineItem(BaseModel):
+    description: str
+    hs_code: Optional[str] = ""
+    origin_country: str = "IT"
+    quantity: int = 1
+    unit_weight_kg: float = 1.0
+    unit_value: float = 10.0
+    # Campi opzionali PID (Rimozione De Minimis UE)
+    merchant_pid: Optional[str] = ""
+    standard_pid: Optional[str] = ""
+    non_standard_pid: Optional[str] = ""
+    # Campi opzionali EUDR (Regolamento Deforestazione UE)
+    eudr_applicable: bool = False
+    eudr_cy_code: Optional[str] = ""
+    eudr_dds_ref: Optional[str] = ""
+
+
+class ProformaPdfInput(BaseModel):
+    doc_type: str = "PROFORMA INVOICE"
+    invoice_number: str = ""
+    invoice_date: str = ""
+    currency: str = "EUR"
+    incoterms: str = "DAP"
+    export_reason: str = "Commercial Sale"
+    include_truth_declaration: bool = True
+    signature_base64: Optional[str] = ""
+    sender_name: str
+    sender_vat: Optional[str] = ""
+    sender_eori: Optional[str] = ""
+    sender_address: str
+    sender_city_zip: str
+    sender_country: str = "IT"
+    recipient_name: str
+    recipient_vat: Optional[str] = ""
+    recipient_address: str
+    recipient_city_zip: str
+    recipient_country: str = "US"
+    recipient_phone: Optional[str] = ""
+    items: List[InvoiceLineItem]
+    shipping_cost: float = 0.0
+    notes: Optional[str] = ""
+
+
+@customs_router.post("/generate-proforma-pdf")
+async def generate_proforma_pdf(inp: ProformaPdfInput, user=Depends(require_approved)):
+    await _ensure_customs_tools_enabled(user)
+    if not inp.items:
+        raise HTTPException(400, "Inserisci almeno una riga articolo")
+
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf, pagesize=A4)
+    W, H = A4
+
+    c.setFillColor(rl_colors.HexColor("#0F172A"))
+    c.rect(0, H - 28 * mm, W, 28 * mm, fill=1, stroke=0)
+    c.setFillColor(rl_colors.HexColor("#EA580C"))
+    c.rect(0, H - 28 * mm, 4 * mm, 28 * mm, fill=1, stroke=0)
+
+    c.setFillColor(rl_colors.white)
+    c.setFont("Helvetica-Bold", 17)
+    c.drawString(14 * mm, H - 14 * mm, (inp.doc_type or "PROFORMA INVOICE").upper())
+    c.setFont("Helvetica", 9)
+    inv_no = inp.invoice_number.strip() or f"PRF-{datetime.now(timezone.utc).strftime('%Y%m%d')}"
+    inv_dt = inp.invoice_date.strip() or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    c.drawString(14 * mm, H - 21 * mm, f"Doc N.: {inv_no}   |   Date: {inv_dt}   |   Incoterms: {inp.incoterms.upper()}")
+    c.drawRightString(W - 14 * mm, H - 14 * mm, f"Currency: {inp.currency.upper()}")
+    c.drawRightString(W - 14 * mm, H - 21 * mm, f"Reason: {inp.export_reason[:32]}")
+
+    y = H - 38 * mm
+    c.setFillColor(rl_colors.black)
+    c.setFont("Helvetica-Bold", 9)
+    c.drawString(14 * mm, y, "EXPORTER / SHIPPER (MITTENTE)")
+    c.drawString(110 * mm, y, "CONSIGNEE / IMPORTER (DESTINATARIO)")
+    y -= 5 * mm
+    c.setFont("Helvetica-Bold", 10)
+    c.drawString(14 * mm, y, inp.sender_name[:42])
+    c.drawString(110 * mm, y, inp.recipient_name[:42])
+    y -= 4.5 * mm
+    c.setFont("Helvetica", 9)
+    c.drawString(14 * mm, y, inp.sender_address[:46])
+    c.drawString(110 * mm, y, inp.recipient_address[:46])
+    y -= 4.5 * mm
+    c.drawString(14 * mm, y, f"{inp.sender_city_zip} ({inp.sender_country.upper()})")
+    c.drawString(110 * mm, y, f"{inp.recipient_city_zip} ({inp.recipient_country.upper()})")
+    y -= 4.5 * mm
+    if inp.sender_vat or inp.sender_eori:
+        c.drawString(14 * mm, y, f"VAT: {inp.sender_vat or '-'}  |  EORI: {inp.sender_eori or '-'}")
+    if inp.recipient_vat or inp.recipient_phone:
+        c.drawString(110 * mm, y, f"Tax ID: {inp.recipient_vat or '-'}  |  Tel: {inp.recipient_phone or '-'}")
+
+    y -= 10 * mm
+    c.setFillColor(rl_colors.HexColor("#F1F5F9"))
+    c.rect(14 * mm, y - 2 * mm, W - 28 * mm, 7 * mm, fill=1, stroke=0)
+    c.setFillColor(rl_colors.black)
+    c.setFont("Helvetica-Bold", 8)
+    c.drawString(16 * mm, y, "Description of Goods")
+    c.drawString(86 * mm, y, "HS Code")
+    c.drawString(108 * mm, y, "Origin")
+    c.drawRightString(132 * mm, y, "Qty")
+    c.drawRightString(152 * mm, y, "Net Kg")
+    c.drawRightString(173 * mm, y, "Unit Val")
+    c.drawRightString(W - 16 * mm, y, "Total")
+    y -= 7 * mm
+
+    c.setFont("Helvetica", 8.5)
+    tot_qty, tot_weight, subtotal = 0, 0.0, 0.0
+
+    for it in inp.items:
+        if y < 60 * mm:
+            c.showPage()
+            y = H - 20 * mm
+        qty = max(1, int(it.quantity))
+        w_line = round(qty * float(it.unit_weight_kg or 0), 2)
+        v_line = round(qty * float(it.unit_value or 0), 2)
+        tot_qty += qty
+        tot_weight += w_line
+        subtotal += v_line
+
+        c.drawString(16 * mm, y, (it.description or "")[:38])
+        c.drawString(86 * mm, y, (it.hs_code or "-")[:12])
+        c.drawString(108 * mm, y, (it.origin_country or "IT").upper()[:4])
+        c.drawRightString(132 * mm, y, str(qty))
+        c.drawRightString(152 * mm, y, f"{w_line:.2f}")
+        c.drawRightString(173 * mm, y, f"{float(it.unit_value or 0):.2f}")
+        c.drawRightString(W - 16 * mm, y, f"{v_line:.2f}")
+        y -= 4.5 * mm
+
+        extra_bits = []
+        if it.merchant_pid:
+            extra_bits.append(f"SKU/M-PID: {it.merchant_pid}")
+        if it.standard_pid:
+            extra_bits.append(f"EAN/S-PID: {it.standard_pid}")
+        if it.non_standard_pid:
+            extra_bits.append(f"NS-PID: {it.non_standard_pid}")
+        if it.eudr_applicable:
+            extra_bits.append(f"EUDR: {it.eudr_cy_code or 'C716'} DDS:{it.eudr_dds_ref or 'N/A'}")
+        if extra_bits:
+            c.setFont("Helvetica", 6.8)
+            c.setFillColor(rl_colors.HexColor("#475569"))
+            c.drawString(18 * mm, y, " | ".join(extra_bits)[:105])
+            c.setFillColor(rl_colors.black)
+            c.setFont("Helvetica", 8.5)
+            y -= 4.2 * mm
+        else:
+            y -= 1.2 * mm
+
+    y -= 3 * mm
+    c.setStrokeColor(rl_colors.HexColor("#CBD5E1"))
+    c.line(14 * mm, y, W - 14 * mm, y)
+    y -= 6 * mm
+
+    ship_c = round(float(inp.shipping_cost or 0.0), 2)
+    grand_tot = round(subtotal + ship_c, 2)
+    curr = inp.currency.upper()
+
+    c.setFont("Helvetica", 9)
+    c.drawString(16 * mm, y, f"Total Pieces: {tot_qty}   |   Total Net Weight: {tot_weight:.2f} kg")
+    c.drawRightString(173 * mm, y, "Goods Subtotal:")
+    c.drawRightString(W - 16 * mm, y, f"{curr} {subtotal:.2f}")
+    y -= 5 * mm
+    if ship_c > 0:
+        c.drawRightString(173 * mm, y, "Freight / Insurance:")
+        c.drawRightString(W - 16 * mm, y, f"{curr} {ship_c:.2f}")
+        y -= 5 * mm
+    c.setFont("Helvetica-Bold", 11)
+    c.setFillColor(rl_colors.HexColor("#EA580C"))
+    c.drawRightString(173 * mm, y, f"TOTAL ({inp.incoterms.upper()}):")
+    c.drawRightString(W - 16 * mm, y, f"{curr} {grand_tot:.2f}")
+
+    if inp.include_truth_declaration:
+        y -= 14 * mm
+        c.setFillColor(rl_colors.black)
+        c.setFont("Helvetica-Bold", 8.5)
+        c.drawString(14 * mm, y, "DECLARATION:")
+        y -= 4.5 * mm
+        c.setFont("Helvetica", 8)
+        c.drawString(14 * mm, y, "I/We hereby certify that the information on this invoice is true and correct and that the contents and value of this")
+        y -= 4 * mm
+        c.drawString(14 * mm, y, "shipment are as stated above.")
+
+    if inp.notes:
+        y -= 6 * mm
+        c.setFillColor(rl_colors.black)
+        c.setFont("Helvetica", 8)
+        c.drawString(14 * mm, y, f"Notes: {inp.notes[:95]}")
+
+    y -= 14 * mm
+    c.setFillColor(rl_colors.black)
+    c.setFont("Helvetica-Bold", 8.5)
+    c.drawString(14 * mm, y, f"Place and Date: {inp.sender_city_zip}, {inv_dt}")
+    c.drawRightString(W - 14 * mm, y, "Stamp and Authorized Signature")
+
+    if inp.signature_base64:
+        try:
+            raw_sig = inp.signature_base64.split(",", 1)[-1]
+            sig_img = ImageReader(io.BytesIO(base64.b64decode(raw_sig)))
+            c.drawImage(sig_img, W - 70 * mm, y - 16 * mm, width=48 * mm, height=14 * mm, mask="auto", preserveAspectRatio=True)
+        except Exception:
+            pass
+    c.line(W - 85 * mm, y - 16 * mm, W - 14 * mm, y - 16 * mm)
+
+    c.showPage()
+    c.save()
+    buf.seek(0)
+    return StreamingResponse(
+        buf,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f"attachment; filename={inv_no}.pdf"},
+    )
+
+
+# =========================================================================
+# 6. PARSER AUTOMATICO CDE / MRN & REGISTRO EXPORT (90GG IVA)
+# =========================================================================
+
+def _extract_cde_mrn_fields(text: str) -> Dict[str, Any]:
+    clean = re.sub(r"\s+", " ", text or "")
+    # MRN standard UE: 18 caratteri (es. 26ITQ0B1THQ77005B0)
+    mrn_match = re.search(r"\b(\d{2}[A-Z]{2}[A-Z0-9]{14})\b", clean.upper())
+    awb_match = re.search(r"AWB\s*(?:NR\.?|NO\.?|N\.?)?\s*[:\-]?\s*([A-Z0-9]{8,20})", clean, re.IGNORECASE)
+    inv_match = re.search(r"Rif\.?\s*Vs\.?\s*Fattura\s*[:\-]?\s*([A-Z0-9\-\/ ]{3,28})", clean, re.IGNORECASE)
+    exit_match = re.search(r"Uscita\s*conclusa\s*in\s*data\s*[:\-]?\s*(\d{2}/\d{2}/\d{4})", clean, re.IGNORECASE)
+    val_match = re.search(r"Valore\s*EUR\s*[:\-]?\s*([\d\.,]+)", clean, re.IGNORECASE)
+    dest_match = re.search(r"Destino\s*[:\-]?\s*([A-Z]{2})\b", clean, re.IGNORECASE)
+    return {
+        "mrn": mrn_match.group(1) if mrn_match else "",
+        "awb": awb_match.group(1) if awb_match else "",
+        "invoice_ref": inv_match.group(1).strip() if inv_match else "",
+        "exit_date": exit_match.group(1) if exit_match else "",
+        "value_eur": val_match.group(1) if val_match else "",
+        "destination_country": dest_match.group(1).upper() if dest_match else "",
+    }
+
+
+@customs_router.post("/mrn/upload-cde")
+async def upload_cde_pdf(file: UploadFile = File(...), user=Depends(require_approved)):
+    await _ensure_customs_tools_enabled(user)
+    raw_bytes = await file.read()
+    extracted_text = ""
+    try:
+        from pypdf import PdfReader
+        reader = PdfReader(io.BytesIO(raw_bytes))
+        extracted_text = "\n".join(page.extract_text() or "" for page in reader.pages)
+    except Exception:
+        extracted_text = raw_bytes.decode("latin-1", errors="ignore")
+
+    fields = _extract_cde_mrn_fields(extracted_text)
+    if not fields["mrn"] and not fields["awb"]:
+        raise HTTPException(
+            400,
+            "Impossibile rilevare automaticamente MRN o AWB dal PDF caricato. Verifica che sia un PDF testuale (es. CDE DHL).",
+        )
+
+    doc = {
+        "id": str(uuid.uuid4()),
+        "user_id": user["id"],
+        "reseller_id": user.get("reseller_id"),
+        "filename": file.filename or "cde.pdf",
+        "mrn": fields["mrn"],
+        "awb": fields["awb"],
+        "invoice_ref": fields["invoice_ref"],
+        "exit_date": fields["exit_date"],
+        "value_eur": fields["value_eur"],
+        "destination_country": fields["destination_country"],
+        "status": "exit_confirmed" if fields["exit_date"] else "pending_exit",
+        "created_at": now_iso(),
+    }
+    await db.mrn_records.insert_one(doc)
+    doc.pop("_id", None)
+    return doc
+
+
+@customs_router.get("/mrn/records")
+async def list_mrn_records(user=Depends(require_approved)):
+    await _ensure_customs_tools_enabled(user)
+    q = {} if user.get("role") == "super_admin" else (
+        {"reseller_id": user.get("reseller_id")} if user.get("role") == "reseller_admin" else {"user_id": user["id"]}
+    )
+    return await db.mrn_records.find(q, {"_id": 0}).sort("created_at", -1).limit(200).to_list(200)
