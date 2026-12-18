@@ -3,16 +3,38 @@ import { Link, useNavigate } from "react-router-dom";
 import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { COUNTRIES, CountryFlag } from "@/pages/NewShipment";
-import { Package, Truck, CheckCircle, Wallet, ArrowRight, Warning, Archive, Lightning } from "@phosphor-icons/react";
+import {
+  Package,
+  Truck,
+  CheckCircle,
+  Wallet,
+  ArrowRight,
+  Warning,
+  Archive,
+  Lightning,
+  Globe,
+  ShieldCheck,
+  Calculator,
+  FilePdf,
+  UploadSimple,
+  MagnifyingGlass,
+} from "@phosphor-icons/react";
 
 const StatCard = ({ icon: Icon, label, value, sub, accent, testid, onClick }) => (
-  <button data-testid={testid} onClick={onClick}
-    className="fade-up text-left bg-white border border-slate-200 rounded-sm p-5 shadow-sm hover:shadow-md hover:-translate-y-[1px] transition-all">
+  <button
+    data-testid={testid}
+    onClick={onClick}
+    className="fade-up text-left bg-white border border-slate-200 rounded-sm p-5 shadow-sm hover:shadow-md hover:-translate-y-[1px] transition-all"
+  >
     <div className="flex items-center justify-between mb-3">
       <div className="label-caps">{label}</div>
-      <div className={`w-8 h-8 rounded-sm flex items-center justify-center ${accent}`}><Icon size={18} weight="fill" /></div>
+      <div className={`w-8 h-8 rounded-sm flex items-center justify-center ${accent}`}>
+        <Icon size={18} weight="fill" />
+      </div>
     </div>
-    <div className="text-3xl font-black tracking-tighter text-slate-900" style={{ fontFamily: "Chivo" }}>{value}</div>
+    <div className="text-3xl font-black tracking-tighter text-slate-900" style={{ fontFamily: "Chivo" }}>
+      {value}
+    </div>
     {sub && <div className="text-xs text-slate-500 mt-1">{sub}</div>}
   </button>
 );
@@ -20,30 +42,55 @@ const StatCard = ({ icon: Icon, label, value, sub, accent, testid, onClick }) =>
 export default function Dashboard() {
   const { user } = useAuth();
   const nav = useNavigate();
+
+  const isSuper = user?.role === "super_admin";
+  const f = user?.features || {};
+  const pkgs = user?.packages || { ship_core: true };
+  const hasShipCore = isSuper || (pkgs.ship_core !== false && f.shipment_creation !== false);
+  const hasCustomsTools = isSuper || !!pkgs.customs_tools || !!f.customs_tools;
+
   const [ships, setShips] = useState([]);
+  const [mrnRecords, setMrnRecords] = useState([]);
   const [balance, setBalance] = useState(null);
 
-  // Mini-barra Preventivo Rapido
+  // Mini-barra Preventivo Rapido (solo Ship Core)
   const [quickCountry, setQuickCountry] = useState("IT");
   const [quickCap, setQuickCap] = useState("");
   const [quickWeight, setQuickWeight] = useState("1");
 
   useEffect(() => {
-    api.get("/shipments").then(r => setShips(r.data)).catch(() => {});
-    if (user?.billing_type === "prepaid") {
-      api.get("/wallet/balance").then(r => setBalance(r.data)).catch(() => {});
+    if (hasShipCore) {
+      api.get("/shipments").then((r) => setShips(r.data)).catch(() => {});
     }
-  }, [user]);
+    if (hasCustomsTools) {
+      api.get("/customs-tools/mrn/records").then((r) => setMrnRecords(r.data || [])).catch(() => {});
+    }
+    if (user?.billing_type === "prepaid") {
+      api.get("/wallet/balance").then((r) => setBalance(r.data)).catch(() => {});
+    }
+  }, [user, hasShipCore, hasCustomsTools]);
 
-  const stats = useMemo(() => ({
-    tot: ships.length,
-    inTransit: ships.filter(s => ["in_transit", "out_for_delivery", "created"].includes(s.status)).length,
-    delivered: ships.filter(s => s.status === "delivered").length,
-    customs: ships.filter(s => s.status === "in_customs").length,
-    storage: ships.filter(s => s.status === "in_storage").length,
-  }), [ships]);
+  const stats = useMemo(
+    () => ({
+      tot: ships.length,
+      inTransit: ships.filter((s) => ["in_transit", "out_for_delivery", "created"].includes(s.status)).length,
+      delivered: ships.filter((s) => s.status === "delivered").length,
+      customs: ships.filter((s) => s.status === "in_customs").length,
+      storage: ships.filter((s) => s.status === "in_storage").length,
+    }),
+    [ships]
+  );
 
-  const go = (f) => () => nav(`/shipments?filter=${f}`);
+  const mrnStats = useMemo(
+    () => ({
+      tot: mrnRecords.length,
+      confirmed: mrnRecords.filter((r) => r.status === "exit_confirmed").length,
+      pending: mrnRecords.filter((r) => r.status !== "exit_confirmed").length,
+    }),
+    [mrnRecords]
+  );
+
+  const go = (filter) => () => nav(`/shipments?filter=${filter}`);
 
   const handleQuickQuoteSubmit = (e) => {
     e.preventDefault();
@@ -56,6 +103,133 @@ export default function Dashboard() {
     });
   };
 
+  // --- VISTA DEDICATA: SOLO TRADE & DOGANA (senza Ship Core) ---
+  if (!hasShipCore && hasCustomsTools) {
+    const quickTools = [
+      { label: "Controllore Tratte", desc: "Regole Paperless, sigle e avvisi corrieri", icon: Globe },
+      { label: "Validatore Indirizzi", desc: "Verifica via, civico, CAP e zone", icon: MagnifyingGlass },
+      { label: "VIES & EORI", desc: "Controllo ufficiale P.IVA UE e EORI", icon: ShieldCheck },
+      { label: "HS & Stima Dazi", desc: "Codici doganali e stima DAP / DDP", icon: Calculator },
+      { label: "Proforma PDF", desc: "Commercial/Proforma con EUDR e firma", icon: FilePdf },
+      { label: "Registro CDE / MRN", desc: "Caricamento PDF e scadenze IVA 90gg", icon: UploadSimple },
+    ];
+
+    return (
+      <div className="space-y-6">
+        <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-3">
+          <div>
+            <div className="label-caps text-orange-600 mb-1">Dashboard · Trade & Dogana</div>
+            <h1 className="text-4xl sm:text-5xl font-black tracking-tighter text-slate-900" style={{ fontFamily: "Chivo" }}>
+              Ciao, {user?.company_name?.split(" ")[0] || "Cliente"}.
+            </h1>
+          </div>
+          <Link
+            to="/customs-tools"
+            className="inline-flex items-center gap-2 bg-orange-600 hover:bg-orange-700 text-white px-5 h-11 rounded-sm font-semibold"
+          >
+            <Globe size={18} weight="fill" /> Apri Trade & Dogana
+          </Link>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <StatCard
+            icon={UploadSimple}
+            label="CDE / MRN Registrate"
+            value={mrnStats.tot}
+            accent="bg-slate-100 text-slate-700"
+            onClick={() => nav("/customs-tools")}
+          />
+          <StatCard
+            icon={CheckCircle}
+            label="Visto Uscire OK"
+            value={mrnStats.confirmed}
+            accent="bg-green-100 text-green-700"
+            onClick={() => nav("/customs-tools")}
+          />
+          <StatCard
+            icon={Warning}
+            label="In Attesa Uscita"
+            value={mrnStats.pending}
+            sub="Monitoraggio scadenza IVA 90gg"
+            accent="bg-amber-100 text-amber-700"
+            onClick={() => nav("/customs-tools")}
+          />
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+          {quickTools.map(({ label, desc, icon: Icon }) => (
+            <button
+              key={label}
+              onClick={() => nav("/customs-tools")}
+              className="text-left bg-white border border-slate-200 rounded-sm p-5 hover:border-orange-300 hover:shadow-md transition-all flex items-start gap-3"
+            >
+              <div className="w-9 h-9 rounded-sm bg-orange-50 text-orange-600 flex items-center justify-center shrink-0">
+                <Icon size={20} weight="fill" />
+              </div>
+              <div>
+                <div className="font-bold text-sm text-slate-900">{label}</div>
+                <div className="text-xs text-slate-500 mt-0.5">{desc}</div>
+              </div>
+            </button>
+          ))}
+        </div>
+
+        <div className="bg-white border border-slate-200 rounded-sm">
+          <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200">
+            <h2 className="text-lg font-bold tracking-tight" style={{ fontFamily: "Chivo" }}>
+              Ultime CDE / MRN registrate
+            </h2>
+            <Link to="/customs-tools" className="text-orange-600 text-sm font-semibold hover:underline inline-flex items-center gap-1">
+              Vai al Registro <ArrowRight size={14} />
+            </Link>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead className="bg-slate-50 border-b border-slate-200">
+                <tr className="text-left label-caps">
+                  <th className="px-5 py-3">MRN</th>
+                  <th className="px-5 py-3">AWB</th>
+                  <th className="px-5 py-3">Dest.</th>
+                  <th className="px-5 py-3">Valore (€)</th>
+                  <th className="px-5 py-3">Stato</th>
+                </tr>
+              </thead>
+              <tbody>
+                {mrnRecords.slice(0, 6).map((rec) => (
+                  <tr key={rec.id} className="border-b border-slate-100 hover:bg-slate-50/60">
+                    <td className="px-5 py-3 font-mono text-xs font-bold">{rec.mrn || "-"}</td>
+                    <td className="px-5 py-3 font-mono text-xs">{rec.awb || "-"}</td>
+                    <td className="px-5 py-3">{rec.destination_country || "-"}</td>
+                    <td className="px-5 py-3">{rec.value_eur || "-"}</td>
+                    <td className="px-5 py-3">
+                      <span
+                        className={`inline-block px-2.5 py-0.5 text-xs font-semibold border rounded-sm ${
+                          rec.status === "exit_confirmed"
+                            ? "bg-green-50 text-green-700 border-green-200"
+                            : "bg-amber-50 text-amber-800 border-amber-200"
+                        }`}
+                      >
+                        {rec.status === "exit_confirmed" ? "Visto Uscire OK" : "In attesa"}
+                      </span>
+                    </td>
+                  </tr>
+                ))}
+                {mrnRecords.length === 0 && (
+                  <tr>
+                    <td colSpan={5} className="px-5 py-10 text-center text-slate-500">
+                      Nessuna CDE / MRN caricata finora.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // --- VISTA STANDARD: SHIP CORE ---
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-3">
@@ -65,8 +239,11 @@ export default function Dashboard() {
             Ciao, {user?.company_name?.split(" ")[0] || "Cliente"}.
           </h1>
         </div>
-        <Link to="/shipments/new" data-testid="dashboard-new-shipment"
-          className="inline-flex items-center gap-2 bg-orange-600 hover:bg-orange-700 text-white px-5 h-11 rounded-sm font-semibold">
+        <Link
+          to="/shipments/new"
+          data-testid="dashboard-new-shipment"
+          className="inline-flex items-center gap-2 bg-orange-600 hover:bg-orange-700 text-white px-5 h-11 rounded-sm font-semibold"
+        >
           <Package size={18} weight="fill" /> Nuova Spedizione
         </Link>
       </div>
@@ -86,7 +263,9 @@ export default function Dashboard() {
               className="w-full bg-transparent text-xs font-semibold text-slate-800 outline-none"
             >
               {COUNTRIES.map((c) => (
-                <option key={c.code} value={c.code}>{c.name} ({c.code})</option>
+                <option key={c.code} value={c.code}>
+                  {c.name} ({c.code})
+                </option>
               ))}
             </select>
           </div>
@@ -143,25 +322,43 @@ export default function Dashboard() {
 
       <div className="bg-white border border-slate-200 rounded-sm">
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200">
-          <h2 className="text-lg font-bold tracking-tight" style={{ fontFamily: "Chivo" }}>Ultime spedizioni</h2>
-          <Link to="/shipments" className="text-orange-600 text-sm font-semibold hover:underline inline-flex items-center gap-1">Tutte <ArrowRight size={14} /></Link>
+          <h2 className="text-lg font-bold tracking-tight" style={{ fontFamily: "Chivo" }}>
+            Ultime spedizioni
+          </h2>
+          <Link to="/shipments" className="text-orange-600 text-sm font-semibold hover:underline inline-flex items-center gap-1">
+            Tutte <ArrowRight size={14} />
+          </Link>
         </div>
         <div className="overflow-x-auto">
           <table className="w-full text-sm">
             <thead className="bg-slate-50 border-b border-slate-200">
-              <tr className="text-left label-caps"><th className="px-5 py-3">Tracking</th><th className="px-5 py-3">Corriere</th><th className="px-5 py-3">Destinatario</th><th className="px-5 py-3">Prezzo</th><th className="px-5 py-3">Stato</th></tr>
+              <tr className="text-left label-caps">
+                <th className="px-5 py-3">Tracking</th>
+                <th className="px-5 py-3">Corriere</th>
+                <th className="px-5 py-3">Destinatario</th>
+                <th className="px-5 py-3">Prezzo</th>
+                <th className="px-5 py-3">Stato</th>
+              </tr>
             </thead>
             <tbody>
-              {ships.slice(0, 6).map(s => (
+              {ships.slice(0, 6).map((s) => (
                 <tr key={s.id} className="border-b border-slate-100 hover:bg-slate-50/60">
                   <td className="px-5 py-3 font-mono text-xs">{s.tracking_number}</td>
                   <td className="px-5 py-3 font-semibold">{s.carrier_name}</td>
                   <td className="px-5 py-3">{s.recipient?.company_name}</td>
                   <td className="px-5 py-3 font-semibold">€ {s.price.toFixed(2)}</td>
-                  <td className="px-5 py-3"><StatusBadge status={s.status} /></td>
+                  <td className="px-5 py-3">
+                    <StatusBadge status={s.status} />
+                  </td>
                 </tr>
               ))}
-              {ships.length === 0 && <tr><td colSpan={5} className="px-5 py-10 text-center text-slate-500">Nessuna spedizione.</td></tr>}
+              {ships.length === 0 && (
+                <tr>
+                  <td colSpan={5} className="px-5 py-10 text-center text-slate-500">
+                    Nessuna spedizione.
+                  </td>
+                </tr>
+              )}
             </tbody>
           </table>
         </div>
