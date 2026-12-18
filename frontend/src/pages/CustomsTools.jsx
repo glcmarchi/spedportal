@@ -14,7 +14,9 @@ import {
   Info,
   Plus,
   Trash,
-  ArrowSquareOut,
+  Megaphone,
+  Printer,
+  ArrowRight,
 } from "@phosphor-icons/react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -33,7 +35,7 @@ const Badge = ({ children, className = "", variant }) => (
 );
 
 const TABS = [
-  { id: "controller", label: "Controllore Tratte", icon: Globe },
+  { id: "controller", label: "Controllore Tratte & Avvisi", icon: Globe },
   { id: "address", label: "Validatore Indirizzi", icon: MagnifyingGlass },
   { id: "tax", label: "VIES & EORI", icon: ShieldCheck },
   { id: "duties", label: "HS & Stima Dazi", icon: Calculator },
@@ -42,27 +44,39 @@ const TABS = [
 ];
 
 const COUNTRIES = [
-  { code: "US", label: "Stati Uniti (US)" },
-  { code: "GB", label: "Regno Unito (GB)" },
-  { code: "CH", label: "Svizzera (CH)" },
-  { code: "BR", label: "Brasile (BR)" },
-  { code: "CN", label: "Cina (CN)" },
-  { code: "IN", label: "India (IN)" },
-  { code: "CA", label: "Canada (CA)" },
-  { code: "JP", label: "Giappone (JP)" },
-  { code: "AU", label: "Australia (AU)" },
-  { code: "AE", label: "Emirati Arabi (AE)" },
-  { code: "NO", label: "Norvegia (NO)" },
+  { code: "SA", label: "🇸🇦 Arabia Saudita (SA)" },
+  { code: "AR", label: "🇦🇷 Argentina (AR)" },
+  { code: "AU", label: "🇦🇺 Australia (AU)" },
+  { code: "BR", label: "🇧🇷 Brasile (BR)" },
+  { code: "CA", label: "🇨🇦 Canada (CA)" },
+  { code: "CL", label: "🇨🇱 Cile (CL)" },
+  { code: "CN", label: "🇨🇳 Cina (CN)" },
+  { code: "CO", label: "🇨🇴 Colombia (CO)" },
+  { code: "KR", label: "🇰🇷 Corea del Sud (KR)" },
+  { code: "AE", label: "🇦🇪 Emirati Arabi Uniti (AE)" },
+  { code: "JP", label: "🇯🇵 Giappone (JP)" },
+  { code: "HK", label: "🇭🇰 Hong Kong (HK)" },
+  { code: "IN", label: "🇮🇳 India (IN)" },
+  { code: "MX", label: "🇲🇽 Messico (MX)" },
+  { code: "NO", label: "🇳🇴 Norvegia (NO)" },
+  { code: "PE", label: "🇵🇪 Perù (PE)" },
+  { code: "GB", label: "🇬🇧 Regno Unito (GB)" },
+  { code: "SG", label: "🇸🇬 Singapore (SG)" },
+  { code: "US", label: "🇺🇸 Stati Uniti (US)" },
+  { code: "ZA", label: "🇿🇦 Sudafrica (ZA)" },
+  { code: "CH", label: "🇨🇭 Svizzera (CH)" },
+  { code: "TR", label: "🇹🇷 Turchia (TR)" },
 ];
 
 export default function CustomsTools() {
   const { user } = useAuth();
   const [tab, setTab] = useState("controller");
 
-  // 1. Controllore Corrieri
+  // 1. Controllore Corrieri & Bacheca Avvisi
   const [ruleCountry, setRuleCountry] = useState("BR");
   const [ruleData, setRuleData] = useState(null);
   const [ruleLoading, setRuleLoading] = useState(false);
+  const [alerts, setAlerts] = useState([]);
 
   // 2. Validatore Indirizzi
   const [addrForm, setAddrForm] = useState({
@@ -85,6 +99,8 @@ export default function CustomsTools() {
   // 4. HS & Dazi
   const [hsQuery, setHsQuery] = useState("");
   const [hsItems, setHsItems] = useState([]);
+  const [hsFallback, setHsFallback] = useState(false);
+  const [selectedHs, setSelectedHs] = useState(null);
   const [dutyForm, setDutyForm] = useState({
     destination_country: "US",
     goods_value_eur: 250,
@@ -157,8 +173,15 @@ export default function CustomsTools() {
   }, [ruleCountry]);
 
   useEffect(() => {
+    api.get("/customs-tools/alerts").then((r) => setAlerts(r.data || [])).catch(() => {});
+  }, []);
+
+  useEffect(() => {
     if (tab === "duties" && hsItems.length === 0) {
-      api.get("/customs-tools/hs-search?q=").then((r) => setHsItems(r.data.items || [])).catch(() => {});
+      api.get("/customs-tools/hs-search?q=").then((r) => {
+        setHsItems(r.data.items || []);
+        setHsFallback(!!r.data.fallback);
+      }).catch(() => {});
     }
     if (tab === "mrn") {
       api.get("/customs-tools/mrn/records").then((r) => setMrnRecords(r.data || [])).catch(() => {});
@@ -193,10 +216,57 @@ export default function CustomsTools() {
     }
   };
 
+  const applyTaxToProforma = (target) => {
+    if (!taxResult) return;
+    if (target === "sender") {
+      setProf((p) => ({
+        ...p,
+        sender_name: taxResult.company_name || p.sender_name,
+        sender_vat: taxResult.kind === "vat" ? taxResult.code : p.sender_vat,
+        sender_eori: taxResult.kind === "eori" ? taxResult.code : p.sender_eori,
+        sender_address: taxResult.address || p.sender_address,
+        sender_country: taxResult.country_code || p.sender_country,
+      }));
+      toast.success("Dati copiati nel Mittente della Proforma!");
+    } else {
+      setProf((p) => ({
+        ...p,
+        recipient_name: taxResult.company_name || p.recipient_name,
+        recipient_vat: taxResult.code,
+        recipient_address: taxResult.address || p.recipient_address,
+        recipient_country: taxResult.country_code || p.recipient_country,
+      }));
+      toast.success("Dati copiati nel Destinatario della Proforma!");
+    }
+    setTab("proforma");
+  };
+
+  const printTaxReceipt = () => {
+    if (!taxResult) return;
+    const w = window.open("", "_blank", "width=640,height=520");
+    if (!w) return;
+    w.document.write(`
+      <html><head><title>Ricevuta Verifica ${taxResult.code}</title></head>
+      <body style="font-family: sans-serif; padding: 32px; color: #0f172a;">
+        <h2 style="margin:0 0 8px 0;">Ricevuta Verifica ${taxResult.kind === "eori" ? "EORI UE" : "P.IVA VIES UE"}</h2>
+        <p style="font-size:12px; color:#64748b; margin-top:0;">Data/Ora consultazione: ${taxResult.request_date || new Date().toISOString()}</p>
+        <hr style="margin:16px 0; border:none; border-top:1px solid #cbd5e1;" />
+        <p><strong>Codice:</strong> ${taxResult.code}</p>
+        <p><strong>Esito:</strong> ${taxResult.valid ? "VALIDO" : "NON VALIDO"}</p>
+        <p><strong>Ragione Sociale:</strong> ${taxResult.company_name || "-"}</p>
+        <p><strong>Indirizzo:</strong> ${taxResult.address || "-"}</p>
+        <p><strong>Note:</strong> ${taxResult.note || ""}</p>
+        <button onclick="window.print()" style="margin-top:24px; padding:8px 16px;">Stampa / Salva PDF</button>
+      </body></html>
+    `);
+    w.document.close();
+  };
+
   const handleHsSearch = async () => {
     try {
       const r = await api.get(`/customs-tools/hs-search?q=${encodeURIComponent(hsQuery)}`);
       setHsItems(r.data.items || []);
+      setHsFallback(!!r.data.fallback);
     } catch {
       toast.error("Errore ricerca HS Code");
     }
@@ -269,7 +339,7 @@ export default function CustomsTools() {
           Trade & Dogana Tools
         </h1>
         <p className="text-sm text-slate-600 mt-1">
-          Controllore tratte, validazione indirizzi, verifica VIES/EORI, stima dazi, Proforma PDF (EUDR/PID) e Registro CDE/MRN.
+          Controllore tratte, avvisi operativi corrieri, validazione indirizzi, verifica VIES/EORI, stima dazi, Proforma PDF (EUDR/PID) e Registro CDE/MRN.
         </p>
       </div>
 
@@ -287,87 +357,106 @@ export default function CustomsTools() {
         ))}
       </div>
 
-      {/* TAB 1: CONTROLLORE TRATTE */}
+      {/* TAB 1: CONTROLLORE TRATTE & BACHECA AVVISI */}
       {tab === "controller" && (
-        <div className="bg-white border border-slate-200 rounded-sm p-6 space-y-4">
-          <div className="flex flex-wrap items-end gap-4">
-            <div className="w-64">
-              <Label>Paese di destinazione</Label>
-              <select
-                className="w-full h-10 mt-1 border border-slate-300 rounded-sm px-3 text-sm bg-white"
-                value={ruleCountry}
-                onChange={(e) => setRuleCountry(e.target.value)}
-              >
-                {COUNTRIES.map((c) => (
-                  <option key={c.code} value={c.code}>
-                    {c.label}
-                  </option>
-                ))}
-              </select>
+        <div className="space-y-6">
+          <div className="bg-white border border-slate-200 rounded-sm p-6 space-y-4">
+            <div className="flex flex-wrap items-end gap-4">
+              <div className="w-72">
+                <Label>Paese di destinazione</Label>
+                <select
+                  className="w-full h-10 mt-1 border border-slate-300 rounded-sm px-3 text-sm bg-white"
+                  value={ruleCountry}
+                  onChange={(e) => setRuleCountry(e.target.value)}
+                >
+                  {COUNTRIES.map((c) => (
+                    <option key={c.code} value={c.code}>
+                      {c.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              {ruleLoading && <span className="text-sm text-slate-500">Caricamento...</span>}
             </div>
-            {ruleLoading && <span className="text-sm text-slate-500">Caricamento...</span>}
-          </div>
 
-          {ruleData && (
-            <div className="space-y-4 pt-2">
-              <div className="bg-slate-50 border border-slate-200 rounded-sm p-4 text-sm space-y-1">
-                <div className="font-bold flex items-center gap-2">
-                  <Info size={16} className="text-orange-600" />
-                  Codice fiscale destinatario ({ruleData.tax_id_label})
+            {ruleData && (
+              <div className="space-y-4 pt-2">
+                <div className="bg-slate-50 border border-slate-200 rounded-sm p-4 text-sm space-y-1.5">
+                  <div className="font-bold flex items-center gap-2 text-slate-900">
+                    <Info size={18} className="text-orange-600 shrink-0" />
+                    <span>Codice fiscale destinatario: {ruleData.tax_id_label}</span>
+                  </div>
+                  <p className="text-slate-700 text-xs leading-relaxed">{ruleData.tax_id_help}</p>
+                  <div className="pt-2 flex flex-wrap gap-3 text-xs">
+                    <Badge variant="outline">
+                      De Minimis: {ruleData.de_minimis_eur >= 99999 ? "Porto Franco" : `€ ${ruleData.de_minimis_eur}`}
+                    </Badge>
+                    <Badge variant="outline">
+                      {ruleData.vat_name}: {ruleData.vat_pct}%
+                    </Badge>
+                    <Badge variant="outline">Oneri sdoganamento medi: € {ruleData.clearance_fee_eur}</Badge>
+                  </div>
                 </div>
-                <p className="text-slate-600">{ruleData.tax_id_help}</p>
-                <div className="pt-2 flex flex-wrap gap-3 text-xs">
-                  <Badge variant="outline">De Minimis: € {ruleData.de_minimis_eur}</Badge>
-                  <Badge variant="outline">
-                    {ruleData.vat_name}: {ruleData.vat_pct}%
-                  </Badge>
-                  <Badge variant="outline">Oneri sdoganamento medi: € {ruleData.clearance_fee_eur}</Badge>
+
+                {(ruleData.general_alerts || []).map((a, i) => (
+                  <div key={i} className="flex items-start gap-2 text-sm bg-amber-50 border border-amber-200 text-amber-900 p-3 rounded-sm">
+                    <WarningCircle size={18} className="shrink-0 mt-0.5" />
+                    <span>{a}</span>
+                  </div>
+                ))}
+
+                <div className="grid md:grid-cols-2 gap-3">
+                  {Object.entries(ruleData.carriers || {}).map(([cid, info]) => (
+                    <div key={cid} className="border border-slate-200 rounded-sm p-4 space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="font-black uppercase">{cid === "tnt" ? "FedEx" : cid}</span>
+                        <Badge
+                          className={
+                            info.status === "green"
+                              ? "bg-green-100 text-green-800"
+                              : info.status === "red"
+                              ? "bg-red-100 text-red-800"
+                              : "bg-amber-100 text-amber-800"
+                          }
+                        >
+                          {info.paperless ? "Paperless OK" : "Copie Cartacee"}
+                        </Badge>
+                      </div>
+                      <p className="text-xs text-slate-600">{info.note}</p>
+                      <div className="text-xs text-slate-500 pt-1">
+                        Max {info.max_kg} kg · Resa DDP: {info.ddp_allowed ? "Ammessa" : "Non ammessa"}
+                      </div>
+                    </div>
+                  ))}
                 </div>
               </div>
+            )}
+          </div>
 
-              {(ruleData.general_alerts || []).map((a, i) => (
-                <div key={i} className="flex items-start gap-2 text-sm bg-amber-50 border border-amber-200 text-amber-900 p-3 rounded-sm">
-                  <WarningCircle size={18} className="shrink-0 mt-0.5" />
-                  <span>{a}</span>
-                </div>
-              ))}
-
-              <div className="grid md:grid-cols-2 gap-3">
-                {Object.entries(ruleData.carriers || {}).map(([cid, info]) => (
-                  <div key={cid} className="border border-slate-200 rounded-sm p-4 space-y-2">
-                    <div className="flex items-center justify-between">
-                      <span className="font-black uppercase">{cid === "tnt" ? "FedEx" : cid}</span>
-                      <Badge
-                        className={
-                          info.status === "green"
-                            ? "bg-green-100 text-green-800"
-                            : info.status === "red"
-                            ? "bg-red-100 text-red-800"
-                            : "bg-amber-100 text-amber-800"
-                        }
-                      >
-                        {info.paperless ? "Paperless OK" : "Copie Cartacee"}
-                      </Badge>
+          {/* Bacheca Interna Avvisi Corrieri */}
+          <div className="bg-white border border-slate-200 rounded-sm p-6 space-y-3">
+            <div className="flex items-center gap-2 font-bold text-slate-900">
+              <Megaphone size={18} className="text-orange-600" />
+              Avvisi Operativi & Scioperi Corrieri
+            </div>
+            {alerts.length === 0 ? (
+              <p className="text-xs text-slate-500">
+                Nessun avviso straordinario o blocco attivo al momento. Tutte le reti corrieri risultano regolari.
+              </p>
+            ) : (
+              <div className="space-y-2">
+                {alerts.map((al) => (
+                  <div key={al.id} className="border border-amber-200 bg-amber-50/70 rounded-sm p-3 text-sm">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-amber-900">{al.title}</span>
+                      {al.carrier && <Badge variant="outline">{al.carrier.toUpperCase()}</Badge>}
                     </div>
-                    <p className="text-xs text-slate-600">{info.note}</p>
-                    <div className="flex items-center justify-between text-xs text-slate-500 pt-1">
-                      <span>Max {info.max_kg} kg · DDP: {info.ddp_allowed ? "Ammesso" : "No"}</span>
-                      {ruleData.official_alert_links?.[cid] && (
-                        <a
-                          href={ruleData.official_alert_links[cid]}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="text-orange-600 hover:underline flex items-center gap-1"
-                        >
-                          Avvisi ufficiali <ArrowSquareOut size={12} />
-                        </a>
-                      )}
-                    </div>
+                    <p className="text-xs text-amber-800 mt-1">{al.message}</p>
                   </div>
                 ))}
               </div>
-            </div>
-          )}
+            )}
+          </div>
         </div>
       )}
 
@@ -425,7 +514,7 @@ export default function CustomsTools() {
           </Button>
           {addrResult && (
             <div className="border border-slate-200 bg-slate-50 rounded-sm p-4 space-y-2 text-sm">
-              <div className="flex items-center gap-2 font-bold">
+              <div className="flex flex-wrap items-center gap-2 font-bold">
                 {addrResult.resolved ? (
                   <CheckCircle size={20} className="text-green-600" />
                 ) : (
@@ -476,18 +565,31 @@ export default function CustomsTools() {
             </Button>
           </div>
           {taxResult && (
-            <div className="border border-slate-200 bg-slate-50 rounded-sm p-4 space-y-1 text-sm">
-              <div className="font-bold flex items-center gap-2">
-                {taxResult.valid ? (
-                  <CheckCircle size={20} className="text-green-600" />
-                ) : (
-                  <WarningCircle size={20} className="text-red-600" />
-                )}
-                <span>{taxResult.code} — {taxResult.valid ? "VALIDO" : "NON VALIDO"}</span>
+            <div className="border border-slate-200 bg-slate-50 rounded-sm p-4 space-y-3 text-sm">
+              <div className="space-y-1">
+                <div className="font-bold flex items-center gap-2">
+                  {taxResult.valid ? (
+                    <CheckCircle size={20} className="text-green-600" />
+                  ) : (
+                    <WarningCircle size={20} className="text-red-600" />
+                  )}
+                  <span>{taxResult.code} — {taxResult.valid ? "VALIDO" : "NON VALIDO"}</span>
+                </div>
+                {taxResult.company_name && <div><strong>Ragione sociale:</strong> {taxResult.company_name}</div>}
+                {taxResult.address && <div><strong>Indirizzo:</strong> {taxResult.address}</div>}
+                <div className="text-xs text-slate-600 pt-1">{taxResult.note}</div>
               </div>
-              {taxResult.company_name && <div><strong>Ragione sociale:</strong> {taxResult.company_name}</div>}
-              {taxResult.address && <div><strong>Indirizzo:</strong> {taxResult.address}</div>}
-              <div className="text-xs text-slate-600 pt-1">{taxResult.note}</div>
+              <div className="flex flex-wrap gap-2 pt-2 border-t border-slate-200">
+                <Button type="button" size="sm" variant="outline" onClick={() => applyTaxToProforma("sender")} className="rounded-sm">
+                  <ArrowRight size={14} className="mr-1.5" /> Usa nella Proforma (Mittente)
+                </Button>
+                <Button type="button" size="sm" variant="outline" onClick={() => applyTaxToProforma("recipient")} className="rounded-sm">
+                  <ArrowRight size={14} className="mr-1.5" /> Usa nella Proforma (Destinatario)
+                </Button>
+                <Button type="button" size="sm" variant="outline" onClick={printTaxReceipt} className="rounded-sm">
+                  <Printer size={14} className="mr-1.5" /> Stampa / Salva Ricevuta
+                </Button>
+              </div>
             </div>
           )}
         </form>
@@ -502,32 +604,54 @@ export default function CustomsTools() {
               <Input
                 value={hsQuery}
                 onChange={(e) => setHsQuery(e.target.value)}
-                placeholder="es. scarpe, vino, laptop, caffè..."
+                onKeyDown={(e) => e.key === "Enter" && handleHsSearch()}
+                placeholder="es. sciarpa, bulloni, scarpe, vino, caffè..."
               />
               <Button onClick={handleHsSearch} variant="outline" className="rounded-sm">Cerca</Button>
             </div>
+            {hsFallback && (
+              <div className="text-xs text-amber-800 bg-amber-50 border border-amber-200 p-2 rounded-sm">
+                Nessuna corrispondenza esatta: ti mostriamo le macro-categorie più comuni tra cui scegliere.
+              </div>
+            )}
             <div className="max-h-80 overflow-y-auto divide-y divide-slate-100 border border-slate-200 rounded-sm">
-              {hsItems.map((it) => (
-                <div
-                  key={it.hs}
-                  className="p-3 text-sm hover:bg-slate-50 cursor-pointer flex items-center justify-between gap-2"
-                  onClick={() => setDutyForm((f) => ({ ...f, duty_percent: it.duty_pct }))}
-                >
-                  <div>
-                    <div className="font-bold">
-                      {it.hs} · {it.category}
-                      {it.eudr && <Badge className="ml-2 bg-amber-100 text-amber-800 text-[10px]">EUDR</Badge>}
+              {hsItems.map((it) => {
+                const isSelected = selectedHs?.hs === it.hs;
+                return (
+                  <div
+                    key={it.hs}
+                    className={`p-3 text-sm cursor-pointer flex items-center justify-between gap-2 transition-colors ${
+                      isSelected
+                        ? "bg-orange-50 border-l-4 border-orange-600"
+                        : "hover:bg-slate-50 border-l-4 border-transparent"
+                    }`}
+                    onClick={() => {
+                      setSelectedHs(it);
+                      setDutyForm((f) => ({ ...f, duty_percent: it.duty_pct }));
+                    }}
+                  >
+                    <div>
+                      <div className="font-bold flex flex-wrap items-center gap-1.5">
+                        <span>{it.hs} · {it.category}</span>
+                        {it.eudr && <Badge className="bg-amber-100 text-amber-800 text-[10px]">EUDR</Badge>}
+                        {isSelected && <Badge className="bg-orange-600 text-white text-[10px]">Selezionato</Badge>}
+                      </div>
+                      <div className="text-xs text-slate-600">{it.desc}</div>
                     </div>
-                    <div className="text-xs text-slate-600">{it.desc}</div>
+                    <Badge variant="outline">~{it.duty_pct}%</Badge>
                   </div>
-                  <Badge variant="outline">~{it.duty_pct}%</Badge>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
 
           <div className="bg-white border border-slate-200 rounded-sm p-6 space-y-4">
             <h3 className="font-bold">Stima Dazi & IVA Import (Costo zero)</h3>
+            {selectedHs && (
+              <div className="text-xs bg-orange-50 border border-orange-200 text-orange-900 p-2.5 rounded-sm">
+                <strong>HS Selezionato:</strong> {selectedHs.hs} — {selectedHs.desc} (dazio medio ~{selectedHs.duty_pct}%)
+              </div>
+            )}
             <div className="grid grid-cols-2 gap-3">
               <div>
                 <Label>Paese Destinazione</Label>
@@ -558,8 +682,8 @@ export default function CustomsTools() {
                 <Label>Costo trasporto (€)</Label>
                 <Input type="number" value={dutyForm.shipping_cost_eur} onChange={(e) => setDutyForm({ ...dutyForm, shipping_cost_eur: Number(e.target.value) })} />
               </div>
-              <div>
-                <Label>Dazio stimato (%)</Label>
+              <div className="col-span-2">
+                <Label>Dazio stimato (%) — auto-compilato cliccando un HS Code a sinistra</Label>
                 <Input type="number" step="0.1" value={dutyForm.duty_percent} onChange={(e) => setDutyForm({ ...dutyForm, duty_percent: Number(e.target.value) })} />
               </div>
             </div>
@@ -568,12 +692,17 @@ export default function CustomsTools() {
             </Button>
             {dutyResult && (
               <div className="bg-slate-50 border border-slate-200 rounded-sm p-4 text-sm space-y-1">
-                <div className="font-bold text-orange-700">
+                <div className="font-bold text-orange-700 text-base">
                   Totale oneri stimati: € {dutyResult.total_customs_estimate_eur.toFixed(2)} ({dutyResult.payer})
                 </div>
                 <div>Dazi ({dutyResult.duty_percent}%): € {dutyResult.estimated_duty_eur.toFixed(2)}</div>
                 <div>{dutyResult.vat_name} ({dutyResult.vat_percent}%): € {dutyResult.estimated_vat_eur.toFixed(2)}</div>
                 <div>Sdoganamento corriere: € {dutyResult.carrier_clearance_eur.toFixed(2)}</div>
+                {dutyResult.ddp_advancement_eur > 0 && (
+                  <div className="text-slate-700 font-medium">
+                    Diritto anticipo dazi (Resa DDP): € {dutyResult.ddp_advancement_eur.toFixed(2)}
+                  </div>
+                )}
                 {dutyResult.below_de_minimis && (
                   <div className="text-green-700 font-semibold text-xs pt-1">
                     Sotto la soglia De Minimis (€ {dutyResult.de_minimis_eur}) — probabile esenzione dazi/IVA.
@@ -602,7 +731,7 @@ export default function CustomsTools() {
             </div>
             <div>
               <Label title="DAP: dazi a carico destinatario. DDP: a carico mittente. EXW/FCA: ritiro organizzato dal compratore.">
-                Incoterms (tooltip)
+                Incoterms
               </Label>
               <select className="w-full h-10 mt-1 border border-slate-300 rounded-sm px-2 text-sm bg-white" value={prof.incoterms} onChange={(e) => setProf({ ...prof, incoterms: e.target.value })}>
                 <option value="DAP">DAP (Consigliato)</option>
