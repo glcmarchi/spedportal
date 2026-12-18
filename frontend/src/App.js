@@ -1,100 +1,100 @@
-import React from "react";
-import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
-import { AuthProvider, useAuth } from "@/lib/auth";
-import { Toaster } from "sonner";
-import Layout from "@/components/Layout";
+import React from react;
+import { BrowserRouter, Routes, Route, Navigate } from react-router-dom;
+import { AuthProvider, useAuth } from @libauth;
+import { Toaster } from sonner;
+import Layout from @componentsLayout;
 
-import Login from "@/pages/Login";
-import Register from "@/pages/Register";
-import ForgotPassword from "@/pages/ForgotPassword";
-import ResetPassword from "@/pages/ResetPassword";
-import PendingApproval from "@/pages/PendingApproval";
-import Dashboard from "@/pages/Dashboard";
-import QuickQuote from "@/pages/QuickQuote";
-import NewShipment from "@/pages/NewShipment";
-import Shipments from "@/pages/Shipments";
-import ImportShipments from "@/pages/ImportShipments";
-import ShipmentDetail from "@/pages/ShipmentDetail";
-import AddressBook from "@/pages/AddressBook";
-import MyParcels from "@/pages/MyParcels";
-import Manifests from "@/pages/Manifests";
-import Billing from "@/pages/Billing";
-import TopUp from "@/pages/TopUp";
-import PaymentSuccess from "@/pages/PaymentSuccess";
-import PaymentCancel from "@/pages/PaymentCancel";
-import Support from "@/pages/Support";
-import MySubscription from "@/pages/MySubscription";
-import AdminUsers from "@/pages/AdminUsers";
-import AdminRates from "@/pages/AdminRates";
-import AdminBroadcast from "@/pages/AdminBroadcast";
-import ResellerCarriers from "@/pages/ResellerCarriers";
-import ResellerPreferences from "@/pages/ResellerPreferences";
-import SuperAdmin from "@/pages/SuperAdmin";
-import CustomsTools from "@/pages/CustomsTools";
+import Login from @pagesLogin;
+import Register from @pagesRegister;
+import ForgotPassword from @pagesForgotPassword;
+import ResetPassword from @pagesResetPassword;
+import PendingApproval from @pagesPendingApproval;
+import Dashboard from @pagesDashboard;
+import QuickQuote from @pagesQuickQuote;
+import NewShipment from @pagesNewShipment;
+import Shipments from @pagesShipments;
+import ImportShipments from @pagesImportShipments;
+import ShipmentDetail from @pagesShipmentDetail;
+import AddressBook from @pagesAddressBook;
+import MyParcels from @pagesMyParcels;
+import Manifests from @pagesManifests;
+import Billing from @pagesBilling;
+import TopUp from @pagesTopUp;
+import PaymentSuccess from @pagesPaymentSuccess;
+import PaymentCancel from @pagesPaymentCancel;
+import Support from @pagesSupport;
+import MySubscription from @pagesMySubscription;
+import AdminUsers from @pagesAdminUsers;
+import AdminRates from @pagesAdminRates;
+import AdminBroadcast from @pagesAdminBroadcast;
+import ResellerCarriers from @pagesResellerCarriers;
+import ResellerPreferences from @pagesResellerPreferences;
+import SuperAdmin from @pagesSuperAdmin;
+import CustomsTools from @pagesCustomsTools;
 
 function Protected({ children }) {
   const { user, loading } = useAuth();
-  if (loading) return <div className="min-h-screen flex items-center justify-center text-slate-500">Caricamento…</div>;
-  if (!user) return <Navigate to="/login" replace />;
+  if (loading) return div className=min-h-screen flex items-center justify-center text-slate-500Caricamento…div;
+  if (!user) return Navigate to=login replace ;
   return children;
 }
 
 function ApprovedRoute({ children }) {
   const { user } = useAuth();
-  if (user?.role === "user" && user?.status !== "approved") return <Navigate to="/pending" replace />;
-  return <Layout>{children}</Layout>;
+  if (user.role === user && user.status !== approved) return Navigate to=pending replace ;
+  return Layout{children}Layout;
 }
 
 function AdminRoute({ children }) {
   const { user } = useAuth();
-  if (!["reseller_admin", "super_admin", "admin"].includes(user?.role)) return <Navigate to="/dashboard" replace />;
-  return <Layout>{children}</Layout>;
+  if (![reseller_admin, super_admin, admin].includes(user.role)) return Navigate to=dashboard replace ;
+  return Layout{children}Layout;
 }
 
 function SuperRoute({ children }) {
   const { user } = useAuth();
-  if (user?.role !== "super_admin") return <Navigate to="/dashboard" replace />;
+  if (user.role !== super_admin) return Navigate to=dashboard replace ;
   return children;
 }
 
 export default function App() {
   return (
-    <AuthProvider>
-      <BrowserRouter>
-        <Routes>
-          <Route path="/" element={<Navigate to="/login" replace />} />
-          <Route path="/login" element={<Login />} />
-          <Route path="/register" element={<Register />} />
-          <Route path="/forgot-password" element={<ForgotPassword />} />
-          <Route path="/reset-password" element={<ResetPassword />} />
-          <Route path="/pending" element={<Protected><PendingApproval /></Protected>} />
-          <Route path="/dashboard" element={<Protected><ApprovedRoute><Dashboard /></ApprovedRoute></Protected>} />
-          <Route path="/quote" element={<Protected><ApprovedRoute><QuickQuote /></ApprovedRoute></Protected>} />
-          <Route path="/shipments/new" element={<Protected><ApprovedRoute><NewShipment /></ApprovedRoute></Protected>} />
-          <Route path="/shipments/import" element={<Protected><AdminRoute><ImportShipments /></AdminRoute></Protected>} />
-          <Route path="/shipments" element={<Protected><ApprovedRoute><Shipments /></ApprovedRoute></Protected>} />
-          <Route path="/shipments/:id" element={<Protected><ApprovedRoute><ShipmentDetail /></ApprovedRoute></Protected>} />
-          <Route path="/address-book" element={<Protected><ApprovedRoute><AddressBook /></ApprovedRoute></Protected>} />
-          <Route path="/parcels" element={<Protected><ApprovedRoute><MyParcels /></ApprovedRoute></Protected>} />
-          <Route path="/manifests" element={<Protected><ApprovedRoute><Manifests /></ApprovedRoute></Protected>} />
-          <Route path="/billing" element={<Protected><ApprovedRoute><Billing /></ApprovedRoute></Protected>} />
-          <Route path="/billing/topup" element={<Protected><ApprovedRoute><TopUp /></ApprovedRoute></Protected>} />
-          <Route path="/payment/success" element={<Protected><PaymentSuccess /></Protected>} />
-          <Route path="/payment/cancel" element={<Protected><PaymentCancel /></Protected>} />
-          <Route path="/support" element={<Protected><ApprovedRoute><Support /></ApprovedRoute></Protected>} />
-          <Route path="/admin/subscription" element={<Protected><AdminRoute><MySubscription /></AdminRoute></Protected>} />
-          <Route path="/admin/users" element={<Protected><AdminRoute><AdminUsers /></AdminRoute></Protected>} />
-          <Route path="/admin/rates" element={<Protected><AdminRoute><AdminRates /></AdminRoute></Protected>} />
-          <Route path="/admin/carriers" element={<Protected><AdminRoute><ResellerCarriers /></AdminRoute></Protected>} />
-          <Route path="/admin/preferences" element={<Protected><AdminRoute><ResellerPreferences /></AdminRoute></Protected>} />
-          <Route path="/admin/broadcasts" element={<Protected><AdminRoute><AdminBroadcast /></AdminRoute></Protected>} />
-          <Route path="/super-admin" element={<Protected><SuperRoute><SuperAdmin /></SuperRoute></Protected>} />
-          <Route path="/super" element={<Protected><SuperRoute><SuperAdmin /></SuperRoute></Protected>} />
-          <Route path="*" element={<Navigate to="/" replace />} />
-  <Route path="/customs-tools" element={<CustomsTools />} />
-        </Routes>
-      </BrowserRouter>
-      <Toaster richColors position="top-right" />
-    </AuthProvider>
+    AuthProvider
+      BrowserRouter
+        Routes
+          Route path= element={Navigate to=login replace } 
+          Route path=login element={Login } 
+          Route path=register element={Register } 
+          Route path=forgot-password element={ForgotPassword } 
+          Route path=reset-password element={ResetPassword } 
+          Route path=pending element={ProtectedPendingApproval Protected} 
+          Route path=dashboard element={ProtectedApprovedRouteDashboard ApprovedRouteProtected} 
+          Route path=quote element={ProtectedApprovedRouteQuickQuote ApprovedRouteProtected} 
+          Route path=shipmentsnew element={ProtectedApprovedRouteNewShipment ApprovedRouteProtected} 
+          Route path=shipmentsimport element={ProtectedAdminRouteImportShipments AdminRouteProtected} 
+          Route path=shipments element={ProtectedApprovedRouteShipments ApprovedRouteProtected} 
+          Route path=shipmentsid element={ProtectedApprovedRouteShipmentDetail ApprovedRouteProtected} 
+          Route path=address-book element={ProtectedApprovedRouteAddressBook ApprovedRouteProtected} 
+          Route path=parcels element={ProtectedApprovedRouteMyParcels ApprovedRouteProtected} 
+          Route path=manifests element={ProtectedApprovedRouteManifests ApprovedRouteProtected} 
+          Route path=billing element={ProtectedApprovedRouteBilling ApprovedRouteProtected} 
+          Route path=billingtopup element={ProtectedApprovedRouteTopUp ApprovedRouteProtected} 
+          Route path=paymentsuccess element={ProtectedPaymentSuccess Protected} 
+          Route path=paymentcancel element={ProtectedPaymentCancel Protected} 
+          Route path=support element={ProtectedApprovedRouteSupport ApprovedRouteProtected} 
+          Route path=adminsubscription element={ProtectedAdminRouteMySubscription AdminRouteProtected} 
+          Route path=adminusers element={ProtectedAdminRouteAdminUsers AdminRouteProtected} 
+          Route path=adminrates element={ProtectedAdminRouteAdminRates AdminRouteProtected} 
+          Route path=admincarriers element={ProtectedAdminRouteResellerCarriers AdminRouteProtected} 
+          Route path=adminpreferences element={ProtectedAdminRouteResellerPreferences AdminRouteProtected} 
+          Route path=adminbroadcasts element={ProtectedAdminRouteAdminBroadcast AdminRouteProtected} 
+          Route path=super-admin element={ProtectedSuperRouteSuperAdmin SuperRouteProtected} 
+          Route path=super element={ProtectedSuperRouteSuperAdmin SuperRouteProtected} 
+          Route path= element={Navigate to= replace } 
+  Route path=customs-tools element={CustomsTools } 
+        Routes
+      BrowserRouter
+      Toaster richColors position=top-right 
+    AuthProvider
   );
 }
