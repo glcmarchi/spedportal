@@ -64,7 +64,7 @@ export default function Layout({ children }) {
     { to: "/dashboard", icon: House, label: "Dashboard", ok: true },
     { to: "/shipments/new", icon: Package, label: "Nuova Spedizione", ok: hasShipCore },
     { to: "/quote", icon: Lightning, label: "Preventivo Rapido", ok: hasShipCore },
-    { to: "/shipments", icon: Truck, label: "Spedizioni", end: true, ok: true },
+    { to: "/shipments", icon: Truck, label: "Spedizioni", end: true, ok: hasShipCore || hasImportAccess },
     { to: "/shipments/import", icon: UploadSimple, label: "Importa Spedizioni", ok: hasImportAccess },
     { to: "/customs-tools", icon: Globe, label: "Trade & Dogana", ok: hasCustomsTools },
     { to: "/address-book", icon: AddressBook, label: "Rubrica", ok: hasShipCore && show("address_book") },
