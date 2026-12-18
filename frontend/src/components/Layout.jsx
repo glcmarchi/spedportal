@@ -10,7 +10,7 @@ import { toast } from "sonner";
 import {
   Package, Truck, AddressBook, Cube, ClipboardText, Receipt,
   Lifebuoy, Users, CurrencyEur, Megaphone, SignOut, List, X, House, Key, Lightning, LockKey, Sliders,
-  UploadSimple, Crown,
+  UploadSimple, Crown, Globe,
 } from "@phosphor-icons/react";
 
 const NavItem = ({ to, icon: Icon, label, end, onClick }) => (
@@ -57,6 +57,7 @@ export default function Layout({ children }) {
 
   const hasShipCore = isSuper || (pkgs.ship_core !== false && f.shipment_creation !== false);
   const hasImportAccess = isSuper || ((isReseller || user?.role === "admin") && (pkgs.track_alert || pkgs.audit_invoices || f.tracking_control || f.invoice_reconciliation));
+  const hasCustomsTools = isSuper || !!pkgs.customs_tools || !!f.customs_tools;
   const show = (k) => isSuper || f[k] !== false;
 
   const userNav = [
@@ -65,6 +66,7 @@ export default function Layout({ children }) {
     { to: "/quote", icon: Lightning, label: "Preventivo Rapido", ok: hasShipCore },
     { to: "/shipments", icon: Truck, label: "Spedizioni", end: true, ok: true },
     { to: "/shipments/import", icon: UploadSimple, label: "Importa Spedizioni", ok: hasImportAccess },
+    { to: "/customs-tools", icon: Globe, label: "Trade & Dogana", ok: hasCustomsTools },
     { to: "/address-book", icon: AddressBook, label: "Rubrica", ok: hasShipCore && show("address_book") },
     { to: "/parcels", icon: Cube, label: "I miei pacchi", ok: hasShipCore && show("parcels") },
     { to: "/manifests", icon: ClipboardText, label: "Manifest", ok: hasShipCore && show("manifests") },
