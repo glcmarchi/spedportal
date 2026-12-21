@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import { CountryFlag } from "@/pages/NewShipment";
 import { toast } from "sonner";
 import {
   Globe,
@@ -14,9 +15,8 @@ import {
   Info,
   Plus,
   Trash,
-  Megaphone,
-  Printer,
   ArrowRight,
+  DownloadSimple,
 } from "@phosphor-icons/react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -35,48 +35,48 @@ const Badge = ({ children, className = "", variant }) => (
 );
 
 const TABS = [
-  { id: "controller", label: "Controllore Tratte & Avvisi", icon: Globe },
+  { id: "controller", label: "Controllore Tratte", icon: Globe },
   { id: "address", label: "Validatore Indirizzi", icon: MagnifyingGlass },
   { id: "tax", label: "VIES & EORI", icon: ShieldCheck },
   { id: "duties", label: "HS & Stima Dazi", icon: Calculator },
-  { id: "proforma", label: "Proforma PDF", icon: FilePdf },
+  { id: "proforma", label: "Proforma & Dual Use PDF", icon: FilePdf },
   { id: "mrn", label: "Registro CDE / MRN", icon: UploadSimple },
 ];
 
 const COUNTRIES = [
-  { code: "SA", label: "🇸🇦 Arabia Saudita (SA)" },
-  { code: "AR", label: "🇦🇷 Argentina (AR)" },
-  { code: "AU", label: "🇦🇺 Australia (AU)" },
-  { code: "BR", label: "🇧🇷 Brasile (BR)" },
-  { code: "CA", label: "🇨🇦 Canada (CA)" },
-  { code: "CL", label: "🇨🇱 Cile (CL)" },
-  { code: "CN", label: "🇨🇳 Cina (CN)" },
-  { code: "CO", label: "🇨🇴 Colombia (CO)" },
-  { code: "KR", label: "🇰🇷 Corea del Sud (KR)" },
-  { code: "AE", label: "🇦🇪 Emirati Arabi Uniti (AE)" },
-  { code: "JP", label: "🇯🇵 Giappone (JP)" },
-  { code: "HK", label: "🇭🇰 Hong Kong (HK)" },
-  { code: "IN", label: "🇮🇳 India (IN)" },
-  { code: "MX", label: "🇲🇽 Messico (MX)" },
-  { code: "NO", label: "🇳🇴 Norvegia (NO)" },
-  { code: "PE", label: "🇵🇪 Perù (PE)" },
-  { code: "GB", label: "🇬🇧 Regno Unito (GB)" },
-  { code: "SG", label: "🇸🇬 Singapore (SG)" },
-  { code: "US", label: "🇺🇸 Stati Uniti (US)" },
-  { code: "ZA", label: "🇿🇦 Sudafrica (ZA)" },
-  { code: "CH", label: "🇨🇭 Svizzera (CH)" },
-  { code: "TR", label: "🇹🇷 Turchia (TR)" },
+  { code: "SA", label: "Arabia Saudita (SA)" },
+  { code: "AR", label: "Argentina (AR)" },
+  { code: "AU", label: "Australia (AU)" },
+  { code: "BR", label: "Brasile (BR)" },
+  { code: "CA", label: "Canada (CA)" },
+  { code: "CL", label: "Cile (CL)" },
+  { code: "CN", label: "Cina (CN)" },
+  { code: "CO", label: "Colombia (CO)" },
+  { code: "KR", label: "Corea del Sud (KR)" },
+  { code: "AE", label: "Emirati Arabi Uniti (AE)" },
+  { code: "JP", label: "Giappone (JP)" },
+  { code: "HK", label: "Hong Kong (HK)" },
+  { code: "IN", label: "India (IN)" },
+  { code: "IT", label: "Italia (IT)" },
+  { code: "MX", label: "Messico (MX)" },
+  { code: "NO", label: "Norvegia (NO)" },
+  { code: "PE", label: "Perù (PE)" },
+  { code: "GB", label: "Regno Unito (GB)" },
+  { code: "SG", label: "Singapore (SG)" },
+  { code: "US", label: "Stati Uniti (US)" },
+  { code: "ZA", label: "Sudafrica (ZA)" },
+  { code: "CH", label: "Svizzera (CH)" },
+  { code: "TR", label: "Turchia (TR)" },
 ];
 
 export default function CustomsTools() {
   const { user } = useAuth();
   const [tab, setTab] = useState("controller");
 
-  // 1. Controllore Corrieri & Bacheca Avvisi
+  // 1. Controllore Corrieri
   const [ruleCountry, setRuleCountry] = useState("BR");
   const [ruleData, setRuleData] = useState(null);
   const [ruleLoading, setRuleLoading] = useState(false);
-  const [alerts, setAlerts] = useState([]);
 
   // 2. Validatore Indirizzi
   const [addrForm, setAddrForm] = useState({
@@ -110,7 +110,7 @@ export default function CustomsTools() {
   });
   const [dutyResult, setDutyResult] = useState(null);
 
-  // 5. Proforma PDF
+  // 5. Proforma & Dual Use PDF
   const [signatureB64, setSignatureB64] = useState("");
   const [prof, setProf] = useState({
     doc_type: "PROFORMA INVOICE",
@@ -173,18 +173,20 @@ export default function CustomsTools() {
   }, [ruleCountry]);
 
   useEffect(() => {
-    api.get("/customs-tools/alerts").then((r) => setAlerts(r.data || [])).catch(() => {});
-  }, []);
-
-  useEffect(() => {
     if (tab === "duties" && hsItems.length === 0) {
-      api.get("/customs-tools/hs-search?q=").then((r) => {
-        setHsItems(r.data.items || []);
-        setHsFallback(!!r.data.fallback);
-      }).catch(() => {});
+      api
+        .get("/customs-tools/hs-search?q=")
+        .then((r) => {
+          setHsItems(r.data.items || []);
+          setHsFallback(!!r.data.fallback);
+        })
+        .catch(() => {});
     }
     if (tab === "mrn") {
-      api.get("/customs-tools/mrn/records").then((r) => setMrnRecords(r.data || [])).catch(() => {});
+      api
+        .get("/customs-tools/mrn/records")
+        .then((r) => setMrnRecords(r.data || []))
+        .catch(() => {});
     }
   }, [tab]);
 
@@ -241,25 +243,20 @@ export default function CustomsTools() {
     setTab("proforma");
   };
 
-  const printTaxReceipt = () => {
-    if (!taxResult) return;
-    const w = window.open("", "_blank", "width=640,height=520");
-    if (!w) return;
-    w.document.write(`
-      <html><head><title>Ricevuta Verifica ${taxResult.code}</title></head>
-      <body style="font-family: sans-serif; padding: 32px; color: #0f172a;">
-        <h2 style="margin:0 0 8px 0;">Ricevuta Verifica ${taxResult.kind === "eori" ? "EORI UE" : "P.IVA VIES UE"}</h2>
-        <p style="font-size:12px; color:#64748b; margin-top:0;">Data/Ora consultazione: ${taxResult.request_date || new Date().toISOString()}</p>
-        <hr style="margin:16px 0; border:none; border-top:1px solid #cbd5e1;" />
-        <p><strong>Codice:</strong> ${taxResult.code}</p>
-        <p><strong>Esito:</strong> ${taxResult.valid ? "VALIDO" : "NON VALIDO"}</p>
-        <p><strong>Ragione Sociale:</strong> ${taxResult.company_name || "-"}</p>
-        <p><strong>Indirizzo:</strong> ${taxResult.address || "-"}</p>
-        <p><strong>Note:</strong> ${taxResult.note || ""}</p>
-        <button onclick="window.print()" style="margin-top:24px; padding:8px 16px;">Stampa / Salva PDF</button>
-      </body></html>
-    `);
-    w.document.close();
+  const downloadOfficialViesReceipt = async () => {
+    if (!taxResult?.id) return;
+    try {
+      const r = await api.get(`/customs-tools/vies-receipt/${taxResult.id}`, { responseType: "blob" });
+      const url = window.URL.createObjectURL(new Blob([r.data], { type: "application/pdf" }));
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `VIES_${taxResult.code}.pdf`;
+      a.click();
+      window.URL.revokeObjectURL(url);
+      toast.success("Ricevuta ufficiale VIES scaricata!");
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || "Errore download ricevuta VIES");
+    }
   };
 
   const handleHsSearch = async () => {
@@ -299,9 +296,35 @@ export default function CustomsTools() {
       a.download = `${prof.invoice_number || "PROFORMA"}.pdf`;
       a.click();
       window.URL.revokeObjectURL(url);
-      toast.success("PDF generato e scaricato!");
+      toast.success("PDF Proforma generato e scaricato!");
     } catch (err) {
       toast.error(err?.response?.data?.detail || "Errore generazione PDF");
+    }
+  };
+
+  const handleGenerateDualUse = async () => {
+    try {
+      const payload = {
+        sender_name: prof.sender_name,
+        sender_vat: prof.sender_vat,
+        sender_eori: prof.sender_eori,
+        sender_address: prof.sender_address,
+        sender_city_zip: prof.sender_city_zip,
+        invoice_number: prof.invoice_number,
+        invoice_date: prof.invoice_date,
+        destination_country: prof.recipient_country,
+        signature_base64: signatureB64,
+      };
+      const r = await api.post("/customs-tools/generate-dual-use-pdf", payload, { responseType: "blob" });
+      const url = window.URL.createObjectURL(new Blob([r.data], { type: "application/pdf" }));
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `DualUse_${prof.invoice_number || "export"}.pdf`;
+      a.click();
+      window.URL.revokeObjectURL(url);
+      toast.success("Dichiarazione Dual Use PDF scaricata!");
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || "Errore generazione Dual Use PDF");
     }
   };
 
@@ -339,7 +362,7 @@ export default function CustomsTools() {
           Trade & Dogana Tools
         </h1>
         <p className="text-sm text-slate-600 mt-1">
-          Controllore tratte, avvisi operativi corrieri, validazione indirizzi, verifica VIES/EORI, stima dazi, Proforma PDF (EUDR/PID) e Registro CDE/MRN.
+          Controllore tratte, validazione indirizzi (FedEx/UPS), verifica VIES/EORI con ricevuta PDF ufficiale, stima dazi, Proforma/Dual Use PDF e Registro CDE/MRN.
         </p>
       </div>
 
@@ -357,112 +380,91 @@ export default function CustomsTools() {
         ))}
       </div>
 
-      {/* TAB 1: CONTROLLORE TRATTE & BACHECA AVVISI */}
+      {/* TAB 1: CONTROLLORE TRATTE */}
       {tab === "controller" && (
-        <div className="space-y-6">
-          <div className="bg-white border border-slate-200 rounded-sm p-6 space-y-4">
-            <div className="flex flex-wrap items-end gap-4">
-              <div className="w-72">
-                <Label>Paese di destinazione</Label>
+        <div className="bg-white border border-slate-200 rounded-sm p-6 space-y-4">
+          <div className="flex flex-wrap items-end gap-4">
+            <div className="w-72">
+              <Label>Paese di destinazione</Label>
+              <div className="mt-1 flex items-center gap-2 border border-slate-300 rounded-sm px-2.5 h-10 bg-white">
+                <CountryFlag code={ruleCountry} />
                 <select
-                  className="w-full h-10 mt-1 border border-slate-300 rounded-sm px-3 text-sm bg-white"
+                  className="w-full bg-transparent text-sm outline-none"
                   value={ruleCountry}
                   onChange={(e) => setRuleCountry(e.target.value)}
                 >
-                  {COUNTRIES.map((c) => (
+                  {COUNTRIES.filter((c) => c.code !== "IT").map((c) => (
                     <option key={c.code} value={c.code}>
                       {c.label}
                     </option>
                   ))}
                 </select>
               </div>
-              {ruleLoading && <span className="text-sm text-slate-500">Caricamento...</span>}
             </div>
-
-            {ruleData && (
-              <div className="space-y-4 pt-2">
-                <div className="bg-slate-50 border border-slate-200 rounded-sm p-4 text-sm space-y-1.5">
-                  <div className="font-bold flex items-center gap-2 text-slate-900">
-                    <Info size={18} className="text-orange-600 shrink-0" />
-                    <span>Codice fiscale destinatario: {ruleData.tax_id_label}</span>
-                  </div>
-                  <p className="text-slate-700 text-xs leading-relaxed">{ruleData.tax_id_help}</p>
-                  <div className="pt-2 flex flex-wrap gap-3 text-xs">
-                    <Badge variant="outline">
-                      De Minimis: {ruleData.de_minimis_eur >= 99999 ? "Porto Franco" : `€ ${ruleData.de_minimis_eur}`}
-                    </Badge>
-                    <Badge variant="outline">
-                      {ruleData.vat_name}: {ruleData.vat_pct}%
-                    </Badge>
-                    <Badge variant="outline">Oneri sdoganamento medi: € {ruleData.clearance_fee_eur}</Badge>
-                  </div>
-                </div>
-
-                {(ruleData.general_alerts || []).map((a, i) => (
-                  <div key={i} className="flex items-start gap-2 text-sm bg-amber-50 border border-amber-200 text-amber-900 p-3 rounded-sm">
-                    <WarningCircle size={18} className="shrink-0 mt-0.5" />
-                    <span>{a}</span>
-                  </div>
-                ))}
-
-                <div className="grid md:grid-cols-2 gap-3">
-                  {Object.entries(ruleData.carriers || {}).map(([cid, info]) => (
-                    <div key={cid} className="border border-slate-200 rounded-sm p-4 space-y-2">
-                      <div className="flex items-center justify-between">
-                        <span className="font-black uppercase">{cid === "tnt" ? "FedEx" : cid}</span>
-                        <Badge
-                          className={
-                            info.status === "green"
-                              ? "bg-green-100 text-green-800"
-                              : info.status === "red"
-                              ? "bg-red-100 text-red-800"
-                              : "bg-amber-100 text-amber-800"
-                          }
-                        >
-                          {info.paperless ? "Paperless OK" : "Copie Cartacee"}
-                        </Badge>
-                      </div>
-                      <p className="text-xs text-slate-600">{info.note}</p>
-                      <div className="text-xs text-slate-500 pt-1">
-                        Max {info.max_kg} kg · Resa DDP: {info.ddp_allowed ? "Ammessa" : "Non ammessa"}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
+            {ruleLoading && <span className="text-sm text-slate-500">Caricamento...</span>}
           </div>
 
-          {/* Bacheca Interna Avvisi Corrieri */}
-          <div className="bg-white border border-slate-200 rounded-sm p-6 space-y-3">
-            <div className="flex items-center gap-2 font-bold text-slate-900">
-              <Megaphone size={18} className="text-orange-600" />
-              Avvisi Operativi & Scioperi Corrieri
-            </div>
-            {alerts.length === 0 ? (
-              <p className="text-xs text-slate-500">
-                Nessun avviso straordinario o blocco attivo al momento. Tutte le reti corrieri risultano regolari.
-              </p>
-            ) : (
-              <div className="space-y-2">
-                {alerts.map((al) => (
-                  <div key={al.id} className="border border-amber-200 bg-amber-50/70 rounded-sm p-3 text-sm">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-bold text-amber-900">{al.title}</span>
-                      {al.carrier && <Badge variant="outline">{al.carrier.toUpperCase()}</Badge>}
+          {ruleData && (
+            <div className="space-y-4 pt-2">
+              <div className="bg-slate-50 border border-slate-200 rounded-sm p-4 text-sm space-y-1.5">
+                <div className="font-bold flex items-center gap-2 text-slate-900">
+                  <Info size={18} className="text-orange-600 shrink-0" />
+                  <span>Codice fiscale destinatario: {ruleData.tax_id_label}</span>
+                </div>
+                <p className="text-slate-700 text-xs leading-relaxed">{ruleData.tax_id_help}</p>
+                <div className="pt-2 flex flex-wrap gap-3 text-xs">
+                  <Badge variant="outline">
+                    De Minimis: {ruleData.de_minimis_eur >= 99999 ? "Porto Franco" : `€ ${ruleData.de_minimis_eur}`}
+                  </Badge>
+                  <Badge variant="outline">
+                    {ruleData.vat_name}: {ruleData.vat_pct}%
+                  </Badge>
+                  <Badge variant="outline">Oneri sdoganamento medi: € {ruleData.clearance_fee_eur}</Badge>
+                </div>
+              </div>
+
+              {(ruleData.general_alerts || []).map((a, i) => (
+                <div key={i} className="flex items-start gap-2 text-sm bg-amber-50 border border-amber-200 text-amber-900 p-3 rounded-sm">
+                  <WarningCircle size={18} className="shrink-0 mt-0.5" />
+                  <span>{a}</span>
+                </div>
+              ))}
+
+              <div className="grid md:grid-cols-2 gap-3">
+                {Object.entries(ruleData.carriers || {}).map(([cid, info]) => (
+                  <div key={cid} className="border border-slate-200 rounded-sm p-4 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="font-black uppercase">{cid === "tnt" ? "FedEx" : cid}</span>
+                      <Badge
+                        className={
+                          info.status === "green"
+                            ? "bg-green-100 text-green-800"
+                            : info.status === "red"
+                            ? "bg-red-100 text-red-800"
+                            : "bg-amber-100 text-amber-800"
+                        }
+                      >
+                        {info.paperless ? "Paperless OK" : "Copie Cartacee"}
+                      </Badge>
                     </div>
-                    <p className="text-xs text-amber-800 mt-1">{al.message}</p>
+                    <p className="text-xs text-slate-600">{info.note}</p>
+                    <div className="text-xs text-slate-500 pt-1">
+                      Max {info.max_kg} kg · Resa DDP: {info.ddp_allowed ? "Ammessa" : "Non ammessa"}
+                    </div>
                   </div>
                 ))}
               </div>
-            )}
-          </div>
+            </div>
+          )}
         </div>
       )}
 
       {/* TAB 2: VALIDATORE INDIRIZZI */}
       {tab === "address" && (
         <form onSubmit={handleValidateAddress} className="bg-white border border-slate-200 rounded-sm p-6 space-y-4">
+          <p className="text-xs text-slate-600">
+            Interroga in automatico i connettori di piattaforma <strong>FedEx / UPS</strong> (anche senza il pacchetto Ship Core) per verificare la correttezza dell&apos;indirizzo e la classificazione <strong>Residenziale / Commerciale</strong>.
+          </p>
           <div className="grid md:grid-cols-3 gap-4">
             <div className="md:col-span-2">
               <Label>Via e numero civico</Label>
@@ -500,13 +502,21 @@ export default function CustomsTools() {
               />
             </div>
             <div>
-              <Label>Paese (ISO 2 lettere)</Label>
-              <Input
-                value={addrForm.country}
-                onChange={(e) => setAddrForm({ ...addrForm, country: e.target.value.toUpperCase() })}
-                maxLength={2}
-                required
-              />
+              <Label>Paese</Label>
+              <div className="mt-1 flex items-center gap-2 border border-slate-300 rounded-sm px-2.5 h-10 bg-white">
+                <CountryFlag code={addrForm.country} />
+                <select
+                  className="w-full bg-transparent text-sm outline-none"
+                  value={addrForm.country}
+                  onChange={(e) => setAddrForm({ ...addrForm, country: e.target.value })}
+                >
+                  {COUNTRIES.map((c) => (
+                    <option key={c.code} value={c.code}>
+                      {c.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
           </div>
           <Button type="submit" disabled={addrLoading} className="bg-orange-600 hover:bg-orange-700 rounded-sm">
@@ -536,8 +546,8 @@ export default function CustomsTools() {
       {tab === "tax" && (
         <form onSubmit={handleVerifyTax} className="bg-white border border-slate-200 rounded-sm p-6 space-y-4">
           <p className="text-xs text-slate-600">
-            <strong>VIES:</strong> verifica Partite IVA intra-UE per fatturazione non imponibile.{" "}
-            <strong>EORI:</strong> codice doganale obbligatorio per spedizioni Extra-UE (da riportare in Proforma).
+            <strong>VIES:</strong> verifica Partite IVA intra-UE con salvataggio lato server e ricevuta PDF ufficiale (con <code>requestIdentifier</code> UE).{" "}
+            <strong>EORI:</strong> codice doganale obbligatorio per spedizioni Extra-UE.
           </p>
           <div className="flex flex-wrap items-end gap-3">
             <div className="w-40">
@@ -577,6 +587,11 @@ export default function CustomsTools() {
                 </div>
                 {taxResult.company_name && <div><strong>Ragione sociale:</strong> {taxResult.company_name}</div>}
                 {taxResult.address && <div><strong>Indirizzo:</strong> {taxResult.address}</div>}
+                {taxResult.request_identifier && (
+                  <div className="text-xs font-mono text-slate-600">
+                    <strong>requestIdentifier UE:</strong> {taxResult.request_identifier}
+                  </div>
+                )}
                 <div className="text-xs text-slate-600 pt-1">{taxResult.note}</div>
               </div>
               <div className="flex flex-wrap gap-2 pt-2 border-t border-slate-200">
@@ -586,8 +601,8 @@ export default function CustomsTools() {
                 <Button type="button" size="sm" variant="outline" onClick={() => applyTaxToProforma("recipient")} className="rounded-sm">
                   <ArrowRight size={14} className="mr-1.5" /> Usa nella Proforma (Destinatario)
                 </Button>
-                <Button type="button" size="sm" variant="outline" onClick={printTaxReceipt} className="rounded-sm">
-                  <Printer size={14} className="mr-1.5" /> Stampa / Salva Ricevuta
+                <Button type="button" size="sm" className="bg-slate-900 hover:bg-slate-800 rounded-sm" onClick={downloadOfficialViesReceipt}>
+                  <DownloadSimple size={14} className="mr-1.5" /> Scarica Ricevuta Ufficiale PDF
                 </Button>
               </div>
             </div>
@@ -655,13 +670,20 @@ export default function CustomsTools() {
             <div className="grid grid-cols-2 gap-3">
               <div>
                 <Label>Paese Destinazione</Label>
-                <select
-                  className="w-full h-10 mt-1 border border-slate-300 rounded-sm px-3 text-sm bg-white"
-                  value={dutyForm.destination_country}
-                  onChange={(e) => setDutyForm({ ...dutyForm, destination_country: e.target.value })}
-                >
-                  {COUNTRIES.map((c) => <option key={c.code} value={c.code}>{c.label}</option>)}
-                </select>
+                <div className="mt-1 flex items-center gap-2 border border-slate-300 rounded-sm px-2.5 h-10 bg-white">
+                  <CountryFlag code={dutyForm.destination_country} />
+                  <select
+                    className="w-full bg-transparent text-sm outline-none"
+                    value={dutyForm.destination_country}
+                    onChange={(e) => setDutyForm({ ...dutyForm, destination_country: e.target.value })}
+                  >
+                    {COUNTRIES.filter((c) => c.code !== "IT").map((c) => (
+                      <option key={c.code} value={c.code}>
+                        {c.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
               <div>
                 <Label>Incoterms</Label>
@@ -695,7 +717,7 @@ export default function CustomsTools() {
                 <div className="font-bold text-orange-700 text-base">
                   Totale oneri stimati: € {dutyResult.total_customs_estimate_eur.toFixed(2)} ({dutyResult.payer})
                 </div>
-                <div>Dazi ({dutyResult.duty_percent}%): € {dutyResult.estimated_duty_eur.toFixed(2)}</div>
+                <div>Dazi ({dutyResult.duty_percent}% su base CIF € {dutyResult.cif_value_eur.toFixed(2)}): € {dutyResult.estimated_duty_eur.toFixed(2)}</div>
                 <div>{dutyResult.vat_name} ({dutyResult.vat_percent}%): € {dutyResult.estimated_vat_eur.toFixed(2)}</div>
                 <div>Sdoganamento corriere: € {dutyResult.carrier_clearance_eur.toFixed(2)}</div>
                 {dutyResult.ddp_advancement_eur > 0 && (
@@ -714,7 +736,7 @@ export default function CustomsTools() {
         </div>
       )}
 
-      {/* TAB 5: PROFORMA PDF */}
+      {/* TAB 5: PROFORMA & DUAL USE PDF */}
       {tab === "proforma" && (
         <div className="bg-white border border-slate-200 rounded-sm p-6 space-y-5">
           <div className="grid md:grid-cols-4 gap-3">
@@ -848,10 +870,16 @@ export default function CustomsTools() {
                 <input type="file" accept="image/png,image/jpeg" onChange={handleSignatureUpload} className="ml-1" />
               </div>
             </div>
-            <Button onClick={handleGenerateProforma} className="bg-orange-600 hover:bg-orange-700 rounded-sm">
-              <FilePdf size={18} className="mr-2" />
-              Genera & Scarica PDF
-            </Button>
+            <div className="flex flex-wrap gap-2">
+              <Button variant="outline" onClick={handleGenerateDualUse} className="rounded-sm">
+                <FilePdf size={18} className="mr-2 text-slate-700" />
+                Scarica Dual Use PDF
+              </Button>
+              <Button onClick={handleGenerateProforma} className="bg-orange-600 hover:bg-orange-700 rounded-sm">
+                <FilePdf size={18} className="mr-2" />
+                Genera Proforma PDF
+              </Button>
+            </div>
           </div>
         </div>
       )}
