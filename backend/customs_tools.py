@@ -45,7 +45,7 @@ async def _ensure_customs_tools_enabled(user: dict):
 
 
 # =========================================================================
-# 1. CONTROLLORE CORRIERI, REGOLE DESTINAZIONE & SERVICE ALERTS INTERNI
+# 1. CONTROLLORE CORRIERI, REGOLE DESTINAZIONE & SERVICE ALERTS
 # =========================================================================
 
 COUNTRY_CARRIER_RULES: Dict[str, Dict[str, Any]] = {
@@ -75,9 +75,7 @@ COUNTRY_CARRIER_RULES: Dict[str, Dict[str, Any]] = {
         "vat_name": "IVA Argentina",
         "vat_pct": 21.0,
         "clearance_fee_eur": 25.0,
-        "general_alerts": [
-            "Obbligatorio indicare CUIT/CUIL/DNI del destinatario in fattura.",
-        ],
+        "general_alerts": ["Obbligatorio indicare CUIT/CUIL/DNI del destinatario in fattura."],
         "carriers": {
             "ups": {"paperless": False, "ddp_allowed": False, "max_kg": 70, "status": "red", "note": "Paperless NON supportato in Sudamerica: allegare 3 copie cartacee firmate."},
             "dhl": {"paperless": True, "ddp_allowed": False, "max_kg": 70, "status": "yellow", "note": "Consigliate 2 copie cartacee di backup + CUIT/CUIL."},
@@ -92,9 +90,7 @@ COUNTRY_CARRIER_RULES: Dict[str, Dict[str, Any]] = {
         "vat_name": "GST Australia",
         "vat_pct": 10.0,
         "clearance_fee_eur": 20.0,
-        "general_alerts": [
-            "Esenzione standard fino a AUD 1.000 (circa €600). Controlli biosecurity molto severi su legno, alimenti e prodotti di origine animale/vegetale.",
-        ],
+        "general_alerts": ["Esenzione standard fino a AUD 1.000 (circa €600). Controlli biosecurity molto severi su legno e alimenti."],
         "carriers": {
             "dhl": {"paperless": True, "ddp_allowed": True, "max_kg": 70, "status": "green", "note": "PLT attivo."},
             "tnt": {"paperless": True, "ddp_allowed": True, "max_kg": 68, "status": "green", "note": "ETD attivo."},
@@ -122,14 +118,12 @@ COUNTRY_CARRIER_RULES: Dict[str, Dict[str, Any]] = {
     "CA": {
         "country_name": "Canada (CA)",
         "tax_id_label": "BN (Business Number) / GST",
-        "tax_id_help": "Codice fiscale per aziende importatrici in Canada (rilasciato dalla Canada Revenue Agency). Per privati non richiesto su valori bassi.",
+        "tax_id_help": "Codice fiscale per aziende importatrici in Canada (rilasciato dalla Canada Revenue Agency).",
         "de_minimis_eur": 25.0,
         "vat_name": "GST / HST Canada",
         "vat_pct": 5.0,
         "clearance_fee_eur": 18.0,
-        "general_alerts": [
-            "Soglia De Minimis bassa (~CAD 40 per dazi/tasse standard su corrieri express).",
-        ],
+        "general_alerts": ["Soglia De Minimis bassa (~CAD 40 per dazi/tasse standard su corrieri express)."],
         "carriers": {
             "dhl": {"paperless": True, "ddp_allowed": True, "max_kg": 70, "status": "green", "note": "PLT attivo."},
             "tnt": {"paperless": True, "ddp_allowed": True, "max_kg": 68, "status": "green", "note": "ETD attivo."},
@@ -158,7 +152,7 @@ COUNTRY_CARRIER_RULES: Dict[str, Dict[str, Any]] = {
     "CL": {
         "country_name": "Cile (CL)",
         "tax_id_label": "RUT (Rol Único Tributario)",
-        "tax_id_help": "Codice fiscale cileno (aziende e privati). Obbligatorio per lo sdoganamento: va richiesto al destinatario.",
+        "tax_id_help": "Codice fiscale cileno (aziende e privati). Obbligatorio per lo sdoganamento.",
         "de_minimis_eur": 35.0,
         "vat_name": "IVA Cile",
         "vat_pct": 19.0,
@@ -173,14 +167,12 @@ COUNTRY_CARRIER_RULES: Dict[str, Dict[str, Any]] = {
     "CN": {
         "country_name": "Cina (CN)",
         "tax_id_label": "USCI / CR Code Importatore",
-        "tax_id_help": "USCI (18 caratteri) è il codice unificato delle aziende cinesi; CR Code è il codice di registrazione doganale. Si richiedono all'importatore cinese.",
+        "tax_id_help": "USCI (18 caratteri) è il codice unificato delle aziende cinesi; CR Code è il codice di registrazione doganale.",
         "de_minimis_eur": 0.0,
         "vat_name": "Import VAT Cina",
         "vat_pct": 13.0,
         "clearance_fee_eur": 25.0,
-        "general_alerts": [
-            "Richiesto codice CR/USCI dell'importatore e HS Code a 8-10 cifre.",
-        ],
+        "general_alerts": ["Richiesto codice CR/USCI dell'importatore e HS Code a 8-10 cifre."],
         "carriers": {
             "dhl": {"paperless": True, "ddp_allowed": True, "max_kg": 70, "status": "yellow", "note": "PLT attivo. Obbligatoria descrizione tecnica precisa in inglese."},
             "tnt": {"paperless": True, "ddp_allowed": True, "max_kg": 68, "status": "yellow", "note": "ETD attivo. Allegare scheda tecnica se elettronica."},
@@ -190,7 +182,7 @@ COUNTRY_CARRIER_RULES: Dict[str, Dict[str, Any]] = {
     "CO": {
         "country_name": "Colombia (CO)",
         "tax_id_label": "NIT (Aziende) / Cédula (Privati)",
-        "tax_id_help": "Identificativo fiscale colombiano obbligatorio in fattura. Va richiesto al destinatario.",
+        "tax_id_help": "Identificativo fiscale colombiano obbligatorio in fattura.",
         "de_minimis_eur": 180.0,
         "vat_name": "IVA Colombia",
         "vat_pct": 19.0,
@@ -204,7 +196,7 @@ COUNTRY_CARRIER_RULES: Dict[str, Dict[str, Any]] = {
     "GB": {
         "country_name": "Regno Unito (GB)",
         "tax_id_label": "UK VAT / EORI GB",
-        "tax_id_help": "Richiesto per sdoganamento B2B (inizia con GB seguito da 9 o 12 cifre). Va richiesto all'azienda destinataria inglese.",
+        "tax_id_help": "Richiesto per sdoganamento B2B (inizia con GB seguito da 9 o 12 cifre).",
         "de_minimis_eur": 155.0,
         "vat_name": "UK VAT",
         "vat_pct": 20.0,
@@ -238,14 +230,12 @@ COUNTRY_CARRIER_RULES: Dict[str, Dict[str, Any]] = {
     "IN": {
         "country_name": "India (IN)",
         "tax_id_label": "IEC / GSTIN (Aziende) + KYC",
-        "tax_id_help": "IEC (Importer Exporter Code) e GSTIN vanno richiesti all'azienda indiana. Il destinatario deve anche completare la procedura KYC (documento identità + procura) direttamente sul portale del corriere prima dello sdoganamento.",
+        "tax_id_help": "IEC e GSTIN vanno richiesti all'azienda indiana. Il destinatario deve completare la procedura KYC sul portale del corriere prima dello sdoganamento.",
         "de_minimis_eur": 0.0,
         "vat_name": "IGST India",
         "vat_pct": 18.0,
         "clearance_fee_eur": 22.0,
-        "general_alerts": [
-            "Procedura KYC (Know Your Customer) obbligatoria per il destinatario prima dell'arrivo in dogana.",
-        ],
+        "general_alerts": ["Procedura KYC (Know Your Customer) obbligatoria per il destinatario prima dell'arrivo in dogana."],
         "carriers": {
             "dhl": {"paperless": True, "ddp_allowed": False, "max_kg": 70, "status": "yellow", "note": "KYC obbligatorio del destinatario."},
             "tnt": {"paperless": True, "ddp_allowed": False, "max_kg": 68, "status": "yellow", "note": "KYC obbligatorio del destinatario."},
@@ -255,7 +245,7 @@ COUNTRY_CARRIER_RULES: Dict[str, Dict[str, Any]] = {
     "JP": {
         "country_name": "Giappone (JP)",
         "tax_id_label": "Corporate Number (opzionale)",
-        "tax_id_help": "Per import B2B può essere richiesto il codice importatore giapponese; normalmente basta telefono ed email del destinatario.",
+        "tax_id_help": "Normalmente basta telefono ed email del destinatario.",
         "de_minimis_eur": 60.0,
         "vat_name": "Consumption Tax JP",
         "vat_pct": 10.0,
@@ -270,7 +260,7 @@ COUNTRY_CARRIER_RULES: Dict[str, Dict[str, Any]] = {
     "KR": {
         "country_name": "Corea del Sud (KR)",
         "tax_id_label": "PCCC (Privati) / BRN (Aziende)",
-        "tax_id_help": "Il PCCC (Personal Customs Clearance Code, formato P + 12 cifre) è obbligatorio per i privati in Corea del Sud: va chiesto al destinatario.",
+        "tax_id_help": "Il PCCC (P + 12 cifre) è obbligatorio per i privati in Corea del Sud: va chiesto al destinatario.",
         "de_minimis_eur": 135.0,
         "vat_name": "VAT Corea del Sud",
         "vat_pct": 10.0,
@@ -285,7 +275,7 @@ COUNTRY_CARRIER_RULES: Dict[str, Dict[str, Any]] = {
     "MX": {
         "country_name": "Messico (MX)",
         "tax_id_label": "RFC (Registro Federal de Contribuyentes)",
-        "tax_id_help": "Codice fiscale messicano (12-13 caratteri). Obbligatorio per sdoganamento commerciale: si richiede al destinatario.",
+        "tax_id_help": "Codice fiscale messicano (12-13 caratteri). Obbligatorio per sdoganamento commerciale.",
         "de_minimis_eur": 45.0,
         "vat_name": "IVA Messico",
         "vat_pct": 16.0,
@@ -300,7 +290,7 @@ COUNTRY_CARRIER_RULES: Dict[str, Dict[str, Any]] = {
     "NO": {
         "country_name": "Norvegia (NO)",
         "tax_id_label": "Organisasjonsnummer / VOEC",
-        "tax_id_help": "Per aziende norvegesi serve il numero organizzazione (9 cifre). Per e-commerce sotto 3.000 NOK esiste il regime VOEC.",
+        "tax_id_help": "Per aziende norvegesi serve il numero organizzazione (9 cifre).",
         "de_minimis_eur": 0.0,
         "vat_name": "MVA Norvegia",
         "vat_pct": 25.0,
@@ -315,7 +305,7 @@ COUNTRY_CARRIER_RULES: Dict[str, Dict[str, Any]] = {
     "PE": {
         "country_name": "Perù (PE)",
         "tax_id_label": "RUC (Aziende) / DNI (Privati)",
-        "tax_id_help": "Codice fiscale peruviano obbligatorio in fattura. Va richiesto al destinatario.",
+        "tax_id_help": "Codice fiscale peruviano obbligatorio in fattura.",
         "de_minimis_eur": 180.0,
         "vat_name": "IGV Perù",
         "vat_pct": 18.0,
@@ -329,7 +319,7 @@ COUNTRY_CARRIER_RULES: Dict[str, Dict[str, Any]] = {
     "SA": {
         "country_name": "Arabia Saudita (SA)",
         "tax_id_label": "CR Number / VAT Number / National ID",
-        "tax_id_help": "Per aziende serve il CR Number (Commercial Registration); per privati il National ID o Iqama. Va richiesto al destinatario.",
+        "tax_id_help": "Per aziende serve il CR Number; per privati il National ID o Iqama.",
         "de_minimis_eur": 0.0,
         "vat_name": "VAT Arabia Saudita",
         "vat_pct": 15.0,
@@ -344,7 +334,7 @@ COUNTRY_CARRIER_RULES: Dict[str, Dict[str, Any]] = {
     "SG": {
         "country_name": "Singapore (SG)",
         "tax_id_label": "UEN (Unique Entity Number)",
-        "tax_id_help": "Identificativo unico delle aziende registrate a Singapore. Consigliato per spedizioni B2B.",
+        "tax_id_help": "Identificativo unico delle aziende registrate a Singapore.",
         "de_minimis_eur": 0.0,
         "vat_name": "GST Singapore",
         "vat_pct": 9.0,
@@ -359,14 +349,12 @@ COUNTRY_CARRIER_RULES: Dict[str, Dict[str, Any]] = {
     "TR": {
         "country_name": "Turchia (TR)",
         "tax_id_label": "VKN (Aziende) / TCKN (Privati)",
-        "tax_id_help": "Codice fiscale turco obbligatorio per lo sdoganamento. Va richiesto al destinatario.",
+        "tax_id_help": "Codice fiscale turco obbligatorio per lo sdoganamento.",
         "de_minimis_eur": 30.0,
         "vat_name": "KDV Turchia",
         "vat_pct": 20.0,
         "clearance_fee_eur": 22.0,
-        "general_alerts": [
-            "Per beneficiare dell'esenzione dazi tra UE e Turchia su merci industriali serve spesso il certificato A.TR. vidimato dalla Dogana.",
-        ],
+        "general_alerts": ["Per l'esenzione dazi tra UE e Turchia su merci industriali serve spesso il certificato A.TR. vidimato dalla Dogana."],
         "carriers": {
             "dhl": {"paperless": True, "ddp_allowed": False, "max_kg": 70, "status": "yellow", "note": "Indicare VKN/TCKN obbligatorio."},
             "tnt": {"paperless": True, "ddp_allowed": False, "max_kg": 68, "status": "yellow", "note": "Indicare VKN/TCKN obbligatorio."},
@@ -376,7 +364,7 @@ COUNTRY_CARRIER_RULES: Dict[str, Dict[str, Any]] = {
     "US": {
         "country_name": "Stati Uniti (US)",
         "tax_id_label": "EIN (Aziende) / SSN (Privati)",
-        "tax_id_help": "EIN (Employer Identification Number) è il codice fiscale delle aziende USA (formato XX-XXXXXXX); SSN è per i privati. È obbligatorio per valori > $2.500 o merci regolamentate FDA/FCC: si richiede al destinatario.",
+        "tax_id_help": "EIN (XX-XXXXXXX) è il codice fiscale delle aziende USA; SSN è per i privati. Obbligatorio per valori > $2.500 o merci regolamentate FDA/FCC.",
         "de_minimis_eur": 750.0,
         "vat_name": "Sales Tax / MPF",
         "vat_pct": 0.0,
@@ -395,7 +383,7 @@ COUNTRY_CARRIER_RULES: Dict[str, Dict[str, Any]] = {
     "ZA": {
         "country_name": "Sudafrica (ZA)",
         "tax_id_label": "Importer Code / VAT Number",
-        "tax_id_help": "Codice importatore rilasciato da SARS (South African Revenue Service). Va richiesto al destinatario.",
+        "tax_id_help": "Codice importatore rilasciato da SARS (South African Revenue Service).",
         "de_minimis_eur": 25.0,
         "vat_name": "VAT Sudafrica",
         "vat_pct": 15.0,
@@ -419,24 +407,19 @@ async def get_country_carrier_rules(country_code: str, user=Depends(require_appr
         rule = {
             "country_name": cc,
             "tax_id_label": "Tax ID / Partita IVA Destinatario",
-            "tax_id_help": "Codice fiscale o Partita IVA locale del destinatario. Consigliato per accelerare lo sdoganamento: va richiesto al cliente estero.",
+            "tax_id_help": "Codice fiscale o Partita IVA locale del destinatario. Consigliato per accelerare lo sdoganamento.",
             "de_minimis_eur": 50.0,
             "vat_name": "IVA / Imposta Locale Import",
             "vat_pct": 15.0,
             "clearance_fee_eur": 20.0,
-            "general_alerts": [
-                "Verifica eventuali restrizioni locali e allega sempre Fattura Proforma/Commerciale con HS Code e Paese d'origine.",
-            ],
+            "general_alerts": ["Verifica eventuali restrizioni locali e allega sempre Fattura Proforma/Commerciale con HS Code e Paese d'origine."],
             "carriers": {
                 "dhl": {"paperless": True, "ddp_allowed": True, "max_kg": 70, "status": "green", "note": "Verificare copertura PLT locale."},
                 "tnt": {"paperless": True, "ddp_allowed": True, "max_kg": 68, "status": "green", "note": "Verificare copertura ETD locale."},
                 "ups": {"paperless": False, "ddp_allowed": True, "max_kg": 70, "status": "yellow", "note": "Consigliate copie cartacee di backup se area remota."},
             },
         }
-    return {
-        "country_code": cc,
-        **rule,
-    }
+    return {"country_code": cc, **rule}
 
 
 @customs_router.get("/alerts")
@@ -447,7 +430,7 @@ async def list_carrier_alerts(user=Depends(require_approved)):
 
 
 # =========================================================================
-# 2. VALIDAZIONE INDIRIZZI STANDALONE
+# 2. VALIDAZIONE INDIRIZZI STANDALONE (usa FedEx/UPS piattaforma anche senza Ship Core)
 # =========================================================================
 
 class StandaloneValidateAddressInput(BaseModel):
@@ -479,42 +462,19 @@ async def standalone_validate_address(inp: StandaloneValidateAddressInput, user=
             "messages": [] if has_num else ["Numero civico mancante o non rilevato nell'indirizzo."],
         }
 
-    zone_macro = "NAZ" if cc == "IT" else "WORLD"
-    route_key = "domestic" if cc == "IT" else "world_export"
-    opts = await _resolve_tenant_carrier_options(user, zone_macro, route_key)
+    # Sfrutta prima i provider configurati sulla piattaforma (FedEx / UPS)
+    # anche se il Reseller non ha attivo il pacchetto Ship Core.
+    candidates = ["tnt", "ups"] if cc != "IT" else ["tnt", "ups", "gls"]
     preferred = (inp.carrier_id or "auto").lower()
-    candidates = [preferred] if preferred != "auto" else (["gls", "tnt", "ups", "osm"] if cc == "IT" else ["tnt", "ups", "osm"])
+    if preferred != "auto":
+        candidates = [preferred] + [c for c in candidates if c != preferred]
 
     for cid in candidates:
-        if cid == "osm":
-            res_osm = await _validate_generic_address_osm(addr)
-            if res_osm.get("supported"):
-                return {
-                    "source": "OpenStreetMap / Stradario",
-                    "resolved": bool(res_osm.get("resolved")),
-                    "classification": res_osm.get("classification", "UNKNOWN"),
-                    "is_residential": bool(res_osm.get("is_residential")),
-                    "normalized": {
-                        "address": addr.address,
-                        "postal_code": addr.postal_code,
-                        "city": addr.city,
-                        "province": (addr.province or "").upper(),
-                        "country": cc,
-                    },
-                    "messages": res_osm.get("messages") or [],
-                }
-            continue
-        if cid not in opts:
-            continue
         provider = get_provider(cid)
         if not provider or not provider.is_configured():
             continue
         try:
-            if cid == "gls":
-                gls_vals = (opts.get("gls") or {}).get("carrier_values") or {}
-                v_res = await provider.validate_address(addr.model_dump(), carrier_values=gls_vals)
-            else:
-                v_res = await provider.validate_address(addr.model_dump())
+            v_res = await provider.validate_address(addr.model_dump())
             if v_res.get("supported"):
                 return {
                     "source": provider.carrier_name,
@@ -535,10 +495,10 @@ async def standalone_validate_address(inp: StandaloneValidateAddressInput, user=
 
     res_osm = await _validate_generic_address_osm(addr)
     return {
-        "source": "Stradario Internazionale",
+        "source": "Stradario Internazionale (OSM)",
         "resolved": bool(res_osm.get("resolved")),
-        "classification": "UNKNOWN",
-        "is_residential": False,
+        "classification": res_osm.get("classification", "UNKNOWN"),
+        "is_residential": bool(res_osm.get("is_residential")),
         "normalized": {
             "address": addr.address,
             "postal_code": addr.postal_code,
@@ -546,14 +506,12 @@ async def standalone_validate_address(inp: StandaloneValidateAddressInput, user=
             "province": (addr.province or "").upper(),
             "country": cc,
         },
-        "messages": res_osm.get("messages") or [
-            "Verifica stradario completata. La classificazione Residenziale/Commerciale richiede i connettori corriere attivi (Ship Core)."
-        ],
+        "messages": res_osm.get("messages") or ["Verifica stradario completata."],
     }
 
 
 # =========================================================================
-# 3. VERIFICA P.IVA UE (VIES) & CODICE EORI (FONTI UFFICIALI UE)
+# 3. VERIFICA P.IVA UE (VIES) & CODICE EORI + RICEVUTA PDF UFFICIALE LATO SERVER
 # =========================================================================
 
 class VerifyTaxCodeInput(BaseModel):
@@ -572,7 +530,7 @@ async def verify_vat_or_eori(inp: VerifyTaxCodeInput, user=Depends(require_appro
 
     if inp.kind == "eori":
         is_format_ok = bool(re.match(r"^[A-Z]{2}[A-Z0-9]{4,15}$", raw))
-        vies_valid, vies_company, vies_address = False, "", ""
+        vies_valid, vies_company, vies_address, req_id = False, "", "", ""
         try:
             async with httpx.AsyncClient(timeout=8.0) as client:
                 r = await client.get(f"https://ec.europa.eu/taxation_customs/vies/rest-api/ms/{country_code}/vat/{number_part}")
@@ -581,17 +539,27 @@ async def verify_vat_or_eori(inp: VerifyTaxCodeInput, user=Depends(require_appro
                     vies_valid = bool(data.get("isValid"))
                     vies_company = "" if (data.get("name") or "").strip() == "---" else (data.get("name") or "").strip()
                     vies_address = "" if (data.get("address") or "").strip() == "---" else (data.get("address") or "").strip()
+                    req_id = data.get("requestIdentifier") or ""
         except Exception:
             pass
-        return {
+        log_doc = {
+            "id": str(uuid.uuid4()),
+            "user_id": user["id"],
+            "reseller_id": user.get("reseller_id"),
             "kind": "eori",
             "code": raw,
             "country_code": country_code,
             "valid": is_format_ok,
-            "vies_linked": vies_valid,
             "company_name": vies_company,
             "address": vies_address,
+            "request_identifier": req_id,
             "request_date": now_iso(),
+        }
+        await db.vies_logs.insert_one(log_doc)
+        log_doc.pop("_id", None)
+        return {
+            **log_doc,
+            "vies_linked": vies_valid,
             "note": (
                 "Formato EORI UE conforme."
                 + (" Anagrafica fiscale confermata su VIES UE." if vies_valid else " Verificare attivazione doganale presso l'Agenzia delle Dogane se non già abilitato.")
@@ -607,14 +575,26 @@ async def verify_vat_or_eori(inp: VerifyTaxCodeInput, user=Depends(require_appro
             is_valid = bool(data.get("isValid"))
             c_name = "" if (data.get("name") or "").strip() == "---" else (data.get("name") or "").strip()
             c_addr = "" if (data.get("address") or "").strip() == "---" else (data.get("address") or "").strip()
-            return {
+            req_id = data.get("requestIdentifier") or ""
+            req_date = data.get("requestDate") or now_iso()
+
+            log_doc = {
+                "id": str(uuid.uuid4()),
+                "user_id": user["id"],
+                "reseller_id": user.get("reseller_id"),
                 "kind": "vat",
                 "code": raw,
                 "country_code": country_code,
                 "valid": is_valid,
                 "company_name": c_name,
                 "address": c_addr,
-                "request_date": data.get("requestDate", now_iso()),
+                "request_identifier": req_id,
+                "request_date": req_date,
+            }
+            await db.vies_logs.insert_one(log_doc)
+            log_doc.pop("_id", None)
+            return {
+                **log_doc,
                 "note": "Partita IVA abilitata alle operazioni intracomunitarie (VIES UE)." if is_valid else "Partita IVA non valida o non iscritta all'archivio VIES.",
             }
     except HTTPException:
@@ -623,8 +603,60 @@ async def verify_vat_or_eori(inp: VerifyTaxCodeInput, user=Depends(require_appro
         raise HTTPException(502, f"Errore interrogazione VIES: {e}")
 
 
+@customs_router.get("/vies-receipt/{log_id}")
+async def download_vies_receipt_pdf(log_id: str, user=Depends(require_approved)):
+    await _ensure_customs_tools_enabled(user)
+    rec = await db.vies_logs.find_one({"id": log_id}, {"_id": 0})
+    if not rec:
+        raise HTTPException(404, "Ricevuta di consultazione non trovata")
+
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf, pagesize=A4)
+    W, H = A4
+
+    c.setFillColor(rl_colors.HexColor("#0F172A"))
+    c.rect(0, H - 26 * mm, W, 26 * mm, fill=1, stroke=0)
+    c.setFillColor(rl_colors.white)
+    c.setFont("Helvetica-Bold", 15)
+    c.drawString(16 * mm, H - 15 * mm, "ATTESTATO DI CONSULTAZIONE VIES / EORI UE")
+    c.setFont("Helvetica", 9)
+    c.drawString(16 * mm, H - 21 * mm, "Fonte ufficiale: Commissione Europea (ec.europa.eu/taxation_customs/vies)")
+
+    y = H - 42 * mm
+    c.setFillColor(rl_colors.black)
+    rows = [
+        ("ID Log Interno", rec.get("id", "-")),
+        ("Identificativo Richiesta UE (requestIdentifier)", rec.get("request_identifier") or "Non rilasciato (consultazione anonima)"),
+        ("Data / Ora Consultazione (UTC)", rec.get("request_date", "-")),
+        ("Tipo Verifica", "EORI Doganale UE" if rec.get("kind") == "eori" else "Partita IVA Intra-UE (VIES)"),
+        ("Codice Verificato", rec.get("code", "-")),
+        ("Esito Verifica", "VALIDO / ATTIVO" if rec.get("valid") else "NON VALIDO / NON ATTIVO"),
+        ("Ragione Sociale", rec.get("company_name") or "-"),
+        ("Indirizzo", rec.get("address") or "-"),
+    ]
+    for label, val in rows:
+        c.setFont("Helvetica-Bold", 9.5)
+        c.drawString(16 * mm, y, f"{label}:")
+        c.setFont("Helvetica", 9.5)
+        c.drawString(92 * mm, y, str(val)[:62])
+        y -= 9 * mm
+
+    c.setFont("Helvetica-Oblique", 8)
+    c.setFillColor(rl_colors.HexColor("#475569"))
+    c.drawString(16 * mm, 24 * mm, "Documento generato lato server con salvataggio cronologico in archivio SpedPortal per finalità fiscali e doganali.")
+
+    c.showPage()
+    c.save()
+    buf.seek(0)
+    return StreamingResponse(
+        buf,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f"attachment; filename=VIES_{rec.get('code', 'receipt')}.pdf"},
+    )
+
+
 # =========================================================================
-# 4. CATALOGO HS CODE AMPLIATO & STIMA DAZI / IVA (100% INTERNA, COSTO ZERO)
+# 4. CATALOGO HS CODE AMPLIATO & STIMA DAZI / IVA
 # =========================================================================
 
 HS_CATALOG = [
@@ -725,7 +757,7 @@ async def estimate_customs_duties(inp: DutyEstimateInput, user=Depends(require_a
 
 
 # =========================================================================
-# 5. GENERAZIONE PDF (PROFORMA / COMMERCIAL + EUDR/PID + FIRMA)
+# 5. GENERAZIONE PDF (PROFORMA / COMMERCIAL + DUAL USE)
 # =========================================================================
 
 class InvoiceLineItem(BaseModel):
@@ -934,6 +966,81 @@ async def generate_proforma_pdf(inp: ProformaPdfInput, user=Depends(require_appr
         buf,
         media_type="application/pdf",
         headers={"Content-Disposition": f"attachment; filename={inv_no}.pdf"},
+    )
+
+
+class DualUsePdfInput(BaseModel):
+    sender_name: str
+    sender_vat: Optional[str] = ""
+    sender_eori: Optional[str] = ""
+    sender_address: str
+    sender_city_zip: str
+    invoice_number: str = ""
+    invoice_date: str = ""
+    destination_country: str = "US"
+    signature_base64: Optional[str] = ""
+
+
+@customs_router.post("/generate-dual-use-pdf")
+async def generate_dual_use_pdf(inp: DualUsePdfInput, user=Depends(require_approved)):
+    await _ensure_customs_tools_enabled(user)
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf, pagesize=A4)
+    W, H = A4
+
+    c.setFillColor(rl_colors.HexColor("#0F172A"))
+    c.rect(0, H - 26 * mm, W, 26 * mm, fill=1, stroke=0)
+    c.setFillColor(rl_colors.white)
+    c.setFont("Helvetica-Bold", 15)
+    c.drawString(16 * mm, H - 15 * mm, "DICHIARAZIONE DI LIBERA ESPORTAZIONE / DUAL USE")
+    c.setFont("Helvetica", 9)
+    inv_dt = inp.invoice_date.strip() or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    c.drawString(16 * mm, H - 21 * mm, f"Rif. Fattura: {inp.invoice_number or '-'}   |   Data: {inv_dt}   |   Destinazione: {inp.destination_country.upper()}")
+
+    y = H - 45 * mm
+    c.setFillColor(rl_colors.black)
+    c.setFont("Helvetica", 10)
+    c.drawString(16 * mm, y, f"Io sottoscritto/a, legale rappresentante della società {inp.sender_name},")
+    y -= 6 * mm
+    c.drawString(16 * mm, y, f"con sede in {inp.sender_address}, {inp.sender_city_zip} — P.IVA {inp.sender_vat or '-'} / EORI {inp.sender_eori or '-'},")
+    y -= 10 * mm
+    c.setFont("Helvetica-Bold", 10)
+    c.drawString(16 * mm, y, "DICHIARO SOTTO LA MIA RESPONSABILITÀ CHE LE MERCI:")
+    y -= 8 * mm
+    c.setFont("Helvetica", 9.5)
+    clauses = [
+        "• Non rientrano nell'elenco dei beni a duplice uso (Dual Use - Reg. UE 2021/821) [Codice Y901];",
+        "• Non sono soggette alle disposizioni del Regolamento UE sul commercio di beni utilizzabili",
+        "  per la pena di morte o la tortura (Reg. UE 2019/125) [Codice Y904];",
+        "• Non contengono pellicce di cane o gatto (Reg. CE 1523/2007) [Codice Y922];",
+        "• Non rientrano nelle convenzioni CITES per specie di fauna e flora protette [Codice Y900];",
+        "• Non sono destinate ad usi militari o a Paesi soggetti ad embargo UE/ONU.",
+    ]
+    for line in clauses:
+        c.drawString(16 * mm, y, line)
+        y -= 6 * mm
+
+    y -= 20 * mm
+    c.setFont("Helvetica-Bold", 9)
+    c.drawString(16 * mm, y, f"Luogo e data: {inp.sender_city_zip}, {inv_dt}")
+    c.drawRightString(W - 16 * mm, y, "Timbro e Firma del Dichiarante")
+
+    if inp.signature_base64:
+        try:
+            raw_sig = inp.signature_base64.split(",", 1)[-1]
+            sig_img = ImageReader(io.BytesIO(base64.b64decode(raw_sig)))
+            c.drawImage(sig_img, W - 70 * mm, y - 16 * mm, width=48 * mm, height=14 * mm, mask="auto", preserveAspectRatio=True)
+        except Exception:
+            pass
+    c.line(W - 85 * mm, y - 16 * mm, W - 16 * mm, y - 16 * mm)
+
+    c.showPage()
+    c.save()
+    buf.seek(0)
+    return StreamingResponse(
+        buf,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f"attachment; filename=DualUse_{inp.invoice_number or 'export'}.pdf"},
     )
 
 
