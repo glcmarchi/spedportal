@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { NavLink, useNavigate } from "react-router-dom";
 import { useAuth } from "@/lib/auth";
 import { api } from "@/lib/api";
@@ -42,6 +42,16 @@ export default function Layout({ children }) {
   const [confirmPassword, setConfirmPassword] = useState("");
   const [savingPw, setSavingPw] = useState(false);
 
+  // Ticker Avvisi Operativi Corrieri
+  const [carrierAlerts, setCarrierAlerts] = useState([]);
+  const [tickerOpen, setTickerOpen] = useState(() => {
+    try {
+      return localStorage.getItem("sp_alerts_ticker_open") !== "0";
+    } catch {
+      return true;
+    }
+  });
+
   const hostname = typeof window !== "undefined" ? window.location.hostname.toLowerCase() : "";
   const isDemoEnv = hostname.includes("demo");
   const envBadge = isDemoEnv
@@ -59,6 +69,20 @@ export default function Layout({ children }) {
   const hasImportAccess = isSuper || ((isReseller || user?.role === "admin") && (pkgs.track_alert || pkgs.audit_invoices || f.tracking_control || f.invoice_reconciliation));
   const hasCustomsTools = isSuper || !!pkgs.customs_tools || !!f.customs_tools;
   const show = (k) => isSuper || f[k] !== false;
+
+  useEffect(() => {
+    if (!user || (!hasCustomsTools && !hasShipCore)) return;
+    api.get("/customs-tools/alerts")
+      .then((r) => setCarrierAlerts(Array.isArray(r.data) ? r.data : []))
+      .catch(() => {});
+  }, [user, hasCustomsTools, hasShipCore]);
+
+  const toggleTicker = (next) => {
+    setTickerOpen(next);
+    try {
+      localStorage.setItem("sp_alerts_ticker_open", next ? "1" : "0");
+    } catch {}
+  };
 
   const userNav = [
     { to: "/dashboard", icon: House, label: "Dashboard", ok: true },
@@ -191,8 +215,27 @@ export default function Layout({ children }) {
     </div>
   );
 
+  const tickerText = carrierAlerts
+    .map((a) => `${a.carrier ? `[${String(a.carrier).toUpperCase()}] ` : ""}${a.title || ""}${a.message ? ` — ${a.message}` : ""}`)
+    .join("   •   ");
+
   return (
     <div className="min-h-screen flex bg-slate-50">
+      <style>{`
+        @keyframes spTickerScroll {
+          0% { transform: translateX(0%); }
+          100% { transform: translateX(-50%); }
+        }
+        .sp-ticker-track {
+          display: inline-flex;
+          white-space: nowrap;
+          animation: spTickerScroll 38s linear infinite;
+        }
+        .sp-ticker-track:hover {
+          animation-play-state: paused;
+        }
+      `}</style>
+
       <aside className="hidden lg:block shrink-0">{sidebar}</aside>
       {open && (
         <div className="fixed inset-0 z-50 lg:hidden flex">
@@ -219,6 +262,41 @@ export default function Layout({ children }) {
             {user?.billing_type === "prepaid" ? `€${(user?.credit_balance ?? 0).toFixed(0)}` : ""}
           </span>
         </header>
+
+        {/* TICKER SCORREVOLE AVVISI CORRIERI (richiudibile / riapribile) */}
+        {carrierAlerts.length > 0 && tickerOpen && (
+          <div className="bg-amber-950 text-amber-100 border-b border-amber-700/60 h-9 flex items-center px-3 gap-3 overflow-hidden select-none">
+            <div className="flex items-center gap-1.5 text-[10px] font-black uppercase tracking-wider text-amber-300 shrink-0">
+              <Megaphone size={14} weight="fill" />
+              Avvisi Live
+            </div>
+            <div className="flex-1 overflow-hidden relative">
+              <div className="sp-ticker-track text-xs font-medium">
+                <span className="pr-16">{tickerText}</span>
+                <span className="pr-16">{tickerText}</span>
+              </div>
+            </div>
+            <button
+              onClick={() => toggleTicker(false)}
+              title="Nascondi ticker avvisi"
+              className="text-amber-300 hover:text-white p-1 shrink-0"
+            >
+              <X size={14} />
+            </button>
+          </div>
+        )}
+        {carrierAlerts.length > 0 && !tickerOpen && (
+          <div className="flex justify-end px-6 pt-3">
+            <button
+              onClick={() => toggleTicker(true)}
+              className="inline-flex items-center gap-1.5 text-[11px] font-bold bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 px-2.5 py-1 rounded-sm transition-colors"
+            >
+              <Megaphone size={13} weight="fill" className="text-amber-600" />
+              Mostra avvisi corrieri ({carrierAlerts.length})
+            </button>
+          </div>
+        )}
+
         <main className="flex-1 p-6 lg:p-10 max-w-7xl w-full mx-auto">{children}</main>
       </div>
 
