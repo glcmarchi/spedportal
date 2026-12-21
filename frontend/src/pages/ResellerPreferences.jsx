@@ -6,11 +6,14 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { toast } from "sonner";
-import { Sliders, Truck, Buildings, FloppyDisk } from "@phosphor-icons/react";
+import { Sliders, Truck, Buildings, FloppyDisk, Signature, Trash } from "@phosphor-icons/react";
 
 export default function ResellerPreferences() {
   const { user, refresh } = useAuth();
   const [saving, setSaving] = useState(false);
+
+  const isSuper = user?.role === "super_admin";
+  const hasCustomsTools = isSuper || !!user?.packages?.customs_tools || !!user?.features?.customs_tools;
 
   const [form, setForm] = useState({
     company_name: "",
@@ -24,6 +27,7 @@ export default function ResellerPreferences() {
     auto_pickup_mode: "manual",
     default_pickup_ready: "10:00",
     default_pickup_close: "18:00",
+    customs_signature_base64: "",
   });
 
   useEffect(() => {
@@ -41,6 +45,7 @@ export default function ResellerPreferences() {
       auto_pickup_mode: user.auto_pickup_mode || "manual",
       default_pickup_ready: user.default_pickup_ready || "10:00",
       default_pickup_close: user.default_pickup_close || "18:00",
+      customs_signature_base64: user.customs_signature_base64 || "",
     }));
 
     api.get("/reseller/profile")
@@ -58,12 +63,27 @@ export default function ResellerPreferences() {
           auto_pickup_mode: d.auto_pickup_mode || "manual",
           default_pickup_ready: d.default_pickup_ready || "10:00",
           default_pickup_close: d.default_pickup_close || "18:00",
+          customs_signature_base64: d.customs_signature_base64 || "",
         });
       })
       .catch(() => {});
   }, [user]);
 
   const setField = (k) => (e) => setForm((prev) => ({ ...prev, [k]: e.target.value }));
+
+  const handleSignatureUpload = (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (file.size > 1024 * 1024) {
+      toast.error("L'immagine deve essere inferiore a 1 MB");
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      setForm((prev) => ({ ...prev, customs_signature_base64: String(reader.result || "") }));
+    };
+    reader.readAsDataURL(file);
+  };
 
   const handleSave = async (e) => {
     e.preventDefault();
@@ -89,7 +109,7 @@ export default function ResellerPreferences() {
           Le Mie Preferenze
         </h1>
         <p className="text-sm text-slate-500 mt-1">
-          Personalizza le regole operative della tua agenzia, l&apos;indirizzo sede predefinito e le automazioni sui ritiri corriere.
+          Personalizza le regole operative della tua agenzia, l&apos;indirizzo sede predefinito, la firma per i documenti doganali e le automazioni sui ritiri corriere.
         </p>
       </div>
 
@@ -154,7 +174,50 @@ export default function ResellerPreferences() {
           )}
         </div>
 
-        {/* Preferenza 2: Dati Sede Agenzia */}
+        {/* Preferenza 2: Timbro & Firma per Documenti Doganali (Trade & Dogana) */}
+        {hasCustomsTools && (
+          <div className="bg-white border-2 border-slate-200 rounded-sm p-6 space-y-4">
+            <div className="flex items-center gap-2.5 border-b border-slate-100 pb-3">
+              <Signature size={22} weight="fill" className="text-orange-600 shrink-0" />
+              <div>
+                <h2 className="text-lg font-bold text-slate-900" style={{ fontFamily: "Chivo" }}>
+                  Timbro &amp; Firma Predefiniti (Trade &amp; Dogana)
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Carica una volta sola il timbro/firma della tua agenzia (PNG o JPG, max 1 MB). Verrà applicato automaticamente su Proforma, Commercial Invoice e Dichiarazioni Dual Use PDF.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-4">
+              <label className="cursor-pointer inline-flex items-center gap-2 px-4 h-10 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-sm">
+                Carica Immagine Firma / Timbro
+                <input type="file" accept="image/png,image/jpeg" className="hidden" onChange={handleSignatureUpload} />
+              </label>
+
+              {form.customs_signature_base64 && (
+                <div className="flex items-center gap-3 border border-slate-200 bg-slate-50 rounded-sm px-3 py-2">
+                  <img
+                    src={form.customs_signature_base64}
+                    alt="Anteprima firma/timbro"
+                    className="h-12 max-w-[180px] object-contain"
+                  />
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    title="Rimuovi firma/timbro"
+                    onClick={() => setForm((prev) => ({ ...prev, customs_signature_base64: "" }))}
+                  >
+                    <Trash size={16} className="text-red-500" />
+                  </Button>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Preferenza 3: Dati Sede Agenzia */}
         <div className="bg-white border border-slate-200 rounded-sm p-6 space-y-5">
           <div className="flex items-center gap-2.5 border-b border-slate-100 pb-3">
             <Buildings size={22} weight="fill" className="text-orange-600 shrink-0" />
