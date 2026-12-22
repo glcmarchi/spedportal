@@ -1214,6 +1214,7 @@ class AlertInput(BaseModel):
     carrier: str = "ALL"
     title: str
     message: str = ""
+    source_url: Optional[str] = ""
     status: str = "pending"  # "pending" (anteprima) | "published" (visibile)
     days_valid: int = 7
 
@@ -1239,6 +1240,7 @@ async def admin_create_alert(inp: AlertInput, user=Depends(require_approved)):
         "carrier": (inp.carrier or "ALL").upper(),
         "title": inp.title.strip(),
         "message": (inp.message or "").strip(),
+        "source_url": (inp.source_url or "").strip(),
         "status": inp.status if inp.status in ("pending", "published", "rejected") else "pending",
         "source": "manual",
         "active": True,
@@ -1268,66 +1270,97 @@ async def admin_delete_alert(alert_id: str, user=Depends(require_approved)):
     return {"deleted": alert_id}
 
 
-def _extract_titles_from_html(html: str, max_items: int = 3) -> List[str]:
-    found = []
-    for m in re.finditer(r"<(h1|h2|h3)[^>]*>(.*?)</\1>", html or "", re.IGNORECASE | re.DOTALL):
-        txt = re.sub(r"<[^>]+>", " ", m.group(2))
-        txt = re.sub(r"\s+", " ", txt).strip()
-        if 20 <= len(txt) <= 140 and txt not in found:
-            low = txt.lower()
-            if not any(x in low for x in ("cookie", "privacy", "menu", "search", "login", "subscribe")):
-                found.append(txt)
-        if len(found) >= max_items:
+def _extract_brt_news_with_links(html: str, base_url: str = "https://www.brt.it", max_items: int = 3) -> List[Dict[str, str]]:
+    """Estrae titolo e URL assoluto delle ultime news dalla pagina /it/chi-siamo/news/ di BRT."""
+    results: List[Dict[str, str]] = []
+    seen_titles = set()
+    for m in re.finditer(r'<a[^>]+href=["\']([^"\']*/it/news/[^"\']+)["\'][^>]*>(.*?)</a>', html or "", re.IGNORECASE | re.DOTALL):
+        href = m.group(1).strip()
+        raw_title = re.sub(r"<[^>]+>", " ", m.group(2))
+        title = re.sub(r"\s+", " ", raw_title).strip()
+        if len(title) < 15 or len(title) > 160:
+            continue
+        low = title.lower()
+        if any(x in low for x in ("leggi tutto", "scopri di più", "cookie", "privacy", "archivio")):
+            continue
+        if title in seen_titles:
+            continue
+        seen_titles.add(title)
+        full_url = href if href.startswith("http") else f"{base_url.rstrip('/')}/{href.lstrip('/')}"
+        results.append({"title": title, "url": full_url})
+        if len(results) >= max_items:
             break
-    return found
+    return results
+
+
+def _extract_article_excerpt(html: str, max_chars: int = 260) -> str:
+    """Estrae un breve estratto pulito dal primo paragrafo utile della pagina di dettaglio BRT."""
+    cleaned = re.sub(r"<(script|style|nav|header|footer)[^>]*>.*?</\1>", " ", html or "", flags=re.IGNORECASE | re.DOTALL)
+    for m in re.finditer(r"<p[^>]*>(.*?)</p>", cleaned, re.IGNORECASE | re.DOTALL):
+        txt = re.sub(r"<[^>]+>", " ", m.group(1))
+        txt = re.sub(r"\s+", " ", txt).strip()
+        if len(txt) < 45:
+            continue
+        low = txt.lower()
+        if any(x in low for x in ("cookie", "privacy", "diritti riservati", "copyright", "iscrizione", "newsletter")):
+            continue
+        return (txt[:max_chars].rstrip(" ,.;") + "...") if len(txt) > max_chars else txt
+    return ""
 
 
 @customs_router.post("/admin/alerts/sync")
 async def admin_sync_carrier_alerts(user=Depends(require_approved)):
     """
-    Job automatico best-effort: legge le pagine pubbliche di UPS, FedEx e BRT
-    e salva eventuali nuovi titoli come BOZZE ('pending') per l'anteprima Super Admin.
+    Job automatico dedicato a BRT: legge la pagina news ufficiale, estrae titolo,
+    link alla pagina di dettaglio ('source_url') e un breve estratto del contenuto,
+    salvando le nuove news come BOZZE ('pending') per l'anteprima Super Admin.
     """
     _require_super_admin(user)
-    sources = [
-        ("UPS", "https://www.ups.com/it/en/service-alerts"),
-        ("FEDEX", "https://www.fedex.com/en-it/service-news.html"),
-        ("BRT", "https://www.brt.it/it/chi-siamo/news/"),
-    ]
-    report = []
-    added_total = 0
+    brt_url = "https://www.brt.it/it/chi-siamo/news/"
     headers = {"User-Agent": "Mozilla/5.0 (compatible; SpedPortalAlertsBot/1.0)"}
+    added_total = 0
+    report = []
 
-    async with httpx.AsyncClient(timeout=10.0, follow_redirects=True, headers=headers) as client:
-        for carrier, url in sources:
-            try:
-                r = await client.get(url)
-                if r.status_code != 200:
-                    report.append({"carrier": carrier, "ok": False, "note": f"HTTP {r.status_code}"})
-                    continue
-                titles = _extract_titles_from_html(r.text, max_items=3)
+    async with httpx.AsyncClient(timeout=12.0, follow_redirects=True, headers=headers) as client:
+        try:
+            r = await client.get(brt_url)
+            if r.status_code != 200:
+                report.append({"carrier": "BRT", "ok": False, "note": f"HTTP {r.status_code}"})
+            else:
+                items = _extract_brt_news_with_links(r.text, max_items=3)
                 added = 0
-                for t in titles:
-                    h = hashlib.md5(f"{carrier}:{t}".encode("utf-8")).hexdigest()
+                for it in items:
+                    title = it["title"]
+                    detail_url = it["url"]
+                    h = hashlib.md5(f"BRT:{title}".encode("utf-8")).hexdigest()
                     exists = await db.carrier_alerts.find_one({"hash": h})
-                    if not exists:
-                        exp = (datetime.now(timezone.utc) + timedelta(days=7)).isoformat()
-                        await db.carrier_alerts.insert_one({
-                            "id": str(uuid.uuid4()),
-                            "hash": h,
-                            "carrier": carrier,
-                            "title": t,
-                            "message": f"Raccolto automaticamente da {url} — verifica prima di pubblicare.",
-                            "status": "pending",
-                            "source": "auto_web",
-                            "active": True,
-                            "expires_at": exp,
-                            "created_at": now_iso(),
-                        })
-                        added += 1
-                        added_total += 1
-                report.append({"carrier": carrier, "ok": True, "added_pending": added})
-            except Exception as e:
-                report.append({"carrier": carrier, "ok": False, "note": str(e)[:80]})
+                    if exists:
+                        continue
+                    excerpt = ""
+                    try:
+                        dr = await client.get(detail_url)
+                        if dr.status_code == 200:
+                            excerpt = _extract_article_excerpt(dr.text)
+                    except Exception:
+                        pass
+                    exp = (datetime.now(timezone.utc) + timedelta(days=7)).isoformat()
+                    await db.carrier_alerts.insert_one({
+                        "id": str(uuid.uuid4()),
+                        "hash": h,
+                        "carrier": "BRT",
+                        "title": title,
+                        "message": excerpt or "Apri il link ufficiale BRT per leggere il comunicato completo.",
+                        "source_url": detail_url,
+                        "status": "pending",
+                        "source": "auto_web",
+                        "active": True,
+                        "expires_at": exp,
+                        "created_at": now_iso(),
+                    })
+                    added += 1
+                    added_total += 1
+                report.append({"carrier": "BRT", "ok": True, "added_pending": added})
+        except Exception as e:
+            report.append({"carrier": "BRT", "ok": False, "note": str(e)[:80]})
 
     return {"added_pending_total": added_total, "report": report}
