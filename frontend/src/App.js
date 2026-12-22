@@ -30,7 +30,6 @@ import AdminBroadcast from "@/pages/AdminBroadcast";
 import ResellerCarriers from "@/pages/ResellerCarriers";
 import ResellerPreferences from "@/pages/ResellerPreferences";
 import SuperAdmin from "@/pages/SuperAdmin";
-import SuperAdminCustoms from "@/pages/SuperAdminCustoms";
 import CustomsTools from "@/pages/CustomsTools";
 
 function Protected({ children }) {
@@ -103,7 +102,7 @@ export default function App() {
           <Route path="/admin/preferences" element={<Protected><AdminRoute><ResellerPreferences /></AdminRoute></Protected>} />
           <Route path="/admin/broadcasts" element={<Protected><AdminRoute><AdminBroadcast /></AdminRoute></Protected>} />
           <Route path="/super-admin" element={<Protected><SuperRoute><SuperAdmin /></SuperRoute></Protected>} />
-          <Route path="/super-admin/customs" element={<Protected><SuperRoute><Layout><SuperAdminCustoms /></Layout></SuperRoute></Protected>} />
+          <Route path="/super-admin/customs" element={<Navigate to="/super-admin" replace />} />
           <Route path="/super" element={<Protected><SuperRoute><SuperAdmin /></SuperRoute></Protected>} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
