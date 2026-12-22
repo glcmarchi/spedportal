@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
-import { useNavigate } from "react-router-dom";
 import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import SuperAdminCustoms from "@/pages/SuperAdminCustoms";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -20,7 +20,7 @@ const MODULAR_PACKAGE_DEFS = [
   { key: "ship_core", name: "Ship Core · Spedizioni Dirette", defaultFee: 0, desc: "Creazione LdV, preventivi, rubrica, pacchi e manifest.", comingSoon: false },
   { key: "track_alert", name: "Track & Alert · Control Tower", defaultFee: 39, desc: "Importazione spedizioni, tracking centralizzato, eccezioni e alert.", comingSoon: false },
   { key: "customs_tools", name: "Trade & Dogana Tools", defaultFee: 29, desc: "Validazione indirizzi, EORI/VIES, stima dazi, Proforma e Dual Use PDF.", comingSoon: false },
-  { key: "agency_b2b", name: "Agency B2B2B · Rete Clienti", defaultFee: 59, desc: "Sub-clienti, listini margini, comunicazioni e fatturazione clienti.", comingSoon: false },
+  { key: "agency_b2b", name: "Agency B2B2B · Rete Clienti", defaultFee: 59, desc: "Sub-clienti, listini margini, comunicazioni e fatturazione clienti (richiede Ship Core).", comingSoon: false },
   { key: "audit_invoices", name: "Audit & Fatture · Controllo Costi", defaultFee: 49, desc: "Riconciliazione fatture corrieri e conguagli automatici.", comingSoon: true },
   { key: "analytics_kpi", name: "Analytics & KPI · Reportistica", defaultFee: 19, desc: "Statistiche avanzate di vendita e marginalità.", comingSoon: true },
 ];
@@ -280,7 +280,6 @@ const defaultNextRenewalStr = () => {
 
 export default function SuperAdmin() {
   const { logout } = useAuth();
-  const nav = useNavigate();
   const hostname = typeof window !== "undefined" ? window.location.hostname.toLowerCase() : "";
   const isDemoEnv = hostname.includes("demo");
 
@@ -724,13 +723,27 @@ export default function SuperAdmin() {
     const def = MODULAR_PACKAGE_DEFS.find((p) => p.key === pkgKey);
     if (def?.comingSoon) return;
     setForm((f) => {
+      if (pkgKey === "agency_b2b" && checked && !f.packages?.ship_core) {
+        toast.error("Attiva prima Ship Core per abilitare Agency B2B2B · Rete Clienti.");
+        return f;
+      }
       const nextPkgs = { ...(f.packages || defaultPackagesMap), [pkgKey]: !!checked };
+      let nextFeatures = { ...f.features };
+      // Se viene spento ship_core, spegne automaticamente agency_b2b e client_prepaid
+      if (pkgKey === "ship_core" && !checked) {
+        nextPkgs.agency_b2b = false;
+        nextFeatures.client_prepaid = false;
+      }
+      if (pkgKey === "agency_b2b" && !checked) {
+        nextFeatures.client_prepaid = false;
+      }
       const availableActive = MODULAR_PACKAGE_DEFS.filter((p) => !p.comingSoon).every((p) => !!nextPkgs[p.key]);
       const nextDisc = availableActive && Number(f.bundle_discount_percent || 0) === 0 ? 15 : Number(f.bundle_discount_percent || 0);
       const nextMonthly = computeMonthlyFeeClient(nextPkgs, f.package_fees, nextDisc);
       return {
         ...f,
         packages: nextPkgs,
+        features: nextFeatures,
         bundle_discount_percent: nextDisc,
         monthly_fee: nextMonthly,
       };
@@ -763,8 +776,12 @@ export default function SuperAdmin() {
 
   const saveReseller = async () => {
     try {
+      const cleanPackages = { ...form.packages };
+      if (!cleanPackages.ship_core) {
+        cleanPackages.agency_b2b = false;
+      }
       const cleanFeatures = { ...form.features };
-      if (form.billing_type !== "postpaid" || !form.packages?.agency_b2b) {
+      if (form.billing_type !== "postpaid" || !cleanPackages.agency_b2b) {
         cleanFeatures.client_prepaid = false;
       }
       const cleanRoutes = {};
@@ -773,6 +790,7 @@ export default function SuperAdmin() {
       });
       const payload = {
         ...form,
+        packages: cleanPackages,
         features: cleanFeatures,
         carrier_routes: cleanRoutes,
         monthly_fee: parseFloat(form.monthly_fee) || 0,
@@ -869,6 +887,7 @@ export default function SuperAdmin() {
     });
     const effBilling = r.billing_type || "prepaid";
     const mergedPackages = { ...defaultPackagesMap, ...(r.packages || {}) };
+    if (!mergedPackages.ship_core) mergedPackages.agency_b2b = false;
     const mergedPkgFees = { ...defaultPackageFeesMap, ...(r.package_fees || {}) };
     const mergedFeatures = { ...empty.features, ...(r.features || {}) };
     if (effBilling !== "postpaid" || !mergedPackages.agency_b2b) {
@@ -1044,7 +1063,7 @@ export default function SuperAdmin() {
     );
   };
 
-  const canEnableClientPrepaid = form.billing_type === "postpaid" && !!form.packages?.agency_b2b;
+  const canEnableClientPrepaid = form.billing_type === "postpaid" && !!form.packages?.ship_core && !!form.packages?.agency_b2b;
   const services = healthData?.services || {};
 
   const totalMrr = resellers
@@ -1059,13 +1078,6 @@ export default function SuperAdmin() {
           <h1 className="text-4xl font-black tracking-tighter" style={{ fontFamily: "Chivo" }}>Pannello Piattaforma</h1>
         </div>
         <div className="flex gap-2 flex-wrap">
-          <Button
-            variant="outline"
-            onClick={() => nav("/super-admin/customs")}
-            className="rounded-sm h-11 border-orange-300 text-orange-700 hover:bg-orange-50"
-          >
-            <BellRinging size={16} className="mr-2" weight="fill" /> Avvisi Corrieri &amp; ZTL
-          </Button>
           {tab === "resellers" && (
             <Button onClick={startNew} className="bg-orange-600 hover:bg-orange-700 rounded-sm h-11"><Plus size={16} className="mr-2" /> Nuovo Reseller</Button>
           )}
@@ -1077,7 +1089,7 @@ export default function SuperAdmin() {
       <div className="flex gap-2 mb-6 border-b border-slate-200 pb-3 flex-wrap">
         <Button variant={tab === "resellers" ? "default" : "outline"} onClick={() => setTab("resellers")}
           className={`rounded-sm ${tab === "resellers" ? "bg-slate-900" : ""}`}>
-          <Buildings size={16} className="mr-2" /> Reseller & Pacchetti
+          <Buildings size={16} className="mr-2" /> Reseller &amp; Pacchetti
           {upgradeRequests.length > 0 && (
             <span className="ml-2 px-1.5 py-0.5 text-[10px] font-bold rounded-sm bg-orange-600 text-white">
               {upgradeRequests.length}
@@ -1088,21 +1100,30 @@ export default function SuperAdmin() {
           className={`rounded-sm ${tab === "master_carriers" ? "bg-slate-900" : ""}`}>
           <Key size={16} className="mr-2" /> I Miei Codici Corrieri (Master)
         </Button>
+        <Button variant={tab === "customs" ? "default" : "outline"} onClick={() => setTab("customs")}
+          className={`rounded-sm ${tab === "customs" ? "bg-slate-900" : ""}`}>
+          <BellRinging size={16} className="mr-2" /> Avvisi Corrieri &amp; ZTL
+        </Button>
         <Button variant={tab === "settings" ? "default" : "outline"} onClick={() => setTab("settings")}
           className={`rounded-sm ${tab === "settings" ? "bg-slate-900" : ""}`}>
-          <EnvelopeSimple size={16} className="mr-2" /> Notifiche & Email
+          <EnvelopeSimple size={16} className="mr-2" /> Notifiche &amp; Email
         </Button>
         <Button variant={tab === "health" ? "default" : "outline"} onClick={() => { setTab("health"); loadHealth(); }}
           className={`rounded-sm ${tab === "health" ? "bg-slate-900" : ""}`}>
-          <Pulse size={16} className="mr-2" /> Stato Sistemi & Diagnostica
+          <Pulse size={16} className="mr-2" /> Stato Sistemi &amp; Diagnostica
         </Button>
         {!isDemoEnv && (
           <Button variant={tab === "security" ? "default" : "outline"} onClick={() => setTab("security")}
             className={`rounded-sm ${tab === "security" ? "bg-slate-900" : ""}`}>
-            <LockKey size={16} className="mr-2" /> Impostazioni & Sicurezza
+            <LockKey size={16} className="mr-2" /> Impostazioni &amp; Sicurezza
           </Button>
         )}
       </div>
+
+      {/* TAB AVVISI CORRIERI & ZTL (Integrata nativamente nel Pannello Super Admin) */}
+      {tab === "customs" && (
+        <SuperAdminCustoms />
+      )}
 
       {/* TAB IMPOSTAZIONI & SICUREZZA */}
       {tab === "security" && !isDemoEnv && (
@@ -1228,7 +1249,7 @@ export default function SuperAdmin() {
               <div className="bg-slate-50 border border-slate-200 p-4 rounded-sm space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="font-bold text-sm text-slate-900 flex items-center gap-1.5">
-                    <MapPin size={16} className="text-slate-600" /> Mappe & Tile Server
+                    <MapPin size={16} className="text-slate-600" /> Mappe &amp; Tile Server
                   </span>
                   {renderHealthBadge(services.maps_service?.status)}
                 </div>
@@ -1252,7 +1273,7 @@ export default function SuperAdmin() {
               <div className="bg-slate-50 border border-slate-200 p-4 rounded-sm space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="font-bold text-sm text-slate-900 flex items-center gap-1.5">
-                    <Globe size={16} className="text-slate-600" /> Stradario & Vie
+                    <Globe size={16} className="text-slate-600" /> Stradario &amp; Vie
                   </span>
                   {renderHealthBadge(services.address_validator?.status)}
                 </div>
@@ -1319,7 +1340,6 @@ export default function SuperAdmin() {
       {/* TAB RESELLER & PERMESSI */}
       {tab === "resellers" && (
         <div className="space-y-4">
-          {/* Richieste Upgrade Moduli in Attesa (Fine Mese) */}
           {upgradeRequests.length > 0 && (
             <div className="bg-amber-50 border-2 border-amber-300 rounded-sm p-4 space-y-2.5">
               <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-amber-950">
@@ -1345,7 +1365,7 @@ export default function SuperAdmin() {
                     </div>
                     <div className="flex gap-2 shrink-0">
                       <Button size="sm" onClick={() => handleApproveUpgrade(rq.id)} className="bg-emerald-600 hover:bg-emerald-700 rounded-sm h-8 text-xs">
-                        Approva & Attiva
+                        Approva &amp; Attiva
                       </Button>
                       <Button size="sm" variant="outline" onClick={() => handleRejectUpgrade(rq.id)} className="border-red-200 text-red-700 hover:bg-red-50 rounded-sm h-8 text-xs">
                         Rifiuta
@@ -1421,7 +1441,6 @@ export default function SuperAdmin() {
                           )}
                         </div>
 
-                        {/* Pacchetti modulari attivi */}
                         <div className="flex flex-wrap gap-1.5 mt-1.5">
                           {activePkgs.map((p) => (
                             <span key={p.key} className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-sm bg-orange-50 text-orange-800 border border-orange-200">
@@ -1550,13 +1569,13 @@ export default function SuperAdmin() {
                   {cid === "poste" && (
                     <div className="sm:col-span-2 bg-amber-50/70 border border-amber-200 rounded-sm p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                       <div className="text-xs text-amber-950">
-                        <div className="font-bold">Listino Contrattuale & Limiti Poste Delivery Business</div>
+                        <div className="font-bold">Listino Contrattuale &amp; Limiti Poste Delivery Business</div>
                         <div className="text-[11px] text-amber-800">
                           {(saved.rate_card?.tiers || DEFAULT_POSTE_RATE_CARD.tiers).length} fasce IT · Max {posteLim.max_parcel_weight_kg ?? 30}kg IT / {posteLim.intl_max_parcel_weight_kg ?? 70}kg Estero · Locker max {posteLim.pudo_max_weight_kg ?? 15}kg
                         </div>
                       </div>
                       <Button type="button" size="sm" variant="outline" onClick={openPosteRateCardModal} className="bg-white border-amber-300 text-amber-950 hover:bg-amber-100 rounded-sm h-8 text-xs shrink-0">
-                        <Table size={14} className="mr-1.5" /> Configura Listino & Limiti
+                        <Table size={14} className="mr-1.5" /> Configura Listino &amp; Limiti
                       </Button>
                     </div>
                   )}
@@ -1581,13 +1600,13 @@ export default function SuperAdmin() {
 
                       <div className="sm:col-span-2 bg-red-50/60 border border-red-200 rounded-sm p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                         <div className="text-xs text-red-950">
-                          <div className="font-bold">Listino Contrattuale & Limiti BRT / DPD</div>
+                          <div className="font-bold">Listino Contrattuale &amp; Limiti BRT / DPD</div>
                           <div className="text-[11px] text-red-800">
                             {(saved.rate_card?.tiers || DEFAULT_BRT_RATE_CARD.tiers).length} fasce IT (max {saved.rate_card?.limits?.max_parcel_weight_kg ?? 50}kg) · {(saved.rate_card?.europe_tiers || DEFAULT_BRT_RATE_CARD.europe_tiers).length} fasce UE (max {saved.rate_card?.limits?.dpd_max_parcel_weight_kg ?? 31.5}kg)
                           </div>
                         </div>
                         <Button type="button" size="sm" variant="outline" onClick={openBrtRateCardModal} className="bg-white border-red-300 text-red-900 hover:bg-red-100 rounded-sm h-8 text-xs shrink-0">
-                          <Table size={14} className="mr-1.5" /> Configura Listino & Limiti
+                          <Table size={14} className="mr-1.5" /> Configura Listino &amp; Limiti
                         </Button>
                       </div>
                     </>
@@ -1596,13 +1615,13 @@ export default function SuperAdmin() {
                   {cid === "gls" && (
                     <div className="sm:col-span-2 bg-blue-50/70 border border-blue-200 rounded-sm p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                       <div className="text-xs text-blue-950">
-                        <div className="font-bold">Listino Contrattuale & Limiti GLS Italy</div>
+                        <div className="font-bold">Listino Contrattuale &amp; Limiti GLS Italy</div>
                         <div className="text-[11px] text-blue-800">
                           {(saved.rate_card?.tiers || DEFAULT_GLS_RATE_CARD.tiers).length} fasce peso · Fuel {saved.rate_card?.fuel_percent ?? 6}% · Max {saved.rate_card?.limits?.max_parcel_weight_kg ?? 70}kg/collo · Lato max {saved.rate_card?.limits?.max_side_cm ?? 200}cm
                         </div>
                       </div>
                       <Button type="button" size="sm" variant="outline" onClick={openGlsRateCardModal} className="bg-white border-blue-300 text-blue-900 hover:bg-blue-100 rounded-sm h-8 text-xs shrink-0">
-                        <Table size={14} className="mr-1.5" /> Configura Listino & Limiti
+                        <Table size={14} className="mr-1.5" /> Configura Listino &amp; Limiti
                       </Button>
                     </div>
                   )}
@@ -1701,11 +1720,11 @@ export default function SuperAdmin() {
                 <div className="flex justify-end gap-2 pt-2">
                   {schema.auth_type === "account_link" ? (
                     <Button onClick={() => authMasterCarrier(cid)} className="bg-slate-900 hover:bg-slate-800 rounded-sm h-9 text-xs">
-                      <ShieldCheck size={15} className="mr-1.5" /> Salva & Autentica Account
+                      <ShieldCheck size={15} className="mr-1.5" /> Salva &amp; Autentica Account
                     </Button>
                   ) : (
                     <Button onClick={() => saveMasterCarrier(cid)} className="bg-orange-600 hover:bg-orange-700 rounded-sm h-9 text-xs">
-                      Salva Codice & Margine
+                      Salva Codice &amp; Margine
                     </Button>
                   )}
                 </div>
@@ -1720,7 +1739,7 @@ export default function SuperAdmin() {
         <DialogContent className="max-w-4xl max-h-[90vh] overflow-y-auto rounded-sm">
           <DialogHeader>
             <div className="flex items-center justify-between gap-2 flex-wrap pr-6">
-              <DialogTitle style={{ fontFamily: "Chivo" }}>Listino Costi & Limiti Master · Poste Italiane (PDB)</DialogTitle>
+              <DialogTitle style={{ fontFamily: "Chivo" }}>Listino Costi &amp; Limiti Master · Poste Italiane (PDB)</DialogTitle>
               <label className="inline-flex items-center gap-1.5 bg-slate-900 hover:bg-slate-800 text-white px-3 py-1.5 rounded-sm text-xs font-semibold cursor-pointer">
                 <UploadSimple size={14} /> Importa da Excel Poste (.xlsx)
                 <input
@@ -1824,7 +1843,7 @@ export default function SuperAdmin() {
                 </div>
 
                 <div className="bg-amber-50/60 border border-amber-200 rounded-sm p-3.5 space-y-2">
-                  <div className="label-caps text-amber-950">Limiti Tecnici & Fattibilità Poste (Filtro Preventivatore)</div>
+                  <div className="label-caps text-amber-950">Limiti Tecnici &amp; Fattibilità Poste (Filtro Preventivatore)</div>
                   <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
                     <div>
                       <Label className="label-caps text-[10px]">Max Collo IT (kg)</Label>
@@ -1913,7 +1932,7 @@ export default function SuperAdmin() {
               </div>
 
               <div className="lg:col-span-5 space-y-3 bg-slate-50 border border-slate-200 rounded-sm p-3.5">
-                <div className="label-caps text-orange-700">Parametri & Supplementi Poste</div>
+                <div className="label-caps text-orange-700">Parametri &amp; Supplementi Poste</div>
                 <div className="grid grid-cols-2 gap-2.5">
                   <div>
                     <Label className="label-caps text-[10px]">Supplemento Express IT (€)</Label>
@@ -1982,7 +2001,7 @@ export default function SuperAdmin() {
         <DialogContent className="max-w-4xl max-h-[90vh] overflow-y-auto rounded-sm">
           <DialogHeader>
             <div className="flex items-center justify-between gap-2 flex-wrap pr-6">
-              <DialogTitle style={{ fontFamily: "Chivo" }}>Listino Costi & Limiti Master · BRT Italia & DPD Europa</DialogTitle>
+              <DialogTitle style={{ fontFamily: "Chivo" }}>Listino Costi &amp; Limiti Master · BRT Italia &amp; DPD Europa</DialogTitle>
               <label className="inline-flex items-center gap-1.5 bg-slate-900 hover:bg-slate-800 text-white px-3 py-1.5 rounded-sm text-xs font-semibold cursor-pointer">
                 <UploadSimple size={14} /> Importa da Excel BRT (.xlsx)
                 <input
@@ -2057,7 +2076,7 @@ export default function SuperAdmin() {
                 </div>
 
                 <div className="bg-red-50/50 border border-red-200 rounded-sm p-3.5 space-y-2">
-                  <div className="label-caps text-red-900">Limiti Tecnici & Fattibilità (Filtro Preventivatore)</div>
+                  <div className="label-caps text-red-900">Limiti Tecnici &amp; Fattibilità (Filtro Preventivatore)</div>
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                     <div>
                       <Label className="label-caps text-[10px]">Max Collo IT (kg)</Label>
@@ -2080,7 +2099,7 @@ export default function SuperAdmin() {
               </div>
 
               <div className="lg:col-span-5 space-y-3 bg-slate-50 border border-slate-200 rounded-sm p-3.5">
-                <div className="label-caps text-orange-700">Parametri & Supplementi BRT / DPD</div>
+                <div className="label-caps text-orange-700">Parametri &amp; Supplementi BRT / DPD</div>
                 <div className="grid grid-cols-2 gap-2.5">
                   <div>
                     <Label className="label-caps text-[10px]">Peso/Vol IT (kg/m³)</Label>
@@ -2153,7 +2172,7 @@ export default function SuperAdmin() {
         <DialogContent className="max-w-4xl max-h-[90vh] overflow-y-auto rounded-sm">
           <DialogHeader>
             <div className="flex items-center justify-between gap-2 flex-wrap pr-6">
-              <DialogTitle style={{ fontFamily: "Chivo" }}>Listino Costi & Limiti Master · GLS Italy (Solo Italia)</DialogTitle>
+              <DialogTitle style={{ fontFamily: "Chivo" }}>Listino Costi &amp; Limiti Master · GLS Italy (Solo Italia)</DialogTitle>
               <label className="inline-flex items-center gap-1.5 bg-slate-900 hover:bg-slate-800 text-white px-3 py-1.5 rounded-sm text-xs font-semibold cursor-pointer">
                 <UploadSimple size={14} /> Importa da Excel GLS (.xlsx)
                 <input
@@ -2213,7 +2232,7 @@ export default function SuperAdmin() {
                 </div>
 
                 <div className="bg-blue-50/50 border border-blue-200 rounded-sm p-3.5 space-y-2">
-                  <div className="label-caps text-blue-950">Limiti Tecnici & Fattibilità GLS (Filtro Preventivatore)</div>
+                  <div className="label-caps text-blue-950">Limiti Tecnici &amp; Fattibilità GLS (Filtro Preventivatore)</div>
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                     <div>
                       <Label className="label-caps text-[10px]">Max Collo (kg)</Label>
@@ -2236,7 +2255,7 @@ export default function SuperAdmin() {
               </div>
 
               <div className="lg:col-span-5 space-y-3 bg-slate-50 border border-slate-200 rounded-sm p-3.5">
-                <div className="label-caps text-orange-700">Parametri & Supplementi Contrattuali</div>
+                <div className="label-caps text-orange-700">Parametri &amp; Supplementi Contrattuali</div>
 
                 <div className="grid grid-cols-2 gap-2.5">
                   <div>
@@ -2461,7 +2480,7 @@ export default function SuperAdmin() {
                 </Select>
               </div>
               <div>
-                <Label className="label-caps">Pagamento Pacchetti & Abbonamento</Label>
+                <Label className="label-caps">Pagamento Pacchetti &amp; Abbonamento</Label>
                 <Select
                   value={form.subscription_billing_type || "instant"}
                   onValueChange={(v) => setForm({ ...form, subscription_billing_type: v })}
@@ -2484,7 +2503,7 @@ export default function SuperAdmin() {
               <div className="flex items-center justify-between flex-wrap gap-2">
                 <div>
                   <div className="label-caps text-orange-400 flex items-center gap-1.5">
-                    <Crown size={14} weight="fill" /> Pacchetti Modulari & Canone Mensile
+                    <Crown size={14} weight="fill" /> Pacchetti Modulari &amp; Canone Mensile
                   </div>
                   <div className="text-xs text-slate-300 mt-0.5">
                     Attiva uno o più moduli combinabili oppure seleziona un preset rapido.
@@ -2495,10 +2514,10 @@ export default function SuperAdmin() {
                     Solo Ship Core
                   </Button>
                   <Button type="button" size="sm" variant="outline" onClick={() => applyPackagePreset("track_only")} className="h-7 text-[11px] rounded-sm bg-slate-800 border-slate-700 text-white hover:bg-slate-700">
-                    Solo Track & Alert
+                    Solo Track &amp; Alert
                   </Button>
                   <Button type="button" size="sm" variant="outline" onClick={() => applyPackagePreset("customs_only")} className="h-7 text-[11px] rounded-sm bg-slate-800 border-slate-700 text-white hover:bg-slate-700">
-                    Solo Trade & Dogana
+                    Solo Trade &amp; Dogana
                   </Button>
                   <Button type="button" size="sm" onClick={() => applyPackagePreset("full_suite")} className="h-7 text-[11px] rounded-sm bg-orange-600 hover:bg-orange-700 text-white">
                     Bundle Suite (-15%)
@@ -2508,13 +2527,15 @@ export default function SuperAdmin() {
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
                 {MODULAR_PACKAGE_DEFS.map((pkg) => {
-                  const checked = !pkg.comingSoon && !!form.packages?.[pkg.key];
+                  const lockedByShipCore = pkg.key === "agency_b2b" && !form.packages?.ship_core;
+                  const isDisabled = pkg.comingSoon || lockedByShipCore;
+                  const checked = !isDisabled && !!form.packages?.[pkg.key];
                   const feeVal = form.package_fees?.[pkg.key] ?? pkg.defaultFee;
                   return (
                     <div
                       key={pkg.key}
                       className={`p-3 rounded-sm border transition-colors ${
-                        pkg.comingSoon
+                        isDisabled
                           ? "bg-slate-800/20 border-slate-800 opacity-60"
                           : checked
                           ? "bg-slate-800 border-orange-500"
@@ -2522,10 +2543,10 @@ export default function SuperAdmin() {
                       }`}
                     >
                       <div className="flex items-start justify-between gap-2">
-                        <label className={`flex items-start gap-2 ${pkg.comingSoon ? "cursor-not-allowed" : "cursor-pointer"}`}>
+                        <label className={`flex items-start gap-2 ${isDisabled ? "cursor-not-allowed" : "cursor-pointer"}`}>
                           <Checkbox
                             checked={checked}
-                            disabled={pkg.comingSoon}
+                            disabled={isDisabled}
                             onCheckedChange={(v) => toggleModularPackage(pkg.key, !!v)}
                             className="mt-0.5 border-slate-400"
                           />
@@ -2535,6 +2556,11 @@ export default function SuperAdmin() {
                               {pkg.comingSoon && (
                                 <span className="text-[9px] uppercase px-1.5 py-0.5 rounded-sm bg-amber-500/20 text-amber-300 border border-amber-500/40">
                                   In arrivo
+                                </span>
+                              )}
+                              {lockedByShipCore && (
+                                <span className="text-[9px] uppercase px-1.5 py-0.5 rounded-sm bg-red-500/20 text-red-300 border border-red-500/40">
+                                  Richiede Ship Core
                                 </span>
                               )}
                             </div>
@@ -2547,7 +2573,7 @@ export default function SuperAdmin() {
                             type="number"
                             step="1"
                             min="0"
-                            disabled={pkg.comingSoon}
+                            disabled={isDisabled}
                             value={feeVal}
                             onChange={(e) => updatePackageFee(pkg.key, e.target.value)}
                             className="w-16 h-7 rounded-sm bg-slate-900 border-slate-600 text-white font-mono text-xs text-right"
@@ -2673,7 +2699,7 @@ export default function SuperAdmin() {
 
             {form.packages?.ship_core && (
               <div className="border-t pt-4">
-                <div className="label-caps text-orange-600 mb-1">Assegnazione Corrieri, Direttrici (IT / UE / Mondo) & Margine Admin</div>
+                <div className="label-caps text-orange-600 mb-1">Assegnazione Corrieri, Direttrici (IT / UE / Mondo) &amp; Margine Admin</div>
                 <p className="text-xs text-slate-500 mb-3">
                   Per default ogni corriere abilitato parte con <b>solo Italia (IT → IT)</b> attivo. Seleziona manualmente le eventuali tratte <b>Europa</b> o <b>Mondo</b> (Export / Import / Cross-Trade) che intendi concedere al Reseller.
                 </p>
@@ -2850,7 +2876,7 @@ export default function SuperAdmin() {
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 border-t pt-4">
               <div>
-                <div className="label-caps mb-2 text-slate-900">Opzioni Aggiuntive & Capacità</div>
+                <div className="label-caps mb-2 text-slate-900">Opzioni Aggiuntive &amp; Capacità</div>
                 <div className="space-y-2">
                   {FEATURE_KEYS.map(([k, l]) => {
                     const isLockedClientPrepaid = k === "client_prepaid" && !canEnableClientPrepaid;
@@ -2894,7 +2920,7 @@ export default function SuperAdmin() {
                 </div>
               </div>
               <div>
-                <div className="label-caps mb-2 text-slate-900">Supplementi & Opzioni Doganali</div>
+                <div className="label-caps mb-2 text-slate-900">Supplementi &amp; Opzioni Doganali</div>
                 <div className="space-y-2">
                   {SURCHARGE_KEYS.map(([k, l]) => (
                     <label key={k} className="flex items-center gap-2 cursor-pointer text-sm">
@@ -2928,7 +2954,7 @@ export default function SuperAdmin() {
               <DialogHeader>
                 <div className="flex items-center justify-between gap-2 flex-wrap pr-6">
                   <DialogTitle style={{ fontFamily: "Chivo" }}>
-                    Contabilità & Estratto Conto — {billing.reseller.company_name}
+                    Contabilità &amp; Estratto Conto — {billing.reseller.company_name}
                   </DialogTitle>
                   <Button size="sm" variant="outline" onClick={exportBillingXlsx} className="rounded-sm">
                     <DownloadSimple size={15} className="mr-1.5" /> Esporta Excel
@@ -2957,7 +2983,7 @@ export default function SuperAdmin() {
 
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
                 <div className="border border-slate-200 rounded-sm p-3 bg-white">
-                  <div className="label-caps text-slate-500">Canone & Extra Import</div>
+                  <div className="label-caps text-slate-500">Canone &amp; Extra Import</div>
                   <div className="font-black font-mono text-lg mt-1">
                     € {(Number(billing.subscription_due || 0) + Number(billing.import_overage_due || 0)).toFixed(2)}
                   </div>
@@ -3068,7 +3094,7 @@ export default function SuperAdmin() {
 
               {billing.ledger?.length > 0 && (
                 <div className="mt-4">
-                  <div className="label-caps mb-2">Cronostoria Movimenti Wallet (Ricariche & Addebiti)</div>
+                  <div className="label-caps mb-2">Cronostoria Movimenti Wallet (Ricariche &amp; Addebiti)</div>
                   <div className="border rounded-sm overflow-hidden text-xs">
                     <table className="w-full text-left">
                       <thead className="bg-slate-100">
