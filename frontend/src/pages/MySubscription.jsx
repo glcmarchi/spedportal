@@ -56,6 +56,7 @@ export default function MySubscription() {
   const isFullBundle = activeCount === availableKeys.length;
 
   const hasShipCore = !!pkgs.ship_core;
+  const hasShipCoreAvailable = hasShipCore || selectedUpgrade.includes("ship_core");
   const hasTrackAlert = !!pkgs.track_alert;
   const hasAgencyModule = !!pkgs.agency_b2b;
 
@@ -83,14 +84,29 @@ export default function MySubscription() {
 
   const toggleUpgradePkg = (k) => {
     if (catalog[k]?.coming_soon) return;
-    setSelectedUpgrade((prev) =>
-      prev.includes(k) ? prev.filter((x) => x !== k) : [...prev, k]
-    );
+    if (k === "agency_b2b" && !selectedUpgrade.includes("agency_b2b") && !hasShipCoreAvailable) {
+      toast.error("Attiva o seleziona prima Ship Core per abilitare Agency B2B2B · Rete Clienti.");
+      return;
+    }
+    setSelectedUpgrade((prev) => {
+      if (prev.includes(k)) {
+        const next = prev.filter((x) => x !== k);
+        if (k === "ship_core" && !hasShipCore) {
+          return next.filter((x) => x !== "agency_b2b");
+        }
+        return next;
+      }
+      return [...prev, k];
+    });
   };
 
   const handleActivatePackages = async () => {
     if (selectedUpgrade.length === 0) {
       toast.error("Seleziona almeno un modulo da attivare");
+      return;
+    }
+    if (selectedUpgrade.includes("agency_b2b") && !hasShipCore && !selectedUpgrade.includes("ship_core")) {
+      toast.error("Il modulo Agency B2B2B richiede l'attivazione di Ship Core.");
       return;
     }
     setSubmittingUpgrade(true);
@@ -294,14 +310,15 @@ export default function MySubscription() {
             const meta = catalog[k] || {};
             const isComingSoon = !!meta.coming_soon;
             const isActive = !isComingSoon && !!pkgs[k];
+            const lockedByShipCore = k === "agency_b2b" && !isActive && !hasShipCoreAvailable;
             const feeVal = Number(pkgFees[k] ?? meta.default_monthly_fee ?? 0);
-            const isCheckedForUpgrade = !isComingSoon && selectedUpgrade.includes(k);
+            const isCheckedForUpgrade = !isComingSoon && !lockedByShipCore && selectedUpgrade.includes(k);
 
             return (
               <div
                 key={k}
                 className={`border rounded-sm p-4 flex flex-col justify-between gap-3 transition-all ${
-                  isComingSoon
+                  isComingSoon || lockedByShipCore
                     ? "border-slate-200 bg-slate-50/80 opacity-75"
                     : isActive
                     ? "border-emerald-300 bg-emerald-50/40"
@@ -321,6 +338,10 @@ export default function MySubscription() {
                       <span className="inline-flex items-center gap-1 text-[10px] font-bold uppercase px-2 py-0.5 rounded-sm bg-emerald-100 text-emerald-800 shrink-0">
                         <CheckCircle size={12} weight="fill" /> Attivo
                       </span>
+                    ) : lockedByShipCore ? (
+                      <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-sm bg-red-100 text-red-800 border border-red-200 shrink-0">
+                        Richiede Ship Core
+                      </span>
                     ) : (
                       <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-sm bg-slate-100 text-slate-600 shrink-0">
                         Disponibile
@@ -335,9 +356,16 @@ export default function MySubscription() {
                     {feeVal === 0 ? "A consumo" : `€ ${feeVal.toFixed(2)} / mese`}
                   </div>
                   {!isComingSoon && !isActive && (
-                    <label className="inline-flex items-center gap-1.5 text-xs font-bold text-orange-700 cursor-pointer">
+                    <label
+                      className={`inline-flex items-center gap-1.5 text-xs font-bold ${
+                        lockedByShipCore
+                          ? "text-slate-400 cursor-not-allowed"
+                          : "text-orange-700 cursor-pointer"
+                      }`}
+                    >
                       <Checkbox
                         checked={isCheckedForUpgrade}
+                        disabled={lockedByShipCore}
                         onCheckedChange={() => toggleUpgradePkg(k)}
                       />
                       <span>Seleziona</span>
