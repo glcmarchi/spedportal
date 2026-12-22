@@ -105,6 +105,7 @@ export default function Layout({ children }) {
     { to: "/admin/carriers", icon: Key, label: "I Miei Corrieri", ok: hasShipCore && (isReseller || !!user?.can_manage_own_carriers) },
     { to: "/admin/preferences", icon: Sliders, label: "Le Mie Preferenze", ok: isReseller },
     { to: "/admin/broadcasts", icon: Megaphone, label: "Comunicazioni", ok: show("broadcasts") },
+    { to: "/super-admin/customs", icon: Megaphone, label: "Avvisi Corrieri & ZTL", ok: isSuper },
   ].filter((x) => x.ok);
 
   const handleLogout = () => {
