@@ -69,6 +69,8 @@ const COUNTRIES = [
   { code: "TR", label: "Turchia (TR)" },
 ];
 
+const PROVINCE_COUNTRIES = new Set(["IT", "US", "CA", "AU"]);
+
 export default function CustomsTools() {
   const { user } = useAuth();
   const [tab, setTab] = useState("controller");
@@ -78,7 +80,7 @@ export default function CustomsTools() {
   const [ruleData, setRuleData] = useState(null);
   const [ruleLoading, setRuleLoading] = useState(false);
 
-  // 2. Validatore Indirizzi
+  // 2. Validatore Indirizzi (stessa logica lookupCap di NewShipment.jsx)
   const [addrForm, setAddrForm] = useState({
     company_name: "",
     address: "",
@@ -87,6 +89,7 @@ export default function CustomsTools() {
     province: "",
     country: "IT",
   });
+  const [cityOptions, setCityOptions] = useState([]);
   const [addrResult, setAddrResult] = useState(null);
   const [addrLoading, setAddrLoading] = useState(false);
   const [capLoading, setCapLoading] = useState(false);
@@ -191,30 +194,32 @@ export default function CustomsTools() {
     }
   }, [tab]);
 
-  // Autoproposta Città e Provincia dal CAP italiano
-  const handlePostalCodeChange = async (rawCap) => {
-    const clean = rawCap.replace(/\s+/g, "");
-    setAddrForm((prev) => ({ ...prev, postal_code: rawCap }));
-    if (addrForm.country === "IT" && /^\d{5}$/.test(clean)) {
-      setCapLoading(true);
-      try {
-        const res = await fetch(`https://api.zippopotam.us/it/${clean}`);
-        if (res.ok) {
-          const data = await res.json();
-          const place = data?.places?.[0];
-          if (place) {
-            setAddrForm((prev) => ({
-              ...prev,
-              city: place["place name"] || prev.city,
-              province: (place["state abbreviation"] || prev.province || "").toUpperCase(),
-            }));
-          }
-        }
-      } catch {
-        // silenzioso
-      } finally {
-        setCapLoading(false);
+  // Stessa logica lookupCap usata in NewShipment.jsx
+  const lookupCap = async (cap, countryOverride) => {
+    const cleanCap = (cap || "").trim();
+    const cc = (countryOverride || addrForm.country || "IT").toUpperCase();
+    if (!cleanCap) return;
+    setCapLoading(true);
+    try {
+      const r = await api.get(`/geo/lookup?country=${cc}&cap=${encodeURIComponent(cleanCap)}`);
+      if (r.data?.valid === false) {
+        toast.error(`Il CAP "${cleanCap}" non è valido per ${cc}. Correggilo prima di proseguire.`);
+        setCityOptions([]);
+        setAddrForm((d) => ({ ...d, city: "", province: "" }));
+        return;
       }
+      const list = r.data?.cities || (r.data?.city ? [r.data.city] : []);
+      setCityOptions(list);
+      setAddrForm((d) => ({
+        ...d,
+        postal_code: r.data?.cap || cleanCap,
+        city: r.data?.city || "",
+        province: PROVINCE_COUNTRIES.has(cc) ? (r.data?.province || "") : "",
+      }));
+    } catch {
+      // silenzioso
+    } finally {
+      setCapLoading(false);
     }
   };
 
@@ -479,7 +484,7 @@ export default function CustomsTools() {
         </div>
       )}
 
-      {/* TAB 2: VALIDATORE INDIRIZZI (Paese come primo campo + autoproposta CAP) */}
+      {/* TAB 2: VALIDATORE INDIRIZZI */}
       {tab === "address" && (
         <form onSubmit={handleValidateAddress} className="bg-white border border-slate-200 rounded-sm p-6 space-y-4">
           <p className="text-xs text-slate-600">
@@ -493,7 +498,11 @@ export default function CustomsTools() {
                 <select
                   className="w-full bg-transparent text-sm outline-none"
                   value={addrForm.country}
-                  onChange={(e) => setAddrForm({ ...addrForm, country: e.target.value })}
+                  onChange={(e) => {
+                    const nextCc = e.target.value.toUpperCase();
+                    setCityOptions([]);
+                    setAddrForm({ ...addrForm, country: nextCc, postal_code: "", city: "", province: "" });
+                  }}
                 >
                   {COUNTRIES.map((c) => (
                     <option key={c.code} value={c.code}>
@@ -504,10 +513,17 @@ export default function CustomsTools() {
               </div>
             </div>
             <div>
-              <Label>CAP {capLoading ? "(ricerca...)" : ""}</Label>
+              <Label>CAP / ZIP Code {capLoading ? "(ricerca...)" : ""}</Label>
               <Input
                 value={addrForm.postal_code}
-                onChange={(e) => handlePostalCodeChange(e.target.value)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setAddrForm((prev) => ({ ...prev, postal_code: val }));
+                  if (addrForm.country === "IT" && /^\d{5}$/.test(val.trim())) {
+                    lookupCap(val, "IT");
+                  }
+                }}
+                onBlur={(e) => lookupCap(e.target.value)}
                 placeholder="20121"
                 required
               />
@@ -520,12 +536,32 @@ export default function CustomsTools() {
                 placeholder="Milano"
                 required
               />
+              {cityOptions.length > 1 && (
+                <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] text-slate-500">Località per questo CAP:</span>
+                  {cityOptions.map((cName) => (
+                    <button
+                      type="button"
+                      key={cName}
+                      onClick={() => setAddrForm((d) => ({ ...d, city: cName }))}
+                      className={`text-[11px] px-2 py-0.5 rounded-sm border font-semibold transition-colors ${
+                        (addrForm.city || "").toLowerCase() === cName.toLowerCase()
+                          ? "bg-orange-600 text-white border-orange-600"
+                          : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-orange-50"
+                      }`}
+                    >
+                      {cName}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
             <div>
               <Label>Provincia / Stato</Label>
               <Input
                 value={addrForm.province}
-                onChange={(e) => setAddrForm({ ...addrForm, province: e.target.value })}
+                maxLength={2}
+                onChange={(e) => setAddrForm({ ...addrForm, province: e.target.value.toUpperCase() })}
                 placeholder="MI"
               />
             </div>
