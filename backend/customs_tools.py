@@ -2,8 +2,8 @@ from fastapi import APIRouter, HTTPException, Depends, UploadFile, File
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from typing import List, Optional, Dict, Any
-import io, re, base64, httpx, uuid
-from datetime import datetime, timezone
+import io, re, base64, httpx, uuid, hashlib
+from datetime import datetime, timezone, timedelta
 from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
 from reportlab.lib.units import mm
@@ -14,7 +14,6 @@ from server import (
     db,
     require_approved,
     Address,
-    _resolve_tenant_carrier_options,
     _validate_generic_address_osm,
     DEMO_MODE,
     now_iso,
@@ -42,6 +41,11 @@ async def _ensure_customs_tools_enabled(user: dict):
     feats = res.get("features") or {}
     if feats.get("customs_tools") is False and not (isinstance(pkgs, dict) and pkgs.get("customs_tools")):
         raise HTTPException(403, "Funzionalità 'Trade & Dogana Tools' non abilitata.")
+
+
+def _require_super_admin(user: dict):
+    if user.get("role") != "super_admin":
+        raise HTTPException(403, "Operazione riservata al Super Admin")
 
 
 # =========================================================================
@@ -424,13 +428,22 @@ async def get_country_carrier_rules(country_code: str, user=Depends(require_appr
 
 @customs_router.get("/alerts")
 async def list_carrier_alerts(user=Depends(require_approved)):
+    """Restituisce SOLO gli avvisi approvati/pubblicati per il ticker globale."""
     await _ensure_customs_tools_enabled(user)
-    docs = await db.carrier_alerts.find({"active": {"$ne": False}}, {"_id": 0}).sort("created_at", -1).limit(50).to_list(50)
+    now_s = now_iso()
+    docs = await db.carrier_alerts.find(
+        {
+            "active": {"$ne": False},
+            "$or": [{"status": "published"}, {"status": {"$exists": False}}],
+            "$and": [{"$or": [{"expires_at": {"$exists": False}}, {"expires_at": ""}, {"expires_at": {"$gte": now_s}}]}],
+        },
+        {"_id": 0},
+    ).sort("created_at", -1).limit(50).to_list(50)
     return docs
 
 
 # =========================================================================
-# 2. VALIDAZIONE INDIRIZZI STANDALONE (usa FedEx/UPS piattaforma anche senza Ship Core)
+# 2. VALIDAZIONE INDIRIZZI STANDALONE (FedEx/UPS + Controllo ZTL da db.ztl_caps)
 # =========================================================================
 
 class StandaloneValidateAddressInput(BaseModel):
@@ -438,11 +451,25 @@ class StandaloneValidateAddressInput(BaseModel):
     carrier_id: Optional[str] = "auto"
 
 
+async def _check_ztl(postal_code: str, country: str) -> Dict[str, Any]:
+    if (country or "").upper() != "IT" or not postal_code:
+        return {"ztl_warning": False, "ztl_note": ""}
+    cap = re.sub(r"\s+", "", str(postal_code))
+    doc = await db.ztl_caps.find_one({"postal_code": cap, "active": {"$ne": False}}, {"_id": 0})
+    if doc:
+        return {
+            "ztl_warning": True,
+            "ztl_note": doc.get("note") or f"Possibile area ZTL / accesso limitato ({doc.get('city', '')} {cap}). Verificare varchi e orari prima della consegna.",
+        }
+    return {"ztl_warning": False, "ztl_note": ""}
+
+
 @customs_router.post("/validate-address")
 async def standalone_validate_address(inp: StandaloneValidateAddressInput, user=Depends(require_approved)):
     await _ensure_customs_tools_enabled(user)
     addr = inp.address
     cc = (addr.country or "IT").strip().upper()
+    ztl = await _check_ztl(addr.postal_code, cc)
 
     if DEMO_MODE:
         has_num = bool(re.search(r"\d+", addr.address or ""))
@@ -452,6 +479,7 @@ async def standalone_validate_address(inp: StandaloneValidateAddressInput, user=
             "resolved": has_num and len((addr.postal_code or "").strip()) >= 4,
             "classification": "RESIDENTIAL" if is_res else "BUSINESS",
             "is_residential": is_res,
+            **ztl,
             "normalized": {
                 "address": addr.address,
                 "postal_code": addr.postal_code,
@@ -462,8 +490,6 @@ async def standalone_validate_address(inp: StandaloneValidateAddressInput, user=
             "messages": [] if has_num else ["Numero civico mancante o non rilevato nell'indirizzo."],
         }
 
-    # Sfrutta prima i provider configurati sulla piattaforma (FedEx / UPS)
-    # anche se il Reseller non ha attivo il pacchetto Ship Core.
     candidates = ["tnt", "ups"] if cc != "IT" else ["tnt", "ups", "gls"]
     preferred = (inp.carrier_id or "auto").lower()
     if preferred != "auto":
@@ -481,6 +507,7 @@ async def standalone_validate_address(inp: StandaloneValidateAddressInput, user=
                     "resolved": bool(v_res.get("resolved")),
                     "classification": v_res.get("classification", "UNKNOWN"),
                     "is_residential": bool(v_res.get("is_residential")),
+                    **ztl,
                     "normalized": v_res.get("normalized") or {
                         "address": addr.address,
                         "postal_code": addr.postal_code,
@@ -499,6 +526,7 @@ async def standalone_validate_address(inp: StandaloneValidateAddressInput, user=
         "resolved": bool(res_osm.get("resolved")),
         "classification": res_osm.get("classification", "UNKNOWN"),
         "is_residential": bool(res_osm.get("is_residential")),
+        **ztl,
         "normalized": {
             "address": addr.address,
             "postal_code": addr.postal_code,
@@ -511,7 +539,7 @@ async def standalone_validate_address(inp: StandaloneValidateAddressInput, user=
 
 
 # =========================================================================
-# 3. VERIFICA P.IVA UE (VIES) & CODICE EORI + RICEVUTA PDF UFFICIALE LATO SERVER
+# 3. VERIFICA P.IVA UE (VIES) & CODICE EORI + RICEVUTA PDF UFFICIALE
 # =========================================================================
 
 class VerifyTaxCodeInput(BaseModel):
@@ -1111,3 +1139,195 @@ async def list_mrn_records(user=Depends(require_approved)):
         {"reseller_id": user.get("reseller_id")} if user.get("role") == "reseller_admin" else {"user_id": user["id"]}
     )
     return await db.mrn_records.find(q, {"_id": 0}).sort("created_at", -1).limit(200).to_list(200)
+
+
+# =========================================================================
+# 7. SUPER ADMIN: CENSIMENTO ZTL & GESTIONE / APPROVAZIONE AVVISI CORRIERI
+# =========================================================================
+
+class ZtlEntryInput(BaseModel):
+    postal_code: str
+    city: str = ""
+    note: str = ""
+
+
+class ZtlBulkInput(BaseModel):
+    raw_text: str  # una riga per CAP: es. "20121,Milano,Area C" oppure solo "20121"
+
+
+@customs_router.get("/admin/ztl")
+async def admin_list_ztl(user=Depends(require_approved)):
+    _require_super_admin(user)
+    return await db.ztl_caps.find({}, {"_id": 0}).sort("postal_code", 1).to_list(2000)
+
+
+@customs_router.post("/admin/ztl")
+async def admin_add_ztl(inp: ZtlEntryInput, user=Depends(require_approved)):
+    _require_super_admin(user)
+    cap = re.sub(r"\s+", "", inp.postal_code or "")
+    if not cap:
+        raise HTTPException(400, "CAP obbligatorio")
+    doc = {
+        "id": str(uuid.uuid4()),
+        "postal_code": cap,
+        "city": (inp.city or "").strip(),
+        "note": (inp.note or f"Possibile area ZTL ({inp.city or cap})").strip(),
+        "active": True,
+        "updated_at": now_iso(),
+    }
+    await db.ztl_caps.update_one({"postal_code": cap}, {"$set": doc}, upsert=True)
+    return doc
+
+
+@customs_router.post("/admin/ztl/bulk")
+async def admin_bulk_ztl(inp: ZtlBulkInput, user=Depends(require_approved)):
+    _require_super_admin(user)
+    inserted = 0
+    for line in (inp.raw_text or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = [p.strip() for p in re.split(r"[;,]", line)]
+        cap = re.sub(r"\s+", "", parts[0])
+        if not cap or not cap.isdigit():
+            continue
+        city = parts[1] if len(parts) > 1 else ""
+        note = parts[2] if len(parts) > 2 else f"Possibile area ZTL ({city or cap})"
+        await db.ztl_caps.update_one(
+            {"postal_code": cap},
+            {"$set": {"postal_code": cap, "city": city, "note": note, "active": True, "updated_at": now_iso()}, "$setOnInsert": {"id": str(uuid.uuid4())}},
+            upsert=True,
+        )
+        inserted += 1
+    return {"imported": inserted}
+
+
+@customs_router.delete("/admin/ztl/{postal_code}")
+async def admin_delete_ztl(postal_code: str, user=Depends(require_approved)):
+    _require_super_admin(user)
+    cap = re.sub(r"\s+", "", postal_code or "")
+    await db.ztl_caps.delete_one({"postal_code": cap})
+    return {"deleted": cap}
+
+
+class AlertInput(BaseModel):
+    carrier: str = "ALL"
+    title: str
+    message: str = ""
+    status: str = "pending"  # "pending" (anteprima) | "published" (visibile)
+    days_valid: int = 7
+
+
+class AlertStatusPatch(BaseModel):
+    status: str  # "pending" | "published" | "rejected"
+
+
+@customs_router.get("/admin/alerts")
+async def admin_list_all_alerts(user=Depends(require_approved)):
+    _require_super_admin(user)
+    return await db.carrier_alerts.find({}, {"_id": 0}).sort("created_at", -1).limit(200).to_list(200)
+
+
+@customs_router.post("/admin/alerts")
+async def admin_create_alert(inp: AlertInput, user=Depends(require_approved)):
+    _require_super_admin(user)
+    if not (inp.title or "").strip():
+        raise HTTPException(400, "Titolo avviso obbligatorio")
+    exp = (datetime.now(timezone.utc) + timedelta(days=max(1, inp.days_valid))).isoformat()
+    doc = {
+        "id": str(uuid.uuid4()),
+        "carrier": (inp.carrier or "ALL").upper(),
+        "title": inp.title.strip(),
+        "message": (inp.message or "").strip(),
+        "status": inp.status if inp.status in ("pending", "published", "rejected") else "pending",
+        "source": "manual",
+        "active": True,
+        "expires_at": exp,
+        "created_at": now_iso(),
+    }
+    await db.carrier_alerts.insert_one(doc)
+    doc.pop("_id", None)
+    return doc
+
+
+@customs_router.patch("/admin/alerts/{alert_id}")
+async def admin_update_alert_status(alert_id: str, inp: AlertStatusPatch, user=Depends(require_approved)):
+    _require_super_admin(user)
+    if inp.status not in ("pending", "published", "rejected"):
+        raise HTTPException(400, "Stato non valido")
+    res = await db.carrier_alerts.update_one({"id": alert_id}, {"$set": {"status": inp.status, "updated_at": now_iso()}})
+    if res.matched_count == 0:
+        raise HTTPException(404, "Avviso non trovato")
+    return {"id": alert_id, "status": inp.status}
+
+
+@customs_router.delete("/admin/alerts/{alert_id}")
+async def admin_delete_alert(alert_id: str, user=Depends(require_approved)):
+    _require_super_admin(user)
+    await db.carrier_alerts.delete_one({"id": alert_id})
+    return {"deleted": alert_id}
+
+
+def _extract_titles_from_html(html: str, max_items: int = 3) -> List[str]:
+    found = []
+    for m in re.finditer(r"<(h1|h2|h3)[^>]*>(.*?)</\1>", html or "", re.IGNORECASE | re.DOTALL):
+        txt = re.sub(r"<[^>]+>", " ", m.group(2))
+        txt = re.sub(r"\s+", " ", txt).strip()
+        if 20 <= len(txt) <= 140 and txt not in found:
+            low = txt.lower()
+            if not any(x in low for x in ("cookie", "privacy", "menu", "search", "login", "subscribe")):
+                found.append(txt)
+        if len(found) >= max_items:
+            break
+    return found
+
+
+@customs_router.post("/admin/alerts/sync")
+async def admin_sync_carrier_alerts(user=Depends(require_approved)):
+    """
+    Job automatico best-effort: legge le pagine pubbliche di UPS, FedEx e BRT
+    e salva eventuali nuovi titoli come BOZZE ('pending') per l'anteprima Super Admin.
+    """
+    _require_super_admin(user)
+    sources = [
+        ("UPS", "https://www.ups.com/it/en/service-alerts"),
+        ("FEDEX", "https://www.fedex.com/en-it/service-news.html"),
+        ("BRT", "https://www.brt.it/it/chi-siamo/news/"),
+    ]
+    report = []
+    added_total = 0
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; SpedPortalAlertsBot/1.0)"}
+
+    async with httpx.AsyncClient(timeout=10.0, follow_redirects=True, headers=headers) as client:
+        for carrier, url in sources:
+            try:
+                r = await client.get(url)
+                if r.status_code != 200:
+                    report.append({"carrier": carrier, "ok": False, "note": f"HTTP {r.status_code}"})
+                    continue
+                titles = _extract_titles_from_html(r.text, max_items=3)
+                added = 0
+                for t in titles:
+                    h = hashlib.md5(f"{carrier}:{t}".encode("utf-8")).hexdigest()
+                    exists = await db.carrier_alerts.find_one({"hash": h})
+                    if not exists:
+                        exp = (datetime.now(timezone.utc) + timedelta(days=7)).isoformat()
+                        await db.carrier_alerts.insert_one({
+                            "id": str(uuid.uuid4()),
+                            "hash": h,
+                            "carrier": carrier,
+                            "title": t,
+                            "message": f"Raccolto automaticamente da {url} — verifica prima di pubblicare.",
+                            "status": "pending",
+                            "source": "auto_web",
+                            "active": True,
+                            "expires_at": exp,
+                            "created_at": now_iso(),
+                        })
+                        added += 1
+                        added_total += 1
+                report.append({"carrier": carrier, "ok": True, "added_pending": added})
+            except Exception as e:
+                report.append({"carrier": carrier, "ok": False, "note": str(e)[:80]})
+
+    return {"added_pending_total": added_total, "report": report}
