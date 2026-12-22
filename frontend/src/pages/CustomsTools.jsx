@@ -89,6 +89,7 @@ export default function CustomsTools() {
   });
   const [addrResult, setAddrResult] = useState(null);
   const [addrLoading, setAddrLoading] = useState(false);
+  const [capLoading, setCapLoading] = useState(false);
 
   // 3. VIES & EORI
   const [taxCode, setTaxCode] = useState("");
@@ -110,8 +111,8 @@ export default function CustomsTools() {
   });
   const [dutyResult, setDutyResult] = useState(null);
 
-  // 5. Proforma & Dual Use PDF
-  const [signatureB64, setSignatureB64] = useState("");
+  // 5. Proforma & Dual Use PDF (firma letta automaticamente da Le Mie Preferenze)
+  const savedSignature = user?.customs_signature_base64 || "";
   const [prof, setProf] = useState({
     doc_type: "PROFORMA INVOICE",
     invoice_number: `PRF-${new Date().toISOString().slice(0, 10).replace(/-/g, "")}`,
@@ -189,6 +190,33 @@ export default function CustomsTools() {
         .catch(() => {});
     }
   }, [tab]);
+
+  // Autoproposta Città e Provincia dal CAP italiano
+  const handlePostalCodeChange = async (rawCap) => {
+    const clean = rawCap.replace(/\s+/g, "");
+    setAddrForm((prev) => ({ ...prev, postal_code: rawCap }));
+    if (addrForm.country === "IT" && /^\d{5}$/.test(clean)) {
+      setCapLoading(true);
+      try {
+        const res = await fetch(`https://api.zippopotam.us/it/${clean}`);
+        if (res.ok) {
+          const data = await res.json();
+          const place = data?.places?.[0];
+          if (place) {
+            setAddrForm((prev) => ({
+              ...prev,
+              city: place["place name"] || prev.city,
+              province: (place["state abbreviation"] || prev.province || "").toUpperCase(),
+            }));
+          }
+        }
+      } catch {
+        // silenzioso
+      } finally {
+        setCapLoading(false);
+      }
+    }
+  };
 
   const handleValidateAddress = async (e) => {
     e.preventDefault();
@@ -278,17 +306,9 @@ export default function CustomsTools() {
     }
   };
 
-  const handleSignatureUpload = (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => setSignatureB64(reader.result || "");
-    reader.readAsDataURL(file);
-  };
-
   const handleGenerateProforma = async () => {
     try {
-      const payload = { ...prof, signature_base64: signatureB64 };
+      const payload = { ...prof, signature_base64: savedSignature };
       const r = await api.post("/customs-tools/generate-proforma-pdf", payload, { responseType: "blob" });
       const url = window.URL.createObjectURL(new Blob([r.data], { type: "application/pdf" }));
       const a = document.createElement("a");
@@ -313,7 +333,7 @@ export default function CustomsTools() {
         invoice_number: prof.invoice_number,
         invoice_date: prof.invoice_date,
         destination_country: prof.recipient_country,
-        signature_base64: signatureB64,
+        signature_base64: savedSignature,
       };
       const r = await api.post("/customs-tools/generate-dual-use-pdf", payload, { responseType: "blob" });
       const url = window.URL.createObjectURL(new Blob([r.data], { type: "application/pdf" }));
@@ -359,7 +379,7 @@ export default function CustomsTools() {
     <div className="space-y-6">
       <div>
         <h1 className="text-3xl font-black tracking-tight" style={{ fontFamily: "Chivo" }}>
-          Trade & Dogana Tools
+          Trade &amp; Dogana Tools
         </h1>
         <p className="text-sm text-slate-600 mt-1">
           Controllore tratte, validazione indirizzi (FedEx/UPS), verifica VIES/EORI con ricevuta PDF ufficiale, stima dazi, Proforma/Dual Use PDF e Registro CDE/MRN.
@@ -459,27 +479,35 @@ export default function CustomsTools() {
         </div>
       )}
 
-      {/* TAB 2: VALIDATORE INDIRIZZI */}
+      {/* TAB 2: VALIDATORE INDIRIZZI (Paese come primo campo + autoproposta CAP) */}
       {tab === "address" && (
         <form onSubmit={handleValidateAddress} className="bg-white border border-slate-200 rounded-sm p-6 space-y-4">
           <p className="text-xs text-slate-600">
             Interroga in automatico i connettori di piattaforma <strong>FedEx / UPS</strong> (anche senza il pacchetto Ship Core) per verificare la correttezza dell&apos;indirizzo e la classificazione <strong>Residenziale / Commerciale</strong>.
           </p>
           <div className="grid md:grid-cols-3 gap-4">
-            <div className="md:col-span-2">
-              <Label>Via e numero civico</Label>
-              <Input
-                value={addrForm.address}
-                onChange={(e) => setAddrForm({ ...addrForm, address: e.target.value })}
-                placeholder="es. Via Roma 10"
-                required
-              />
+            <div>
+              <Label>Paese</Label>
+              <div className="mt-1 flex items-center gap-2 border border-slate-300 rounded-sm px-2.5 h-10 bg-white">
+                <CountryFlag code={addrForm.country} />
+                <select
+                  className="w-full bg-transparent text-sm outline-none"
+                  value={addrForm.country}
+                  onChange={(e) => setAddrForm({ ...addrForm, country: e.target.value })}
+                >
+                  {COUNTRIES.map((c) => (
+                    <option key={c.code} value={c.code}>
+                      {c.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
             <div>
-              <Label>CAP</Label>
+              <Label>CAP {capLoading ? "(ricerca...)" : ""}</Label>
               <Input
                 value={addrForm.postal_code}
-                onChange={(e) => setAddrForm({ ...addrForm, postal_code: e.target.value })}
+                onChange={(e) => handlePostalCodeChange(e.target.value)}
                 placeholder="20121"
                 required
               />
@@ -501,22 +529,14 @@ export default function CustomsTools() {
                 placeholder="MI"
               />
             </div>
-            <div>
-              <Label>Paese</Label>
-              <div className="mt-1 flex items-center gap-2 border border-slate-300 rounded-sm px-2.5 h-10 bg-white">
-                <CountryFlag code={addrForm.country} />
-                <select
-                  className="w-full bg-transparent text-sm outline-none"
-                  value={addrForm.country}
-                  onChange={(e) => setAddrForm({ ...addrForm, country: e.target.value })}
-                >
-                  {COUNTRIES.map((c) => (
-                    <option key={c.code} value={c.code}>
-                      {c.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
+            <div className="md:col-span-2">
+              <Label>Via e numero civico</Label>
+              <Input
+                value={addrForm.address}
+                onChange={(e) => setAddrForm({ ...addrForm, address: e.target.value })}
+                placeholder="es. Via Roma 10"
+                required
+              />
             </div>
           </div>
           <Button type="submit" disabled={addrLoading} className="bg-orange-600 hover:bg-orange-700 rounded-sm">
@@ -531,9 +551,25 @@ export default function CustomsTools() {
                   <WarningCircle size={20} className="text-amber-600" />
                 )}
                 <span>{addrResult.resolved ? "Indirizzo valido" : "Indirizzo da ricontrollare"}</span>
-                <Badge variant="outline">{addrResult.is_residential ? "Residenziale" : addrResult.classification}</Badge>
+                {addrResult.classification && addrResult.classification !== "UNKNOWN" ? (
+                  <Badge variant="outline">
+                    {addrResult.is_residential ? "Residenziale" : "Commerciale"}
+                  </Badge>
+                ) : (
+                  <Badge variant="outline">Verificato</Badge>
+                )}
+                {addrResult.ztl_warning && (
+                  <Badge className="bg-amber-100 text-amber-900 border border-amber-300">
+                    Possibile ZTL
+                  </Badge>
+                )}
                 <span className="text-xs text-slate-500 ml-auto">Fonte: {addrResult.source}</span>
               </div>
+              {addrResult.ztl_warning && addrResult.ztl_note && (
+                <div className="text-xs text-amber-900 bg-amber-50 border border-amber-200 p-2 rounded-sm">
+                  {addrResult.ztl_note}
+                </div>
+              )}
               {(addrResult.messages || []).map((m, i) => (
                 <div key={i} className="text-xs text-amber-800">{m}</div>
               ))}
@@ -661,7 +697,7 @@ export default function CustomsTools() {
           </div>
 
           <div className="bg-white border border-slate-200 rounded-sm p-6 space-y-4">
-            <h3 className="font-bold">Stima Dazi & IVA Import (Costo zero)</h3>
+            <h3 className="font-bold">Stima Dazi &amp; IVA Import (Costo zero)</h3>
             {selectedHs && (
               <div className="text-xs bg-orange-50 border border-orange-200 text-orange-900 p-2.5 rounded-sm">
                 <strong>HS Selezionato:</strong> {selectedHs.hs} — {selectedHs.desc} (dazio medio ~{selectedHs.duty_pct}%)
@@ -736,7 +772,7 @@ export default function CustomsTools() {
         </div>
       )}
 
-      {/* TAB 5: PROFORMA & DUAL USE PDF */}
+      {/* TAB 5: PROFORMA & DUAL USE PDF (Firma automatica da Le Mie Preferenze) */}
       {tab === "proforma" && (
         <div className="bg-white border border-slate-200 rounded-sm p-6 space-y-5">
           <div className="grid md:grid-cols-4 gap-3">
@@ -805,7 +841,7 @@ export default function CustomsTools() {
 
           <div className="space-y-3">
             <div className="flex items-center justify-between">
-              <span className="font-bold text-sm">Articoli (con campi opzionali EUDR & PID)</span>
+              <span className="font-bold text-sm">Articoli (con campi opzionali EUDR &amp; PID)</span>
               <Button
                 type="button"
                 variant="outline"
@@ -856,7 +892,7 @@ export default function CustomsTools() {
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-4 border-t border-slate-200 pt-4">
-            <div className="space-y-2">
+            <div className="space-y-1.5">
               <label className="flex items-center gap-2 text-sm cursor-pointer">
                 <input
                   type="checkbox"
@@ -865,9 +901,10 @@ export default function CustomsTools() {
                 />
                 Includi Dichiarazione di Veridicità in inglese
               </label>
-              <div className="text-xs text-slate-600">
-                Carica timbro/firma (PNG/JPG, opz.):{" "}
-                <input type="file" accept="image/png,image/jpeg" onChange={handleSignatureUpload} className="ml-1" />
+              <div className="text-xs text-slate-500">
+                {savedSignature
+                  ? "Timbro/firma predefiniti collegati da Le Mie Preferenze."
+                  : "Puoi caricare il timbro/firma predefinito dalla sezione Le Mie Preferenze."}
               </div>
             </div>
             <div className="flex flex-wrap gap-2">
