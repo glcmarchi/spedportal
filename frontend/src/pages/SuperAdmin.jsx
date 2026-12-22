@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { Button } from "@/components/ui/button";
@@ -279,6 +280,7 @@ const defaultNextRenewalStr = () => {
 
 export default function SuperAdmin() {
   const { logout } = useAuth();
+  const nav = useNavigate();
   const hostname = typeof window !== "undefined" ? window.location.hostname.toLowerCase() : "";
   const isDemoEnv = hostname.includes("demo");
 
@@ -1056,7 +1058,14 @@ export default function SuperAdmin() {
           <div className="label-caps text-orange-600 mb-1 flex items-center gap-2"><Gear size={14} weight="fill" /> Super Admin</div>
           <h1 className="text-4xl font-black tracking-tighter" style={{ fontFamily: "Chivo" }}>Pannello Piattaforma</h1>
         </div>
-        <div className="flex gap-2">
+        <div className="flex gap-2 flex-wrap">
+          <Button
+            variant="outline"
+            onClick={() => nav("/super-admin/customs")}
+            className="rounded-sm h-11 border-orange-300 text-orange-700 hover:bg-orange-50"
+          >
+            <BellRinging size={16} className="mr-2" weight="fill" /> Avvisi Corrieri &amp; ZTL
+          </Button>
           {tab === "resellers" && (
             <Button onClick={startNew} className="bg-orange-600 hover:bg-orange-700 rounded-sm h-11"><Plus size={16} className="mr-2" /> Nuovo Reseller</Button>
           )}
