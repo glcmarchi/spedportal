@@ -215,9 +215,28 @@ export default function Layout({ children }) {
     </div>
   );
 
-  const tickerText = carrierAlerts
-    .map((a) => `${a.carrier ? `[${String(a.carrier).toUpperCase()}] ` : ""}${a.title || ""}${a.message ? ` — ${a.message}` : ""}`)
-    .join("   •   ");
+  const renderTickerItems = (keyPrefix) =>
+    carrierAlerts.map((a, idx) => {
+      const label = `${a.carrier ? `[${String(a.carrier).toUpperCase()}] ` : ""}${a.title || ""}${a.message ? ` — ${a.message}` : ""}`;
+      return (
+        <span key={`${keyPrefix}-${a.id || idx}`} className="inline-flex items-center pr-10">
+          {a.source_url ? (
+            <a
+              href={a.source_url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="hover:underline text-amber-100 hover:text-white inline-flex items-center gap-1.5"
+            >
+              <span>{label}</span>
+              <span className="text-amber-300 font-bold underline">Leggi tutto ↗</span>
+            </a>
+          ) : (
+            <span>{label}</span>
+          )}
+          <span className="pl-10 text-amber-500">•</span>
+        </span>
+      );
+    });
 
   return (
     <div className="min-h-screen flex bg-slate-50">
@@ -229,7 +248,7 @@ export default function Layout({ children }) {
         .sp-ticker-track {
           display: inline-flex;
           white-space: nowrap;
-          animation: spTickerScroll 38s linear infinite;
+          animation: spTickerScroll 42s linear infinite;
         }
         .sp-ticker-track:hover {
           animation-play-state: paused;
@@ -263,7 +282,7 @@ export default function Layout({ children }) {
           </span>
         </header>
 
-        {/* TICKER SCORREVOLE AVVISI CORRIERI (richiudibile / riapribile) */}
+        {/* TICKER SCORREVOLE AVVISI CORRIERI (cliccabile + richiudibile) */}
         {carrierAlerts.length > 0 && tickerOpen && (
           <div className="bg-amber-950 text-amber-100 border-b border-amber-700/60 h-9 flex items-center px-3 gap-3 overflow-hidden select-none">
             <div className="flex items-center gap-1.5 text-[10px] font-black uppercase tracking-wider text-amber-300 shrink-0">
@@ -272,8 +291,8 @@ export default function Layout({ children }) {
             </div>
             <div className="flex-1 overflow-hidden relative">
               <div className="sp-ticker-track text-xs font-medium">
-                <span className="pr-16">{tickerText}</span>
-                <span className="pr-16">{tickerText}</span>
+                {renderTickerItems("a")}
+                {renderTickerItems("b")}
               </div>
             </div>
             <button
