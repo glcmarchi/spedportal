@@ -227,7 +227,7 @@ MODULAR_PACKAGES = {
     "agency_b2b": {
         "id": "agency_b2b",
         "name": "Agency B2B2B · Rete Clienti",
-        "description": "Gestione sub-clienti, listini margini personalizzati, comunicazioni e fatturazione clienti.",
+        "description": "Gestione sub-clienti, listini margini personalizzati, comunicazioni e fatturazione clienti (richiede Ship Core).",
         "default_monthly_fee": 59.0,
         "coming_soon": False,
     },
@@ -305,7 +305,7 @@ def sync_features_from_packages(packages: Dict[str, bool], cur_features: Optiona
     has_track = bool(packages.get("track_alert", False))
     has_customs = bool(packages.get("customs_tools", False))
     has_audit = bool(packages.get("audit_invoices", False))
-    has_agency = bool(packages.get("agency_b2b", False))
+    has_agency = has_ship and bool(packages.get("agency_b2b", False))
     has_kpi = bool(packages.get("analytics_kpi", False))
 
     f["shipment_creation"] = has_ship
@@ -329,11 +329,15 @@ def sync_features_from_packages(packages: Dict[str, bool], cur_features: Optiona
 def infer_packages_from_legacy(r: Dict[str, Any]) -> Dict[str, bool]:
     raw_pkg = r.get("packages")
     if isinstance(raw_pkg, dict):
-        return {k: bool(raw_pkg.get(k, False)) for k in MODULAR_PACKAGES}
+        out = {k: bool(raw_pkg.get(k, False)) for k in MODULAR_PACKAGES}
+        if not out.get("ship_core"):
+            out["agency_b2b"] = False
+        return out
     feats = r.get("features") or {}
-    has_agency = bool(feats.get("sub_clients") or feats.get("rate_tables") or r.get("plan") in ("premium", "pro", "enterprise"))
+    has_ship = feats.get("shipment_creation", True) is not False
+    has_agency = has_ship and bool(feats.get("sub_clients") or feats.get("rate_tables") or r.get("plan") in ("premium", "pro", "enterprise"))
     return {
-        "ship_core": feats.get("shipment_creation", True) is not False,
+        "ship_core": has_ship,
         "track_alert": bool(feats.get("tracking_control", False)),
         "customs_tools": bool(feats.get("customs_tools", False)),
         "agency_b2b": has_agency,
@@ -616,6 +620,7 @@ class ResellerProfileInput(BaseModel):
     auto_pickup_mode: Optional[str] = None
     default_pickup_ready: Optional[str] = None
     default_pickup_close: Optional[str] = None
+    customs_signature_base64: Optional[str] = None
 
 
 class UpgradeRequestInput(BaseModel):
@@ -683,6 +688,8 @@ def _enrich_reseller_doc(r: Dict[str, Any]) -> Dict[str, Any]:
     r["default_pickup_close"] = r.get("default_pickup_close") or "18:00"
 
     pkgs = infer_packages_from_legacy(r)
+    if not pkgs.get("ship_core"):
+        pkgs["agency_b2b"] = False
     r["packages"] = pkgs
 
     raw_pkg_fees = r.get("package_fees") or {}
@@ -1048,6 +1055,8 @@ async def approve_super_subscription_request(req_id: str, _=Depends(require_supe
     for k in req.get("requested_packages") or []:
         if k in MODULAR_PACKAGES and not MODULAR_PACKAGES[k].get("coming_soon"):
             pkgs[k] = True
+    if not pkgs.get("ship_core"):
+        pkgs["agency_b2b"] = False
 
     new_monthly = _compute_effective_monthly_fee(pkgs, res["package_fees"], res["bundle_discount_percent"])
     new_feats = sync_features_from_packages(pkgs, res.get("features") or {}, billing_type=res.get("billing_type", "prepaid"))
@@ -1089,6 +1098,8 @@ async def create_reseller(inp: CreateResellerInput, _=Depends(require_super)):
     }
     if not any(pkgs.values()):
         pkgs["ship_core"] = True
+    if not pkgs.get("ship_core"):
+        pkgs["agency_b2b"] = False
 
     pkg_fees = {
         k: round(float((inp.package_fees or {}).get(k, meta["default_monthly_fee"]) or 0.0), 2)
@@ -1208,6 +1219,8 @@ async def update_reseller(rid: str, inp: UpdateResellerInput, _=Depends(require_
         for k, meta in MODULAR_PACKAGES.items():
             if k in upd["packages"]:
                 pkgs[k] = bool(upd["packages"][k]) and not meta.get("coming_soon")
+        if not pkgs.get("ship_core"):
+            pkgs["agency_b2b"] = False
         upd["packages"] = pkgs
 
     pkg_fees = dict(enriched_cur["package_fees"])
@@ -1734,6 +1747,9 @@ async def checkout_subscription_upgrade(inp: UpgradeRequestInput, user=Depends(r
     if not valid_reqs:
         raise HTTPException(400, "Seleziona almeno un modulo disponibile da attivare")
 
+    if "agency_b2b" in valid_reqs and not res["packages"].get("ship_core") and "ship_core" not in valid_reqs:
+        raise HTTPException(400, "Il modulo Agency B2B2B richiede l'attivazione del modulo Ship Core.")
+
     disc = float(res.get("bundle_discount_percent") or 0.0)
     added_gross = sum(float(res["package_fees"].get(k, MODULAR_PACKAGES[k]["default_monthly_fee"]) or 0.0) for k in valid_reqs)
     added_net = round(added_gross * (1.0 - disc / 100.0), 2)
@@ -1808,12 +1824,17 @@ async def request_subscription_upgrade(inp: UpgradeRequestInput, user=Depends(re
     res = await db.resellers.find_one({"id": rid}, {"_id": 0})
     if not res:
         raise HTTPException(404, "Reseller non trovato")
+    _enrich_reseller_doc(res)
+
     valid_reqs = [
         p for p in inp.requested_packages
         if p in MODULAR_PACKAGES and not MODULAR_PACKAGES[p].get("coming_soon")
     ]
     if not valid_reqs:
         raise HTTPException(400, "Seleziona almeno un modulo disponibile da attivare")
+
+    if "agency_b2b" in valid_reqs and not res["packages"].get("ship_core") and "ship_core" not in valid_reqs:
+        raise HTTPException(400, "Il modulo Agency B2B2B richiede l'attivazione del modulo Ship Core.")
 
     clean_notes = (inp.notes or "").strip()
     doc = {
