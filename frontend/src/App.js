@@ -30,6 +30,7 @@ import AdminBroadcast from "@/pages/AdminBroadcast";
 import ResellerCarriers from "@/pages/ResellerCarriers";
 import ResellerPreferences from "@/pages/ResellerPreferences";
 import SuperAdmin from "@/pages/SuperAdmin";
+import SuperAdminCustoms from "@/pages/SuperAdminCustoms";
 import CustomsTools from "@/pages/CustomsTools";
 
 function Protected({ children }) {
@@ -79,240 +80,31 @@ export default function App() {
           <Route path="/register" element={<Register />} />
           <Route path="/forgot-password" element={<ForgotPassword />} />
           <Route path="/reset-password" element={<ResetPassword />} />
-          <Route
-            path="/pending"
-            element={
-              <Protected>
-                <PendingApproval />
-              </Protected>
-            }
-          />
-          <Route
-            path="/dashboard"
-            element={
-              <Protected>
-                <ApprovedRoute>
-                  <Dashboard />
-                </ApprovedRoute>
-              </Protected>
-            }
-          />
-          <Route
-            path="/quote"
-            element={
-              <Protected>
-                <ApprovedRoute>
-                  <QuickQuote />
-                </ApprovedRoute>
-              </Protected>
-            }
-          />
-          <Route
-            path="/shipments/new"
-            element={
-              <Protected>
-                <ApprovedRoute>
-                  <NewShipment />
-                </ApprovedRoute>
-              </Protected>
-            }
-          />
-          <Route
-            path="/shipments/import"
-            element={
-              <Protected>
-                <AdminRoute>
-                  <ImportShipments />
-                </AdminRoute>
-              </Protected>
-            }
-          />
-          <Route
-            path="/shipments"
-            element={
-              <Protected>
-                <ApprovedRoute>
-                  <Shipments />
-                </ApprovedRoute>
-              </Protected>
-            }
-          />
-          <Route
-            path="/shipments/:id"
-            element={
-              <Protected>
-                <ApprovedRoute>
-                  <ShipmentDetail />
-                </ApprovedRoute>
-              </Protected>
-            }
-          />
-          <Route
-            path="/customs-tools"
-            element={
-              <Protected>
-                <ApprovedRoute>
-                  <CustomsTools />
-                </ApprovedRoute>
-              </Protected>
-            }
-          />
-          <Route
-            path="/address-book"
-            element={
-              <Protected>
-                <ApprovedRoute>
-                  <AddressBook />
-                </ApprovedRoute>
-              </Protected>
-            }
-          />
-          <Route
-            path="/parcels"
-            element={
-              <Protected>
-                <ApprovedRoute>
-                  <MyParcels />
-                </ApprovedRoute>
-              </Protected>
-            }
-          />
-          <Route
-            path="/manifests"
-            element={
-              <Protected>
-                <ApprovedRoute>
-                  <Manifests />
-                </ApprovedRoute>
-              </Protected>
-            }
-          />
-          <Route
-            path="/billing"
-            element={
-              <Protected>
-                <ApprovedRoute>
-                  <Billing />
-                </ApprovedRoute>
-              </Protected>
-            }
-          />
-          <Route
-            path="/billing/topup"
-            element={
-              <Protected>
-                <ApprovedRoute>
-                  <TopUp />
-                </ApprovedRoute>
-              </Protected>
-            }
-          />
-          <Route
-            path="/payment/success"
-            element={
-              <Protected>
-                <PaymentSuccess />
-              </Protected>
-            }
-          />
-          <Route
-            path="/payment/cancel"
-            element={
-              <Protected>
-                <PaymentCancel />
-              </Protected>
-            }
-          />
-          <Route
-            path="/support"
-            element={
-              <Protected>
-                <ApprovedRoute>
-                  <Support />
-                </ApprovedRoute>
-              </Protected>
-            }
-          />
-          <Route
-            path="/admin/subscription"
-            element={
-              <Protected>
-                <AdminRoute>
-                  <MySubscription />
-                </AdminRoute>
-              </Protected>
-            }
-          />
-          <Route
-            path="/admin/users"
-            element={
-              <Protected>
-                <AdminRoute>
-                  <AdminUsers />
-                </AdminRoute>
-              </Protected>
-            }
-          />
-          <Route
-            path="/admin/rates"
-            element={
-              <Protected>
-                <AdminRoute>
-                  <AdminRates />
-                </AdminRoute>
-              </Protected>
-            }
-          />
-          <Route
-            path="/admin/carriers"
-            element={
-              <Protected>
-                <AdminRoute>
-                  <ResellerCarriers />
-                </AdminRoute>
-              </Protected>
-            }
-          />
-          <Route
-            path="/admin/preferences"
-            element={
-              <Protected>
-                <AdminRoute>
-                  <ResellerPreferences />
-                </AdminRoute>
-              </Protected>
-            }
-          />
-          <Route
-            path="/admin/broadcasts"
-            element={
-              <Protected>
-                <AdminRoute>
-                  <AdminBroadcast />
-                </AdminRoute>
-              </Protected>
-            }
-          />
-          <Route
-            path="/super-admin"
-            element={
-              <Protected>
-                <SuperRoute>
-                  <SuperAdmin />
-                </SuperRoute>
-              </Protected>
-            }
-          />
-          <Route
-            path="/super"
-            element={
-              <Protected>
-                <SuperRoute>
-                  <SuperAdmin />
-                </SuperRoute>
-              </Protected>
-            }
-          />
+          <Route path="/pending" element={<Protected><PendingApproval /></Protected>} />
+          <Route path="/dashboard" element={<Protected><ApprovedRoute><Dashboard /></ApprovedRoute></Protected>} />
+          <Route path="/quote" element={<Protected><ApprovedRoute><QuickQuote /></ApprovedRoute></Protected>} />
+          <Route path="/shipments/new" element={<Protected><ApprovedRoute><NewShipment /></ApprovedRoute></Protected>} />
+          <Route path="/shipments/import" element={<Protected><AdminRoute><ImportShipments /></AdminRoute></Protected>} />
+          <Route path="/shipments" element={<Protected><ApprovedRoute><Shipments /></ApprovedRoute></Protected>} />
+          <Route path="/shipments/:id" element={<Protected><ApprovedRoute><ShipmentDetail /></ApprovedRoute></Protected>} />
+          <Route path="/customs-tools" element={<Protected><ApprovedRoute><CustomsTools /></ApprovedRoute></Protected>} />
+          <Route path="/address-book" element={<Protected><ApprovedRoute><AddressBook /></ApprovedRoute></Protected>} />
+          <Route path="/parcels" element={<Protected><ApprovedRoute><MyParcels /></ApprovedRoute></Protected>} />
+          <Route path="/manifests" element={<Protected><ApprovedRoute><Manifests /></ApprovedRoute></Protected>} />
+          <Route path="/billing" element={<Protected><ApprovedRoute><Billing /></ApprovedRoute></Protected>} />
+          <Route path="/billing/topup" element={<Protected><ApprovedRoute><TopUp /></ApprovedRoute></Protected>} />
+          <Route path="/payment/success" element={<Protected><PaymentSuccess /></Protected>} />
+          <Route path="/payment/cancel" element={<Protected><PaymentCancel /></Protected>} />
+          <Route path="/support" element={<Protected><ApprovedRoute><Support /></ApprovedRoute></Protected>} />
+          <Route path="/admin/subscription" element={<Protected><AdminRoute><MySubscription /></AdminRoute></Protected>} />
+          <Route path="/admin/users" element={<Protected><AdminRoute><AdminUsers /></AdminRoute></Protected>} />
+          <Route path="/admin/rates" element={<Protected><AdminRoute><AdminRates /></AdminRoute></Protected>} />
+          <Route path="/admin/carriers" element={<Protected><AdminRoute><ResellerCarriers /></AdminRoute></Protected>} />
+          <Route path="/admin/preferences" element={<Protected><AdminRoute><ResellerPreferences /></AdminRoute></Protected>} />
+          <Route path="/admin/broadcasts" element={<Protected><AdminRoute><AdminBroadcast /></AdminRoute></Protected>} />
+          <Route path="/super-admin" element={<Protected><SuperRoute><SuperAdmin /></SuperRoute></Protected>} />
+          <Route path="/super-admin/customs" element={<Protected><SuperRoute><Layout><SuperAdminCustoms /></Layout></SuperRoute></Protected>} />
+          <Route path="/super" element={<Protected><SuperRoute><SuperAdmin /></SuperRoute></Protected>} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </BrowserRouter>
