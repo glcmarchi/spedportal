@@ -11,7 +11,7 @@ import { StatusBadge } from "@/pages/Dashboard";
 import { toast } from "sonner";
 import {
   ArrowLeft, Printer, ArrowsClockwise, MapPin, Clock, XCircle, Truck,
-  CheckCircle, Warning, FilePdf, DownloadSimple, Globe,
+  CheckCircle, Warning, FilePdf, DownloadSimple, Globe, ShieldWarning,
 } from "@phosphor-icons/react";
 
 export default function ShipmentDetail() {
@@ -166,6 +166,11 @@ export default function ShipmentDetail() {
             </h1>
             <div className="mt-2 flex items-center gap-3 flex-wrap">
               <StatusBadge status={s.status} />
+              {s.cancelled_but_shipped && (
+                <span className="inline-flex items-center gap-1 text-xs font-black uppercase bg-red-600 text-white px-2.5 py-0.5 rounded-sm">
+                  <ShieldWarning size={14} weight="fill" /> Anomalia Annullamento
+                </span>
+              )}
               {s.status === "cancelled" && s.cancelled_by_role && (
                 <span className={`text-xs font-bold px-2 py-0.5 rounded-sm ${
                   s.cancelled_by_role === "reseller_admin"
@@ -214,6 +219,23 @@ export default function ShipmentDetail() {
           )}
         </div>
       </div>
+
+      {/* Banner Rosso Anti-Frode: Spedizione partita nonostante annullamento */}
+      {s.cancelled_but_shipped && (
+        <div className="bg-red-50 border-2 border-red-400 rounded-sm p-4 flex items-start gap-3 text-red-950">
+          <ShieldWarning size={24} weight="fill" className="text-red-600 shrink-0 mt-0.5" />
+          <div className="text-xs space-y-1">
+            <div className="font-bold text-sm text-red-900">
+              Anomalia Rilevata: Spedizione affidata al corriere nonostante annullamento
+            </div>
+            <p className="leading-relaxed">
+              Il controllo tracking ha rilevato uno stato attivo (<b>{s.fraud_detected_status || s.status}</b>)
+              {s.fraud_detected_at ? <> il <b>{s.fraud_detected_at.replace("T", " ").slice(0, 16)}</b></> : null}.
+              La spedizione è stata ripristinata in contabilità (o riaddebitata sul Wallet prepagato dell&apos;agenzia).
+            </p>
+          </div>
+        </div>
+      )}
 
       {/* Avviso Operativo Cancellazione Corriere */}
       {s.cancel_warning && (
@@ -363,7 +385,7 @@ export default function ShipmentDetail() {
       </div>
 
       <div className="bg-white border border-slate-200 rounded-sm p-6">
-        <h3 className="text-lg font-bold tracking-tight mb-4" style={{ fontFamily: "Chivo" }}>Colli & Dettaglio Costi</h3>
+        <h3 className="text-lg font-bold tracking-tight mb-4" style={{ fontFamily: "Chivo" }}>Colli &amp; Dettaglio Costi</h3>
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 text-sm">
           <Kv k="Imballaggio" v={s.parcel_type} />
           <Kv k="Peso tassato" v={`${s.billed_weight} kg`} />
