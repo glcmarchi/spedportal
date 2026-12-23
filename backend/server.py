@@ -3373,6 +3373,171 @@ async def root():
         "live_carriers": sorted(list(get_live_carrier_ids())) if not DEMO_MODE else ALL_CARRIER_IDS,
     }
 
+
+# =========================================================================
+# ANTI-FRODE TRACKING: Verifica spedizioni cancellate ma affidate al corriere
+# =========================================================================
+
+ACTIVE_MOVEMENT_STATUSES = {"in_transit", "picked_up", "out_for_delivery", "in_customs", "delivered"}
+
+
+async def _run_cancelled_shipments_audit() -> Dict[str, Any]:
+    cutoff_iso = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
+    q = {
+        "status": "cancelled",
+        "is_live": True,
+        "cancelled_but_shipped": {"$ne": True},
+        "created_at": {"$gte": cutoff_iso},
+    }
+    candidates = await db.shipments.find(q, {"_id": 0, "label_pdf_base64": 0, "customs_docs_files": 0}).to_list(300)
+    checked = 0
+    flagged = 0
+    details: List[Dict[str, Any]] = []
+
+    s_doc = await db.system_settings.find_one({"id": "platform_settings"}, {"_id": 0})
+    super_to = (s_doc or {}).get("notification_email") or "admin@spedportal.it"
+
+    for s in candidates:
+        cid = s.get("carrier_id", "")
+        tn = (s.get("tracking_number") or "").strip()
+        if not cid or not tn:
+            continue
+        provider = get_provider(cid)
+        if DEMO_MODE or not provider or not provider.is_configured():
+            continue
+
+        checked += 1
+        try:
+            if cid in ("gls", "dhl", "brt", "poste"):
+                c_vals = await _get_shipment_carrier_values(s)
+                live = await provider.track_shipment(tn, carrier_values=c_vals)
+            else:
+                live = await provider.track_shipment(tn)
+        except Exception as e:
+            logger.warning("Audit cancelled track error (%s): %s", tn, e)
+            continue
+
+        if not live:
+            continue
+        detected_status = (live.get("status") or "").lower()
+        if detected_status not in ACTIVE_MOVEMENT_STATUSES:
+            continue
+
+        # ANOMALIA RILEVATA: spedizione partita nonostante annullamento
+        flagged += 1
+        sid = s["id"]
+        rid = s.get("reseller_id")
+        is_subclient = s.get("created_by_role") == "user"
+        client_name = s.get("user_company_name") or "Sub-cliente"
+        recharged_amount = 0.0
+
+        # Ri-addebito automatico solo sul Wallet del Reseller se prepaid
+        reseller_doc = await db.resellers.find_one({"id": rid}) if rid else None
+        if reseller_doc and reseller_doc.get("billing_type") == "prepaid":
+            owner_contract = s.get("contract_owner", "admin" if s.get("on_master_codes", True) else "reseller")
+            res_transport = float(s.get("reseller_transport_cost") or s.get("reseller_cost") or 0.0)
+            fee_paid = float(s.get("applied_fee") or 0.0)
+            recharged_amount = round(res_transport + fee_paid, 2) if owner_contract == "admin" else fee_paid
+            if recharged_amount > 0:
+                await db.resellers.update_one({"id": rid}, {"$inc": {"credit_balance": -recharged_amount}})
+                await db.users.update_many(
+                    {"reseller_id": rid, "role": "reseller_admin"},
+                    {"$inc": {"credit_balance": -recharged_amount}},
+                )
+                await db.reseller_ledger.insert_one({
+                    "id": new_id(),
+                    "reseller_id": rid,
+                    "shipment_id": sid,
+                    "created_by_role": s.get("created_by_role", "user"),
+                    "client_company_name": client_name if is_subclient else "",
+                    "type": "cancelled_shipped_recharge",
+                    "amount": -recharged_amount,
+                    "note": f"Ri-addebito automatico: spedizione {tn} partita nonostante annullamento",
+                    "created_at": now_iso(),
+                })
+
+        ev = {
+            "ts": now_iso(),
+            "code": "cancelled_but_shipped",
+            "label": f"⚠️ Anomalia rilevata: spedizione affidata al corriere nonostante annullamento (stato corriere: {detected_status})",
+            "location": "",
+        }
+        await db.shipments.update_one(
+            {"id": sid},
+            {
+                "$set": {
+                    "status": detected_status,
+                    "cancelled_but_shipped": True,
+                    "fraud_detected_at": now_iso(),
+                    "fraud_detected_status": detected_status,
+                },
+                "$push": {"tracking_events": ev},
+            },
+        )
+
+        # Notifica email al Super Admin (sempre)
+        res_name = (reseller_doc or {}).get("company_name") or rid or "N/D"
+        recharge_txt = (
+            f"Ri-addebitati <b>€ {recharged_amount:.2f}</b> sul Wallet del Reseller."
+            if recharged_amount > 0
+            else "Spedizione rimessa in conteggio per la fatturazione di fine mese."
+        )
+        try:
+            await send_email(
+                to=super_to,
+                subject=f"⚠️ SpedPortal · Anomalia Annullamento ({tn})",
+                html=(
+                    f"<p>Rilevato movimento reale su una spedizione precedentemente annullata:</p>"
+                    f"<ul>"
+                    f"<li><b>Tracking:</b> {tn} ({s.get('carrier_name', cid)})</li>"
+                    f"<li><b>Stato rilevato:</b> {detected_status}</li>"
+                    f"<li><b>Agenzia Reseller:</b> {res_name}</li>"
+                    f"<li><b>Origine:</b> {'Sub-cliente ' + client_name if is_subclient else 'Reseller diretto'}</li>"
+                    f"</ul>"
+                    f"<p>{recharge_txt}</p>"
+                ),
+            )
+        except Exception:
+            pass
+
+        # Notifica email al Reseller (solo se cancellata da un suo sub-cliente)
+        if is_subclient and rid:
+            try:
+                res_to = await get_reseller_notification_email(rid)
+                if res_to:
+                    await send_email(
+                        to=res_to,
+                        subject=f"⚠️ SpedPortal · Spedizione sub-cliente partita dopo annullamento ({tn})",
+                        html=(
+                            f"<p>Il sistema di controllo tracking ha rilevato che la spedizione <b>{tn}</b> "
+                            f"({s.get('carrier_name', cid)}) del tuo sub-cliente <b>{client_name}</b> "
+                            f"risulta affidata al corriere (stato: <b>{detected_status}</b>) nonostante fosse stata annullata.</p>"
+                            f"<p>{recharge_txt}</p>"
+                            f"<p>Ti invitiamo a verificare con il cliente per l'eventuale ri-addebito diretto.</p>"
+                        ),
+                    )
+            except Exception:
+                pass
+
+        details.append({
+            "shipment_id": sid,
+            "tracking_number": tn,
+            "carrier": s.get("carrier_name", cid),
+            "detected_status": detected_status,
+            "recharged_amount": recharged_amount,
+            "reseller_name": res_name,
+        })
+
+    return {"checked": checked, "flagged": flagged, "details": details}
+
+
+@api_router.post("/super/audit-cancelled-shipments")
+async def super_audit_cancelled_shipments(user=Depends(get_current_user)):
+    if user.get("role") != "super_admin":
+        raise HTTPException(403, "Accesso riservato al Super Admin")
+    return await _run_cancelled_shipments_audit()
+
+
 app.include_router(api_router)
 from extras import extra_router
 from mail import (
