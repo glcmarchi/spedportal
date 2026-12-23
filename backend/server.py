@@ -3558,6 +3558,9 @@ app.include_router(imports_router)
 from customs_tools import customs_router
 app.include_router(customs_router)
 
+from control_tower import control_tower_router
+app.include_router(control_tower_router)
+
 app.add_middleware(
     CORSMiddleware, allow_credentials=True,
     allow_origins=os.environ.get('CORS_ORIGINS', '*').split(','),
