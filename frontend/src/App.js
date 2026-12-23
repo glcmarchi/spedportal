@@ -31,6 +31,8 @@ import ResellerCarriers from "@/pages/ResellerCarriers";
 import ResellerPreferences from "@/pages/ResellerPreferences";
 import SuperAdmin from "@/pages/SuperAdmin";
 import CustomsTools from "@/pages/CustomsTools";
+import ControlTower from "@/pages/ControlTower";
+import PublicTracking from "@/pages/PublicTracking";
 
 function Protected({ children }) {
   const { user, loading } = useAuth();
@@ -79,6 +81,7 @@ export default function App() {
           <Route path="/register" element={<Register />} />
           <Route path="/forgot-password" element={<ForgotPassword />} />
           <Route path="/reset-password" element={<ResetPassword />} />
+          <Route path="/track/:token" element={<PublicTracking />} />
           <Route path="/pending" element={<Protected><PendingApproval /></Protected>} />
           <Route path="/dashboard" element={<Protected><ApprovedRoute><Dashboard /></ApprovedRoute></Protected>} />
           <Route path="/quote" element={<Protected><ApprovedRoute><QuickQuote /></ApprovedRoute></Protected>} />
@@ -86,6 +89,7 @@ export default function App() {
           <Route path="/shipments/import" element={<Protected><AdminRoute><ImportShipments /></AdminRoute></Protected>} />
           <Route path="/shipments" element={<Protected><ApprovedRoute><Shipments /></ApprovedRoute></Protected>} />
           <Route path="/shipments/:id" element={<Protected><ApprovedRoute><ShipmentDetail /></ApprovedRoute></Protected>} />
+          <Route path="/control-tower" element={<Protected><ApprovedRoute><ControlTower /></ApprovedRoute></Protected>} />
           <Route path="/customs-tools" element={<Protected><ApprovedRoute><CustomsTools /></ApprovedRoute></Protected>} />
           <Route path="/address-book" element={<Protected><ApprovedRoute><AddressBook /></ApprovedRoute></Protected>} />
           <Route path="/parcels" element={<Protected><ApprovedRoute><MyParcels /></ApprovedRoute></Protected>} />
