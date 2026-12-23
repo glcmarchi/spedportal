@@ -10,7 +10,7 @@ import { toast } from "sonner";
 import {
   Package, Truck, AddressBook, Cube, ClipboardText, Receipt,
   Lifebuoy, Users, CurrencyEur, Megaphone, SignOut, List, X, House, Key, Lightning, LockKey, Sliders,
-  UploadSimple, Crown, Globe,
+  UploadSimple, Crown, Globe, Warning,
 } from "@phosphor-icons/react";
 
 const NavItem = ({ to, icon: Icon, label, end, onClick }) => (
@@ -66,6 +66,7 @@ export default function Layout({ children }) {
   const pkgs = user?.packages || { ship_core: true };
 
   const hasShipCore = isSuper || (pkgs.ship_core !== false && f.shipment_creation !== false);
+  const hasTrackAlert = isSuper || !!pkgs.track_alert || !!f.tracking_control;
   const hasImportAccess = isSuper || ((isReseller || user?.role === "admin") && (pkgs.track_alert || pkgs.audit_invoices || f.tracking_control || f.invoice_reconciliation));
   const hasCustomsTools = isSuper || !!pkgs.customs_tools || !!f.customs_tools;
   const show = (k) => isSuper || f[k] !== false;
@@ -89,6 +90,7 @@ export default function Layout({ children }) {
     { to: "/shipments/new", icon: Package, label: "Nuova Spedizione", ok: hasShipCore },
     { to: "/quote", icon: Lightning, label: "Preventivo Rapido", ok: hasShipCore },
     { to: "/shipments", icon: Truck, label: "Spedizioni", end: true, ok: hasShipCore || hasImportAccess },
+    { to: "/control-tower", icon: Warning, label: "Control Tower", ok: hasTrackAlert },
     { to: "/shipments/import", icon: UploadSimple, label: "Importa Spedizioni", ok: hasImportAccess },
     { to: "/customs-tools", icon: Globe, label: "Trade & Dogana", ok: hasCustomsTools },
     { to: "/address-book", icon: AddressBook, label: "Rubrica", ok: hasShipCore && show("address_book") },
