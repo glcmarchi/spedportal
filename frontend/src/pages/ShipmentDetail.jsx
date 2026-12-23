@@ -18,6 +18,10 @@ export default function ShipmentDetail() {
   const { id } = useParams();
   const { user, refresh } = useAuth();
   const isResellerOrAdmin = ["reseller_admin", "super_admin", "admin"].includes(user?.role);
+  const hasTrackAlert =
+    user?.role === "super_admin" ||
+    !!user?.packages?.track_alert ||
+    !!user?.features?.tracking_control;
 
   const [s, setS] = useState(null);
   const [syncing, setSyncing] = useState(false);
@@ -25,6 +29,7 @@ export default function ShipmentDetail() {
   const [pickupOpen, setPickupOpen] = useState(false);
   const [pickupLoading, setPickupLoading] = useState(false);
   const [downloadingDoc, setDownloadingDoc] = useState("");
+  const [downloadingPod, setDownloadingPod] = useState(false);
 
   const tomorrow = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
   const [pickupForm, setPickupForm] = useState({
@@ -48,6 +53,23 @@ export default function ShipmentDetail() {
     a.download = `label-${s.tracking_number}.pdf`;
     a.click();
     URL.revokeObjectURL(url);
+  };
+
+  const downloadPod = async () => {
+    setDownloadingPod(true);
+    try {
+      const r = await api.get(`/control-tower/shipments/${id}/pod`, { responseType: "blob" });
+      const url = URL.createObjectURL(r.data);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `POD-${s.tracking_number}.pdf`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || "POD non disponibile per questa spedizione");
+    } finally {
+      setDownloadingPod(false);
+    }
   };
 
   const downloadCustomsDoc = async (docKind, fallbackName) => {
@@ -212,6 +234,17 @@ export default function ShipmentDetail() {
                 <ArrowsClockwise size={16} className={`mr-2 ${syncing ? "animate-spin" : ""}`} />
                 {syncing ? "Aggiornamento…" : "Aggiorna Tracking"}
               </Button>
+              {s.status === "delivered" && hasTrackAlert && (
+                <Button
+                  variant="outline"
+                  onClick={downloadPod}
+                  disabled={downloadingPod}
+                  className="rounded-sm h-11 border-emerald-300 text-emerald-700 hover:bg-emerald-50"
+                >
+                  <DownloadSimple size={16} className="mr-2" />
+                  {downloadingPod ? "Download…" : "Scarica POD"}
+                </Button>
+              )}
               <Button onClick={label} className="bg-orange-600 hover:bg-orange-700 rounded-sm h-11">
                 <Printer size={16} className="mr-2" /> Stampa Etichetta
               </Button>
