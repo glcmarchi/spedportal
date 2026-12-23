@@ -17,6 +17,7 @@ import {
   ArrowLeft, ArrowRight, Package, Plus, X, Printer, CheckCircle,
   User, AddressBook, Question, UploadSimple, Warning, FloppyDisk, Eraser,
   MagnifyingGlass, FileText, Cube, ShieldWarning, CreditCard, MapPin, Truck, Info,
+  Globe, Sparkle, CaretDown, CaretUp, FilePdf,
 } from "@phosphor-icons/react";
 
 export const COUNTRIES = [
@@ -290,6 +291,15 @@ function fileToBase64(file) {
   });
 }
 
+function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = reject;
+    reader.readAsDataURL(blob);
+  });
+}
+
 export default function NewShipment() {
   const nav = useNavigate();
   const location = useLocation();
@@ -297,6 +307,9 @@ export default function NewShipment() {
 
   const { user, refresh } = useAuth();
   const features = user?.features || {};
+  const pkgs = user?.packages || {};
+  const hasCustomsTools = user?.role === "super_admin" || !!pkgs.customs_tools || !!features.customs_tools;
+
   const enabledSurcharges = user?.enabled_surcharges || {
     insurance: true, cod: true, saturday_delivery: true, neutral_delivery: true, residential_delivery: true,
   };
@@ -333,11 +346,34 @@ export default function NewShipment() {
     proforma_base64: "",
     dae_name: "",
     dae_base64: "",
+    dual_use_name: "",
+    dual_use_base64: "",
     eori_number: "",
+    recipient_tax_id: "",
     hs_code: "",
+    hs_duty_percent: null,
     customs_value: "",
     customs_currency: "EUR",
   });
+
+  // Integrazione Trade & Dogana Tools
+  const [countryRule, setCountryRule] = useState(null);
+  const [countryRuleExpanded, setCountryRuleExpanded] = useState(false);
+  const [hsModalOpen, setHsModalOpen] = useState(false);
+  const [hsQuery, setHsQuery] = useState("");
+  const [hsResults, setHsResults] = useState([]);
+  const [hsLoading, setHsLoading] = useState(false);
+  const [proformaModalOpen, setProformaModalOpen] = useState(false);
+  const [generatingDocs, setGeneratingDocs] = useState(false);
+  const [includeDualUse, setIncludeDualUse] = useState(true);
+  const [proformaForm, setProformaForm] = useState({
+    doc_type: "PROFORMA INVOICE",
+    invoice_number: "",
+    export_reason: "Commercial Sale",
+    notes: "",
+    items: [{ description: "", hs_code: "", origin_country: "IT", quantity: 1, unit_weight_kg: 1, unit_value: 0 }],
+  });
+
   const [services, setServices] = useState(() => ({
     insurance: false,
     insurance_value: 0,
@@ -374,6 +410,17 @@ export default function NewShipment() {
   useEffect(() => {
     setCustoms(c => ({ ...c, required: isExtraEu, incoterms: allowDdp ? c.incoterms : "DAP" }));
   }, [isExtraEu, allowDdp]);
+
+  // Carica regole Paese da Trade & Dogana quando la spedizione è Extra-UE
+  useEffect(() => {
+    if (!isExtraEu || !hasCustomsTools) {
+      setCountryRule(null);
+      return;
+    }
+    api.get(`/customs-tools/country-rules/${destCountry}`)
+      .then((r) => setCountryRule(r.data))
+      .catch(() => setCountryRule(null));
+  }, [isExtraEu, destCountry, hasCustomsTools]);
 
   useEffect(() => {
     if (senderAutoLoaded) return;
@@ -516,6 +563,154 @@ export default function NewShipment() {
     }
   };
 
+  // --- Ricerca HS Code ---
+  const openHsModal = async () => {
+    setHsModalOpen(true);
+    setHsLoading(true);
+    const seed = goods.trim() || customs.hs_code || "";
+    setHsQuery(seed);
+    try {
+      const r = await api.get(`/customs-tools/hs-search?q=${encodeURIComponent(seed)}`);
+      setHsResults(r.data?.items || []);
+    } catch {
+      toast.error("Errore ricerca HS Code");
+    } finally {
+      setHsLoading(false);
+    }
+  };
+
+  const runHsSearch = async (q) => {
+    setHsQuery(q);
+    setHsLoading(true);
+    try {
+      const r = await api.get(`/customs-tools/hs-search?q=${encodeURIComponent(q)}`);
+      setHsResults(r.data?.items || []);
+    } catch {} finally {
+      setHsLoading(false);
+    }
+  };
+
+  const selectHsItem = (item) => {
+    setCustoms((c) => ({
+      ...c,
+      hs_code: item.hs,
+      hs_duty_percent: item.duty_pct,
+    }));
+    setHsModalOpen(false);
+    toast.success(`HS Code ${item.hs} applicato (dazio medio stimato: ${item.duty_pct}%)`);
+  };
+
+  // --- Generatore Proforma & Dual Use integrato ---
+  const openProformaModal = () => {
+    const totalWeight = parcels.reduce((acc, p) => acc + (parseFloat(p.weight) || 0), 0) || 1;
+    const valNum = parseFloat(customs.customs_value) || 0;
+    const invNo = `PRF-${new Date().toISOString().slice(0, 10).replace(/-/g, "")}`;
+    setProformaForm({
+      doc_type: "PROFORMA INVOICE",
+      invoice_number: invNo,
+      export_reason: "Commercial Sale",
+      notes: "",
+      items: [{
+        description: goods.trim() || "Commercial goods",
+        hs_code: customs.hs_code || "",
+        origin_country: (sender.country || "IT").toUpperCase(),
+        quantity: 1,
+        unit_weight_kg: Math.round(totalWeight * 100) / 100,
+        unit_value: valNum,
+      }],
+    });
+    setIncludeDualUse(true);
+    setProformaModalOpen(true);
+  };
+
+  const generateAndAttachDocs = async () => {
+    const cleanItems = proformaForm.items.filter((it) => (it.description || "").trim());
+    if (cleanItems.length === 0) {
+      toast.error("Inserisci almeno una riga articolo con descrizione");
+      return;
+    }
+    setGeneratingDocs(true);
+    try {
+      const sigB64 = user?.customs_signature_base64 || "";
+      const today = new Date().toISOString().slice(0, 10);
+      const invNo = (proformaForm.invoice_number || `PRF-${today.replace(/-/g, "")}`).trim();
+      const senderCityZip = `${sender.postal_code} ${sender.city}`.trim();
+      const recipientCityZip = `${recipient.postal_code} ${recipient.city}`.trim();
+
+      const prfResp = await api.post(
+        "/customs-tools/generate-proforma-pdf",
+        {
+          doc_type: proformaForm.doc_type,
+          invoice_number: invNo,
+          invoice_date: today,
+          currency: customs.customs_currency || "EUR",
+          incoterms: customs.incoterms || "DAP",
+          export_reason: proformaForm.export_reason || "Commercial Sale",
+          include_truth_declaration: true,
+          signature_base64: sigB64,
+          sender_name: sender.company_name,
+          sender_eori: customs.eori_number || "",
+          sender_address: sender.address,
+          sender_city_zip: senderCityZip,
+          sender_country: (sender.country || "IT").toUpperCase(),
+          recipient_name: recipient.company_name,
+          recipient_vat: customs.recipient_tax_id || "",
+          recipient_address: recipient.address,
+          recipient_city_zip: recipientCityZip,
+          recipient_country: destCountry,
+          recipient_phone: recipient.phone || "",
+          items: cleanItems,
+          shipping_cost: 0,
+          notes: proformaForm.notes || "",
+        },
+        { responseType: "blob" }
+      );
+      const prfB64 = await blobToBase64(prfResp.data);
+      const goodsTotal = cleanItems.reduce((acc, it) => acc + (Number(it.quantity) || 1) * (Number(it.unit_value) || 0), 0);
+
+      let dualB64 = "";
+      let dualName = "";
+      if (includeDualUse) {
+        const dualResp = await api.post(
+          "/customs-tools/generate-dual-use-pdf",
+          {
+            sender_name: sender.company_name,
+            sender_eori: customs.eori_number || "",
+            sender_address: sender.address,
+            sender_city_zip: senderCityZip,
+            invoice_number: invNo,
+            invoice_date: today,
+            destination_country: destCountry,
+            signature_base64: sigB64,
+          },
+          { responseType: "blob" }
+        );
+        dualB64 = await blobToBase64(dualResp.data);
+        dualName = `DualUse_${invNo}.pdf`;
+      }
+
+      setCustoms((c) => ({
+        ...c,
+        proforma_name: `${invNo}.pdf`,
+        proforma_base64: prfB64,
+        ...(includeDualUse ? { dual_use_name: dualName, dual_use_base64: dualB64 } : {}),
+        customs_value: goodsTotal > 0 ? String(Math.round(goodsTotal * 100) / 100) : c.customs_value,
+        hs_code: c.hs_code || cleanItems[0].hs_code || "",
+      }));
+
+      setProformaModalOpen(false);
+      toast.success(
+        includeDualUse
+          ? "Proforma e Dichiarazione Dual Use generate e allegate (Paperless OK)!"
+          : "Fattura Proforma generata e allegata (Paperless OK)!"
+      );
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || "Errore durante la generazione dei documenti PDF");
+    } finally {
+      setGeneratingDocs(false);
+    }
+  };
+
   const getOptKey = (q) => q.option_key || `${q.carrier_id}:${q.service_type || ""}`;
 
   const handleSelectCarrier = async (q) => {
@@ -590,7 +785,7 @@ export default function NewShipment() {
       return;
     }
     if (isExtraEu && !customs.proforma_name?.trim()) {
-      toast.error("Per spedizioni Extra-UE è obbligatorio caricare la Fattura Proforma / Commerciale");
+      toast.error("Per spedizioni Extra-UE è obbligatorio caricare o generare la Fattura Proforma / Commerciale");
       return;
     }
     const parsedVal = parseFloat(customs.customs_value);
@@ -778,6 +973,7 @@ export default function NewShipment() {
     const key = getOptKey(q);
     const isSelected = chosen && getOptKey(chosen) === key;
     const notesList = Array.isArray(q.surcharge_notes) ? q.surcharge_notes : [];
+    const de = q.duty_estimate;
 
     return (
       <div
@@ -824,6 +1020,52 @@ export default function NewShipment() {
             <div className="text-[10px] text-slate-400">IVA esclusa</div>
           </div>
         </div>
+
+        {/* Riga Stima Dazi / Oneri Doganali (Punto 3 — solo Extra-UE con Trade & Dogana attivo) */}
+        {isExtraEu && hasCustomsTools && de && (
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="mt-2.5 flex items-center justify-between gap-2 bg-amber-50/70 border border-amber-200 rounded-sm px-3 py-1.5 text-xs text-amber-950"
+          >
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <Globe size={14} className="text-amber-700 shrink-0" />
+              {de.below_de_minimis ? (
+                <span>
+                  <b>Sotto soglia De Minimis (€ {de.de_minimis_eur}):</b> esenzione stimata dazi e IVA locale.
+                </span>
+              ) : (
+                <span>
+                  Stima oneri doganali a carico <b>{de.payer}</b>:{" "}
+                  <b className="font-mono text-amber-900">~€ {Number(de.total_customs_estimate_eur || 0).toFixed(2)}</b>
+                </span>
+              )}
+            </div>
+            <Popover>
+              <PopoverTrigger asChild>
+                <button type="button" className="inline-flex items-center gap-1 text-[11px] font-bold text-amber-800 hover:text-amber-950 shrink-0">
+                  Dettaglio <Info size={13} weight="fill" />
+                </button>
+              </PopoverTrigger>
+              <PopoverContent align="end" className="w-72 text-xs p-3 rounded-sm space-y-1.5">
+                <div className="font-bold text-slate-900">Stima Dazi &amp; IVA ({de.destination_country})</div>
+                <div className="flex justify-between"><span>Base CIF (merce + trasp.):</span><b className="font-mono">€ {Number(de.cif_value_eur).toFixed(2)}</b></div>
+                <div className="flex justify-between"><span>Dazio stimato ({de.duty_percent}%):</span><b className="font-mono">€ {Number(de.estimated_duty_eur).toFixed(2)}</b></div>
+                <div className="flex justify-between"><span>{de.vat_name} ({de.vat_percent}%):</span><b className="font-mono">€ {Number(de.estimated_vat_eur).toFixed(2)}</b></div>
+                <div className="flex justify-between"><span>Diritti sdoganamento:</span><b className="font-mono">€ {Number(de.carrier_clearance_eur).toFixed(2)}</b></div>
+                {de.ddp_advancement_eur > 0 && (
+                  <div className="flex justify-between"><span>Anticipo DDP:</span><b className="font-mono">€ {Number(de.ddp_advancement_eur).toFixed(2)}</b></div>
+                )}
+                <div className="border-t pt-1 flex justify-between font-bold text-orange-700">
+                  <span>Totale stimato:</span>
+                  <span className="font-mono">€ {Number(de.total_customs_estimate_eur).toFixed(2)}</span>
+                </div>
+                <div className="text-[10px] text-slate-500 pt-1">
+                  Stima indicativa basata su HS Code e regole del Paese. Gli importi definitivi sono determinati dalla dogana di destino.
+                </div>
+              </PopoverContent>
+            </Popover>
+          </div>
+        )}
 
         {/* Box informativo specifico per corriere sui servizi extra selezionati */}
         {notesList.length > 0 && (
@@ -1015,7 +1257,7 @@ export default function NewShipment() {
                   </div>
                 ) : (
                   <div className="text-xs text-blue-900">
-                    Compila almeno il nome/ragione sociale e il CAP/Città del destinatario qui sotto, poi clicca su <b>Apri Mappa & Cerca Punto</b>.
+                    Compila almeno il nome/ragione sociale e il CAP/Città del destinatario qui sotto, poi clicca su <b>Apri Mappa &amp; Cerca Punto</b>.
                   </div>
                 )}
 
@@ -1309,7 +1551,7 @@ export default function NewShipment() {
 
         {step === 3 && (
           <div className="space-y-6">
-            <h2 className="text-2xl font-bold tracking-tight" style={{ fontFamily: "Chivo" }}>Servizi Accessori & Ritiro</h2>
+            <h2 className="text-2xl font-bold tracking-tight" style={{ fontFamily: "Chivo" }}>Servizi Accessori &amp; Ritiro</h2>
 
             <div className="border-2 border-slate-200 rounded-sm p-5 space-y-4 bg-slate-50/50">
               <div className="flex items-center justify-between flex-wrap gap-2">
@@ -1400,7 +1642,7 @@ export default function NewShipment() {
             </div>
 
             <div className="border border-slate-200 rounded-sm p-5 space-y-4">
-              <div className="label-caps text-orange-600">Servizi Accessori & Supplementi</div>
+              <div className="label-caps text-orange-600">Servizi Accessori &amp; Supplementi</div>
 
               {enabledSurcharges.insurance !== false && !isDocs && (
                 <label className="flex items-start gap-3 cursor-pointer">
@@ -1467,19 +1709,19 @@ export default function NewShipment() {
 
             {isExtraEu ? (
               <div className="border-2 border-amber-300 bg-amber-50/40 rounded-sm p-5 space-y-4">
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
                   <div>
                     <div className="label-caps text-amber-800">Documenti Doganali Obbligatori (Destinazione Extra-UE: {destCountry})</div>
-                    <p className="text-xs text-slate-600 mt-0.5">Carica i documenti in PDF: verranno trasmessi elettronicamente (Paperless ETD) ai corrieri che lo supportano.</p>
+                    <p className="text-xs text-slate-600 mt-0.5">Carica o genera i documenti in PDF: verranno trasmessi elettronicamente (Paperless ETD) ai corrieri che lo supportano.</p>
                   </div>
                   <Popover>
                     <PopoverTrigger asChild>
                       <button type="button" className="inline-flex items-center gap-1 text-xs font-bold bg-amber-100 hover:bg-amber-200 text-amber-900 px-3 py-1.5 rounded-sm shrink-0">
-                        <Question size={16} weight="fill" /> Guida Dogana & Codici
+                        <Question size={16} weight="fill" /> Guida Dogana &amp; Codici
                       </button>
                     </PopoverTrigger>
                     <PopoverContent align="end" className="w-96 text-xs space-y-2.5 p-4 rounded-sm leading-relaxed">
-                      <div className="font-bold text-slate-900 text-sm">Guida Dogana, Rese & Codici</div>
+                      <div className="font-bold text-slate-900 text-sm">Guida Dogana, Rese &amp; Codici</div>
                       <p><b>• DAP (Delivered At Place):</b> dazi e IVA d&apos;importazione sono pagati dal <b>destinatario</b> alla consegna.</p>
                       <p><b>• DDP (Delivered Duty Paid):</b> dazi e IVA d&apos;importazione sono addebitati al <b>mittente</b> (richiede abilitazione espressa).</p>
                       <p><b>• Fattura Proforma / Commerciale (Obbligatoria):</b> documento che dichiara contenuto, valore della merce, valuta, paese d&apos;origine e causale dell&apos;esportazione.</p>
@@ -1489,6 +1731,65 @@ export default function NewShipment() {
                     </PopoverContent>
                   </Popover>
                 </div>
+
+                {/* Punto 1: Striscia compatta Controllore Tratte / Info Paese (Trade & Dogana) */}
+                {hasCustomsTools && countryRule && (
+                  <div className="bg-white border border-amber-300 rounded-sm overflow-hidden">
+                    <div className="px-3.5 py-2.5 flex items-center justify-between gap-2 flex-wrap bg-amber-100/50">
+                      <div className="flex items-center gap-2 text-xs text-slate-800 flex-wrap">
+                        <Globe size={15} className="text-orange-600 shrink-0" />
+                        <span className="font-bold">{countryRule.country_name}</span>
+                        <span className="text-slate-500">·</span>
+                        <span>Tax ID: <b>{countryRule.tax_id_label}</b></span>
+                        <span className="text-slate-500">·</span>
+                        <span>De Minimis: <b>€ {countryRule.de_minimis_eur}</b></span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setCountryRuleExpanded((v) => !v)}
+                        className="inline-flex items-center gap-1 text-xs font-bold text-orange-700 hover:text-orange-900 shrink-0"
+                      >
+                        Info Paese &amp; Corrieri {countryRuleExpanded ? <CaretUp size={13} /> : <CaretDown size={13} />}
+                      </button>
+                    </div>
+                    {countryRuleExpanded && (
+                      <div className="p-3.5 space-y-3 text-xs border-t border-amber-200">
+                        <div className="text-slate-700">
+                          <b>{countryRule.tax_id_label}:</b> {countryRule.tax_id_help}
+                        </div>
+                        {countryRule.general_alerts?.length > 0 && (
+                          <ul className="list-disc pl-4 space-y-0.5 text-amber-950">
+                            {countryRule.general_alerts.map((al, idx) => <li key={idx}>{al}</li>)}
+                          </ul>
+                        )}
+                        {countryRule.carriers && (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                            {Object.entries(countryRule.carriers).map(([cid, info]) => (
+                              <div
+                                key={cid}
+                                className={`p-2 rounded-sm border ${
+                                  info.status === "red"
+                                    ? "bg-red-50 border-red-200 text-red-950"
+                                    : info.status === "yellow"
+                                    ? "bg-amber-50 border-amber-200 text-amber-950"
+                                    : "bg-green-50 border-green-200 text-green-950"
+                                }`}
+                              >
+                                <div className="font-bold uppercase flex items-center justify-between">
+                                  <span>{cid === "tnt" ? "FedEx" : cid}</span>
+                                  <span className="text-[10px]">
+                                    Paperless: {info.paperless ? "SÌ" : "NO"} · DDP: {info.ddp_allowed ? "SÌ" : "NO"}
+                                  </span>
+                                </div>
+                                <div className="text-[11px] mt-0.5 opacity-90">{info.note}</div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 <div className="grid gap-3 sm:grid-cols-2">
                   <div className="sm:col-span-2">
@@ -1505,8 +1806,20 @@ export default function NewShipment() {
                     )}
                   </div>
 
+                  {/* Punto 2: Fattura Proforma + Generatore SpedPortal */}
                   <div>
-                    <Label className="label-caps">Fattura Proforma / Commerciale (PDF)*</Label>
+                    <div className="flex items-center justify-between gap-2">
+                      <Label className="label-caps">Fattura Proforma / Commerciale (PDF)*</Label>
+                      {hasCustomsTools && (
+                        <button
+                          type="button"
+                          onClick={openProformaModal}
+                          className="inline-flex items-center gap-1 text-[11px] font-bold text-orange-700 hover:text-orange-900"
+                        >
+                          <Sparkle size={12} weight="fill" /> + Genera con SpedPortal
+                        </button>
+                      )}
+                    </div>
                     <label className="mt-1 flex items-center justify-between gap-2 border border-slate-300 bg-white hover:bg-slate-50 rounded-sm h-10 px-3 cursor-pointer text-xs">
                       <span className="truncate font-medium text-slate-700">
                         {customs.proforma_name || "Carica PDF Proforma / Commerciale…"}
@@ -1514,6 +1827,11 @@ export default function NewShipment() {
                       <UploadSimple size={16} className="text-orange-600 shrink-0" />
                       <input type="file" accept=".pdf,application/pdf" onChange={(e) => handlePdfUpload("proforma", e.target.files?.[0])} className="hidden" />
                     </label>
+                    {customs.dual_use_name && (
+                      <div className="mt-1 text-[11px] text-green-700 font-semibold flex items-center gap-1">
+                        <FilePdf size={13} /> Dual Use allegata: {customs.dual_use_name}
+                      </div>
+                    )}
                   </div>
 
                   <div>
@@ -1552,19 +1870,48 @@ export default function NewShipment() {
                   </div>
 
                   <div>
-                    <Label className="label-caps">
-                      Codice Doganale HS Code
-                      <FieldTooltip text="Codice tariffario internazionale a 6-10 cifre (es. 850440). Consigliato per velocizzare lo sdoganamento verso USA, UK e Svizzera." />
-                    </Label>
+                    <div className="flex items-center justify-between gap-2">
+                      <Label className="label-caps">
+                        Codice Doganale HS Code
+                        <FieldTooltip text="Codice tariffario internazionale a 6-10 cifre (es. 850440). Consigliato per velocizzare lo sdoganamento verso USA, UK e Svizzera." />
+                      </Label>
+                      {hasCustomsTools && (
+                        <button
+                          type="button"
+                          onClick={openHsModal}
+                          className="inline-flex items-center gap-1 text-[11px] font-bold text-orange-700 hover:text-orange-900"
+                        >
+                          <MagnifyingGlass size={12} /> Cerca HS
+                        </button>
+                      )}
+                    </div>
                     <Input value={customs.hs_code} onChange={(e) => setCustoms({ ...customs, hs_code: e.target.value })} className="mt-1 rounded-sm h-10 bg-white" placeholder="es. 850440" />
+                    {customs.hs_duty_percent !== null && customs.hs_duty_percent !== undefined && (
+                      <div className="text-[11px] text-slate-600 mt-0.5">
+                        Dazio medio stimato per HS: <b>{customs.hs_duty_percent}%</b>
+                      </div>
+                    )}
                   </div>
 
-                  <div className="sm:col-span-2">
+                  <div>
                     <Label className="label-caps">
                       Codice EORI Mittente
                       <FieldTooltip text="Codice doganale dell'esportatore (es. IT + Partita IVA). Obbligatorio per aziende B2B fuori UE; non necessario per privati." />
                     </Label>
                     <Input value={customs.eori_number} onChange={(e) => setCustoms({ ...customs, eori_number: e.target.value.toUpperCase() })} className="mt-1 rounded-sm h-10 bg-white" placeholder="es. IT12345678901" />
+                  </div>
+
+                  <div>
+                    <Label className="label-caps">
+                      {countryRule?.tax_id_label || "Tax ID / P.IVA Destinatario"}
+                      {countryRule?.tax_id_help && <FieldTooltip text={countryRule.tax_id_help} />}
+                    </Label>
+                    <Input
+                      value={customs.recipient_tax_id}
+                      onChange={(e) => setCustoms({ ...customs, recipient_tax_id: e.target.value.toUpperCase() })}
+                      className="mt-1 rounded-sm h-10 bg-white"
+                      placeholder={countryRule?.tax_id_label ? `es. ${countryRule.tax_id_label}` : "opzionale / richiesto per BR, AR, TR"}
+                    />
                   </div>
                 </div>
               </div>
@@ -1655,11 +2002,11 @@ export default function NewShipment() {
               <div className={`max-w-xl mx-auto text-left border rounded-sm p-4 text-xs ${created.customs?.paperless_ok ? "bg-green-50 border-green-200 text-green-900" : "bg-amber-50 border-amber-300 text-amber-900"}`}>
                 {created.customs?.paperless_ok ? (
                   <div>
-                    <b>Dogana Elettronica (Paperless ETD) attiva:</b> i documenti PDF sono stati trasmessi elettronicamente al corriere.
+                    <b>Dogana Elettronica (Paperless ETD) attiva:</b> i documenti PDF sono stati trasmessi elettronicamente al corriere e salvati nel dettaglio spedizione.
                   </div>
                 ) : (
                   <div>
-                    <b>Attenzione — Documentazione Cartacea Richiesta:</b> per questa destinazione o corriere l&apos;invio doganale elettronico (Paperless) non è disponibile. Nonostante il caricamento dei file, è <b>obbligatorio stampare e allegare fisicamente 3 copie della Fattura Proforma/Commerciale (e DAE se presente)</b> nella busta portadocumenti sul collo.
+                    <b>Attenzione — Documentazione Cartacea Richiesta:</b> per questa destinazione o corriere l&apos;invio doganale elettronico (Paperless) non è disponibile. Nonostante il caricamento dei file, è <b>obbligatorio stampare e allegare fisicamente 3 copie della Fattura Proforma/Commerciale (e DAE/Dual Use se presenti)</b> nella busta portadocumenti sul collo.
                   </div>
                 )}
               </div>
@@ -1699,6 +2046,234 @@ export default function NewShipment() {
           )}
         </div>
       )}
+
+      {/* Modale Ricerca HS Code */}
+      <Dialog open={hsModalOpen} onOpenChange={setHsModalOpen}>
+        <DialogContent className="max-w-xl rounded-sm max-h-[85vh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle style={{ fontFamily: "Chivo" }}>Cerca Codice Doganale (HS Code)</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-3 text-xs">
+            <div className="flex gap-2">
+              <Input
+                value={hsQuery}
+                onChange={(e) => setHsQuery(e.target.value)}
+                onKeyDown={(e) => e.key === "Enter" && runHsSearch(hsQuery)}
+                placeholder="es. maglietta, scarpe, bulloni, vino..."
+                className="h-10 rounded-sm"
+              />
+              <Button onClick={() => runHsSearch(hsQuery)} disabled={hsLoading} className="bg-slate-900 hover:bg-slate-800 rounded-sm h-10">
+                Cerca
+              </Button>
+            </div>
+            <div className="divide-y divide-slate-100 border border-slate-200 rounded-sm max-h-80 overflow-y-auto">
+              {hsResults.length === 0 ? (
+                <div className="p-4 text-center text-slate-500">Nessun codice HS trovato.</div>
+              ) : (
+                hsResults.map((item) => (
+                  <button
+                    type="button"
+                    key={item.hs}
+                    onClick={() => selectHsItem(item)}
+                    className="w-full text-left p-3 hover:bg-orange-50 flex items-center justify-between gap-2"
+                  >
+                    <div>
+                      <div className="font-bold text-slate-900">
+                        <span className="font-mono text-orange-700 mr-2">{item.hs}</span>
+                        {item.category}
+                      </div>
+                      <div className="text-slate-600">{item.desc}</div>
+                    </div>
+                    <span className="text-[11px] font-mono font-bold bg-slate-100 px-2 py-0.5 rounded-sm shrink-0">
+                      Dazio ~{item.duty_pct}%
+                    </span>
+                  </button>
+                ))
+              )}
+            </div>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* Modale Generatore Proforma & Dual Use integrato */}
+      <Dialog open={proformaModalOpen} onOpenChange={setProformaModalOpen}>
+        <DialogContent className="max-w-3xl rounded-sm max-h-[90vh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle style={{ fontFamily: "Chivo" }}>Genera Fattura Proforma &amp; Dual Use (Paperless)</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-4 text-xs">
+            <div className="bg-slate-50 border border-slate-200 rounded-sm p-3 grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <div><span className="label-caps">Mittente:</span> <b>{sender.company_name}</b> — {sender.city} ({sender.country})</div>
+              <div><span className="label-caps">Destinatario:</span> <b>{recipient.company_name}</b> — {recipient.city} ({destCountry})</div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <Label className="label-caps">Tipo Documento</Label>
+                <select
+                  value={proformaForm.doc_type}
+                  onChange={(e) => setProformaForm({ ...proformaForm, doc_type: e.target.value })}
+                  className="w-full h-9 mt-1 border border-slate-300 rounded-sm px-2 bg-white"
+                >
+                  <option value="PROFORMA INVOICE">Proforma Invoice</option>
+                  <option value="COMMERCIAL INVOICE">Commercial Invoice</option>
+                </select>
+              </div>
+              <div>
+                <Label className="label-caps">Numero Documento</Label>
+                <Input
+                  value={proformaForm.invoice_number}
+                  onChange={(e) => setProformaForm({ ...proformaForm, invoice_number: e.target.value })}
+                  className="mt-1 h-9 rounded-sm font-mono"
+                />
+              </div>
+              <div>
+                <Label className="label-caps">Causale Export</Label>
+                <select
+                  value={proformaForm.export_reason}
+                  onChange={(e) => setProformaForm({ ...proformaForm, export_reason: e.target.value })}
+                  className="w-full h-9 mt-1 border border-slate-300 rounded-sm px-2 bg-white"
+                >
+                  <option value="Commercial Sale">Commercial Sale (Vendita)</option>
+                  <option value="Sample">Sample (Campionario)</option>
+                  <option value="Gift">Gift (Omaggio)</option>
+                  <option value="Return / Repair">Return / Repair (Reso / Riparazione)</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="border border-slate-200 rounded-sm overflow-hidden">
+              <div className="bg-slate-50 px-3 py-2 border-b border-slate-200 flex items-center justify-between">
+                <span className="label-caps text-slate-800">Righe Merce ({customs.customs_currency || "EUR"})</span>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => setProformaForm((f) => ({
+                    ...f,
+                    items: [...f.items, { description: "", hs_code: customs.hs_code || "", origin_country: "IT", quantity: 1, unit_weight_kg: 1, unit_value: 0 }],
+                  }))}
+                  className="h-7 text-[11px] rounded-sm"
+                >
+                  <Plus size={12} className="mr-1" /> Aggiungi Riga
+                </Button>
+              </div>
+              <div className="p-3 space-y-2">
+                {proformaForm.items.map((it, idx) => (
+                  <div key={idx} className="grid grid-cols-12 gap-2 items-center">
+                    <div className="col-span-4">
+                      <Input
+                        placeholder="Descrizione articolo"
+                        value={it.description}
+                        onChange={(e) => {
+                          const next = [...proformaForm.items];
+                          next[idx] = { ...next[idx], description: e.target.value };
+                          setProformaForm({ ...proformaForm, items: next });
+                        }}
+                        className="h-8 rounded-sm"
+                      />
+                    </div>
+                    <div className="col-span-2">
+                      <Input
+                        placeholder="HS Code"
+                        value={it.hs_code}
+                        onChange={(e) => {
+                          const next = [...proformaForm.items];
+                          next[idx] = { ...next[idx], hs_code: e.target.value };
+                          setProformaForm({ ...proformaForm, items: next });
+                        }}
+                        className="h-8 rounded-sm font-mono"
+                      />
+                    </div>
+                    <div className="col-span-1">
+                      <Input
+                        maxLength={2}
+                        placeholder="IT"
+                        value={it.origin_country}
+                        onChange={(e) => {
+                          const next = [...proformaForm.items];
+                          next[idx] = { ...next[idx], origin_country: e.target.value.toUpperCase() };
+                          setProformaForm({ ...proformaForm, items: next });
+                        }}
+                        className="h-8 rounded-sm font-mono"
+                      />
+                    </div>
+                    <div className="col-span-1">
+                      <Input
+                        type="number"
+                        min="1"
+                        value={it.quantity}
+                        onChange={(e) => {
+                          const next = [...proformaForm.items];
+                          next[idx] = { ...next[idx], quantity: parseInt(e.target.value, 10) || 1 };
+                          setProformaForm({ ...proformaForm, items: next });
+                        }}
+                        className="h-8 rounded-sm font-mono"
+                      />
+                    </div>
+                    <div className="col-span-2">
+                      <Input
+                        type="number"
+                        min="0.01"
+                        step="0.01"
+                        placeholder="Kg cad."
+                        value={it.unit_weight_kg}
+                        onChange={(e) => {
+                          const next = [...proformaForm.items];
+                          next[idx] = { ...next[idx], unit_weight_kg: parseFloat(e.target.value) || 0 };
+                          setProformaForm({ ...proformaForm, items: next });
+                        }}
+                        className="h-8 rounded-sm font-mono"
+                      />
+                    </div>
+                    <div className="col-span-2 flex items-center gap-1">
+                      <Input
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        placeholder="Valore"
+                        value={it.unit_value}
+                        onChange={(e) => {
+                          const next = [...proformaForm.items];
+                          next[idx] = { ...next[idx], unit_value: parseFloat(e.target.value) || 0 };
+                          setProformaForm({ ...proformaForm, items: next });
+                        }}
+                        className="h-8 rounded-sm font-mono"
+                      />
+                      {proformaForm.items.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() => setProformaForm((f) => ({ ...f, items: f.items.filter((_, i) => i !== idx) }))}
+                          className="text-slate-400 hover:text-red-600"
+                        >
+                          <X size={14} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <label className="flex items-center gap-2 cursor-pointer bg-amber-50 border border-amber-200 rounded-sm p-3">
+              <Checkbox checked={includeDualUse} onCheckedChange={(v) => setIncludeDualUse(!!v)} />
+              <span className="font-semibold text-amber-950">
+                Genera e allega automaticamente anche la Dichiarazione di Libera Esportazione / Dual Use PDF
+              </span>
+            </label>
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-200">
+              <Button variant="outline" onClick={() => setProformaModalOpen(false)} className="rounded-sm">
+                Annulla
+              </Button>
+              <Button onClick={generateAndAttachDocs} disabled={generatingDocs} className="bg-orange-600 hover:bg-orange-700 rounded-sm">
+                <Sparkle size={15} className="mr-1.5" weight="fill" />
+                {generatingDocs ? "Generazione PDF…" : "Genera & Allega alla Spedizione"}
+              </Button>
+            </div>
+          </div>
+        </DialogContent>
+      </Dialog>
 
       {/* Modale Locator Punti di Ritiro */}
       <PickupPointModal
