@@ -9,7 +9,10 @@ import { Label } from "@/components/ui/label";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { StatusBadge } from "@/pages/Dashboard";
 import { toast } from "sonner";
-import { ArrowLeft, Printer, ArrowsClockwise, MapPin, Clock, XCircle, Truck, CheckCircle, Warning } from "@phosphor-icons/react";
+import {
+  ArrowLeft, Printer, ArrowsClockwise, MapPin, Clock, XCircle, Truck,
+  CheckCircle, Warning, FilePdf, DownloadSimple, Globe,
+} from "@phosphor-icons/react";
 
 export default function ShipmentDetail() {
   const { id } = useParams();
@@ -21,6 +24,7 @@ export default function ShipmentDetail() {
   const [cancelling, setCancelling] = useState(false);
   const [pickupOpen, setPickupOpen] = useState(false);
   const [pickupLoading, setPickupLoading] = useState(false);
+  const [downloadingDoc, setDownloadingDoc] = useState("");
 
   const tomorrow = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
   const [pickupForm, setPickupForm] = useState({
@@ -44,6 +48,23 @@ export default function ShipmentDetail() {
     a.download = `label-${s.tracking_number}.pdf`;
     a.click();
     URL.revokeObjectURL(url);
+  };
+
+  const downloadCustomsDoc = async (docKind, fallbackName) => {
+    setDownloadingDoc(docKind);
+    try {
+      const r = await api.get(`/shipments/${id}/customs-doc/${docKind}`, { responseType: "blob" });
+      const url = URL.createObjectURL(r.data);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = fallbackName || `${docKind}-${s.tracking_number}.pdf`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || "Documento doganale non disponibile");
+    } finally {
+      setDownloadingDoc("");
+    }
   };
 
   const refreshTracking = async () => {
@@ -116,6 +137,10 @@ export default function ShipmentDetail() {
   const platformFee = Number(s.platform_fee ?? s.applied_fee ?? 0);
   const clientPrice = Number(s.price ?? 0);
   const marginEarned = Math.round((clientPrice - resellerCost) * 100) / 100;
+
+  const customs = s.customs || {};
+  const hasAnyCustomsDoc = !!(customs.has_proforma || customs.has_dae || customs.has_dual_use);
+  const showCustomsSection = !!customs.required || hasAnyCustomsDoc;
 
   return (
     <div className="space-y-6">
@@ -230,6 +255,82 @@ export default function ShipmentDetail() {
         <Card title="Mittente" data={s.sender} />
         <Card title="Destinatario" data={s.recipient} />
       </div>
+
+      {/* Documenti Doganali Trasmessi (visibile per spedizioni Extra-UE / con allegati) */}
+      {showCustomsSection && (
+        <div className="bg-white border border-slate-200 rounded-sm p-6 space-y-4">
+          <div className="flex items-center justify-between flex-wrap gap-2">
+            <div className="flex items-center gap-2">
+              <Globe size={18} className="text-orange-600" />
+              <h3 className="text-lg font-bold tracking-tight" style={{ fontFamily: "Chivo" }}>
+                Documenti Doganali Trasmessi
+              </h3>
+            </div>
+            {customs.paperless_ok ? (
+              <span className="inline-flex items-center gap-1 text-xs font-bold bg-green-100 text-green-800 px-2.5 py-1 rounded-sm">
+                <CheckCircle size={14} weight="fill" /> Paperless / ETD Inviato al Corriere
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1 text-xs font-bold bg-amber-100 text-amber-900 px-2.5 py-1 rounded-sm">
+                <Warning size={14} weight="fill" /> Allegare copie cartacee firmate al collo
+              </span>
+            )}
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 text-sm bg-slate-50 border border-slate-200 rounded-sm p-3">
+            <Kv k="Resa (Incoterms)" v={customs.incoterms || "DAP"} />
+            <Kv k="Valore Doganale" v={`${customs.customs_currency || "EUR"} ${Number(customs.customs_value || 0).toFixed(2)}`} />
+            <Kv k="HS Code" v={customs.hs_code || "—"} />
+            <Kv k="EORI Mittente" v={customs.eori_number || "—"} />
+            <Kv k="Tax ID Dest." v={customs.recipient_tax_id || "—"} />
+          </div>
+
+          {hasAnyCustomsDoc ? (
+            <div className="flex flex-wrap gap-2">
+              {customs.has_proforma && (
+                <Button
+                  variant="outline"
+                  onClick={() => downloadCustomsDoc("proforma", customs.proforma_name || `proforma-${s.tracking_number}.pdf`)}
+                  disabled={downloadingDoc === "proforma"}
+                  className="rounded-sm border-slate-300"
+                >
+                  <FilePdf size={16} className="mr-2 text-red-600" />
+                  {downloadingDoc === "proforma" ? "Download…" : "Scarica Proforma / Commerciale"}
+                  <DownloadSimple size={14} className="ml-2 text-slate-500" />
+                </Button>
+              )}
+              {customs.has_dual_use && (
+                <Button
+                  variant="outline"
+                  onClick={() => downloadCustomsDoc("dual_use", customs.dual_use_name || `dual-use-${s.tracking_number}.pdf`)}
+                  disabled={downloadingDoc === "dual_use"}
+                  className="rounded-sm border-slate-300"
+                >
+                  <FilePdf size={16} className="mr-2 text-orange-600" />
+                  {downloadingDoc === "dual_use" ? "Download…" : "Scarica Dichiarazione Dual Use"}
+                  <DownloadSimple size={14} className="ml-2 text-slate-500" />
+                </Button>
+              )}
+              {customs.has_dae && (
+                <Button
+                  variant="outline"
+                  onClick={() => downloadCustomsDoc("dae", customs.dae_name || `dae-${s.tracking_number}.pdf`)}
+                  disabled={downloadingDoc === "dae"}
+                  className="rounded-sm border-slate-300"
+                >
+                  <FilePdf size={16} className="mr-2 text-blue-600" />
+                  {downloadingDoc === "dae" ? "Download…" : "Scarica DAE / Altri Allegati"}
+                  <DownloadSimple size={14} className="ml-2 text-slate-500" />
+                </Button>
+              )}
+            </div>
+          ) : (
+            <div className="text-xs text-slate-500">
+              Nessun PDF doganale risulta archiviato per questa spedizione.
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="bg-white border border-slate-200 rounded-sm p-6">
         <h3 className="text-lg font-bold tracking-tight mb-4" style={{ fontFamily: "Chivo" }}>Cronologia Tracking</h3>
