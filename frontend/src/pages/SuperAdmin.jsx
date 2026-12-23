@@ -13,7 +13,7 @@ import {
   Buildings, Plus, Receipt, Gear, Key, CheckCircle,
   WarningCircle, ShieldCheck, Wallet, EnvelopeSimple, PaperPlaneTilt, DownloadSimple,
   Pulse, ArrowsClockwise, HardDrives, Globe, Envelope, Check, LockKey, Prohibit,
-  Table, UploadSimple, Trash, MapPin, Crown, Calendar, BellRinging
+  Table, UploadSimple, Trash, MapPin, Crown, Calendar, BellRinging, ShieldWarning
 } from "@phosphor-icons/react";
 
 const MODULAR_PACKAGE_DEFS = [
@@ -292,6 +292,10 @@ export default function SuperAdmin() {
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState(null);
 
+  // Stato audit anti-frode spedizioni annullate
+  const [auditRunning, setAuditRunning] = useState(false);
+  const [auditResult, setAuditResult] = useState(null);
+
   const [glsCardOpen, setGlsCardOpen] = useState(false);
   const [glsCardDraft, setGlsCardDraft] = useState(DEFAULT_GLS_RATE_CARD);
   const [savingGlsCard, setSavingGlsCard] = useState(false);
@@ -381,6 +385,23 @@ export default function SuperAdmin() {
       toast.error("Impossibile recuperare la diagnostica dei sistemi");
     } finally {
       setHealthLoading(false);
+    }
+  };
+
+  const runCancelledAudit = async () => {
+    setAuditRunning(true);
+    try {
+      const r = await api.post("/super/audit-cancelled-shipments");
+      setAuditResult(r.data);
+      if (r.data?.flagged > 0) {
+        toast.warning(`Rilevate ${r.data.flagged} anomalie su ${r.data.checked} spedizioni annullate controllate!`);
+      } else {
+        toast.success(`Controllo completato: ${r.data?.checked || 0} spedizioni annullate verificate, nessuna anomalia.`);
+      }
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || "Errore durante la verifica delle spedizioni annullate");
+    } finally {
+      setAuditRunning(false);
     }
   };
 
@@ -729,7 +750,6 @@ export default function SuperAdmin() {
       }
       const nextPkgs = { ...(f.packages || defaultPackagesMap), [pkgKey]: !!checked };
       let nextFeatures = { ...f.features };
-      // Se viene spento ship_core, spegne automaticamente agency_b2b e client_prepaid
       if (pkgKey === "ship_core" && !checked) {
         nextPkgs.agency_b2b = false;
         nextFeatures.client_prepaid = false;
@@ -1079,7 +1099,18 @@ export default function SuperAdmin() {
         </div>
         <div className="flex gap-2 flex-wrap">
           {tab === "resellers" && (
-            <Button onClick={startNew} className="bg-orange-600 hover:bg-orange-700 rounded-sm h-11"><Plus size={16} className="mr-2" /> Nuovo Reseller</Button>
+            <>
+              <Button
+                variant="outline"
+                onClick={runCancelledAudit}
+                disabled={auditRunning}
+                className="rounded-sm h-11 border-red-200 text-red-700 hover:bg-red-50"
+              >
+                <ShieldWarning size={16} className={`mr-2 ${auditRunning ? "animate-pulse" : ""}`} />
+                {auditRunning ? "Verifica in corso…" : "Verifica Spedizioni Annullate"}
+              </Button>
+              <Button onClick={startNew} className="bg-orange-600 hover:bg-orange-700 rounded-sm h-11"><Plus size={16} className="mr-2" /> Nuovo Reseller</Button>
+            </>
           )}
           <Button variant="outline" onClick={logout} className="rounded-sm h-11">Esci</Button>
         </div>
@@ -1733,6 +1764,70 @@ export default function SuperAdmin() {
           })}
         </div>
       )}
+
+      {/* DIALOG ESITO AUDIT ANTI-FRODE SPEDIZIONI ANNULLATE */}
+      <Dialog open={!!auditResult} onOpenChange={(o) => !o && setAuditResult(null)}>
+        <DialogContent className="max-w-2xl rounded-sm max-h-[85vh] overflow-y-auto">
+          {auditResult && (
+            <>
+              <DialogHeader>
+                <DialogTitle style={{ fontFamily: "Chivo" }}>
+                  Esito Verifica Spedizioni Annullate
+                </DialogTitle>
+              </DialogHeader>
+              <div className="space-y-4 text-sm">
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="bg-slate-50 border border-slate-200 rounded-sm p-3">
+                    <div className="label-caps text-slate-500">Controllate (ultimi 30 gg)</div>
+                    <div className="text-2xl font-black font-mono mt-0.5">{auditResult.checked || 0}</div>
+                  </div>
+                  <div className={`border rounded-sm p-3 ${auditResult.flagged > 0 ? "bg-red-50 border-red-300 text-red-900" : "bg-emerald-50 border-emerald-200 text-emerald-900"}`}>
+                    <div className="label-caps">Anomalie Rilevate</div>
+                    <div className="text-2xl font-black font-mono mt-0.5">{auditResult.flagged || 0}</div>
+                  </div>
+                </div>
+
+                {auditResult.details?.length > 0 ? (
+                  <div className="border border-slate-200 rounded-sm overflow-hidden text-xs">
+                    <table className="w-full text-left">
+                      <thead className="bg-slate-100">
+                        <tr>
+                          <th className="p-2.5">Tracking</th>
+                          <th className="p-2.5">Corriere</th>
+                          <th className="p-2.5">Reseller</th>
+                          <th className="p-2.5">Stato Rilevato</th>
+                          <th className="p-2.5 text-right">Ri-addebito</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {auditResult.details.map((d) => (
+                          <tr key={d.shipment_id} className="border-t">
+                            <td className="p-2.5 font-mono font-bold">{d.tracking_number}</td>
+                            <td className="p-2.5">{d.carrier}</td>
+                            <td className="p-2.5">{d.reseller_name}</td>
+                            <td className="p-2.5 font-semibold text-red-700">{d.detected_status}</td>
+                            <td className="p-2.5 text-right font-mono font-bold">
+                              {d.recharged_amount > 0 ? `€ ${Number(d.recharged_amount).toFixed(2)}` : "Fine mese"}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <div className="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-sm p-4 text-center">
+                    Nessuna spedizione annullata risulta affidata al corriere.
+                  </div>
+                )}
+
+                <div className="flex justify-end">
+                  <Button variant="outline" onClick={() => setAuditResult(null)} className="rounded-sm">Chiudi</Button>
+                </div>
+              </div>
+            </>
+          )}
+        </DialogContent>
+      </Dialog>
 
       {/* DIALOG LISTINO COSTI & LIMITI POSTE ITALIANE MASTER */}
       <Dialog open={posteCardOpen} onOpenChange={setPosteCardOpen}>
