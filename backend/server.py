@@ -470,8 +470,12 @@ class CustomsDocs(BaseModel):
     proforma_base64: Optional[str] = ""
     dae_name: Optional[str] = ""
     dae_base64: Optional[str] = ""
+    dual_use_name: Optional[str] = ""
+    dual_use_base64: Optional[str] = ""
     eori_number: Optional[str] = ""
+    recipient_tax_id: Optional[str] = ""
     hs_code: Optional[str] = ""
+    hs_duty_percent: Optional[float] = None
     customs_value: float = 0
     customs_currency: str = "EUR"
 
@@ -693,6 +697,7 @@ async def me(user=Depends(get_current_user)):
         user["auto_pickup_mode"] = (res or {}).get("auto_pickup_mode", "manual")
         user["default_pickup_ready"] = (res or {}).get("default_pickup_ready", "10:00")
         user["default_pickup_close"] = (res or {}).get("default_pickup_close", "18:00")
+        user["customs_signature_base64"] = (res or {}).get("customs_signature_base64", "")
         user["agency_address"] = {
             "company_name": (res or {}).get("company_name", ""),
             "address": (res or {}).get("address", ""),
@@ -1133,6 +1138,58 @@ def _mock_carrier_breakdown(
     }
 
 
+def _compute_duty_estimate_for_option(
+    dest_country: str,
+    goods_value: float,
+    shipping_cost: float,
+    incoterms: str,
+    hs_duty_percent: Optional[float] = None,
+) -> Optional[Dict[str, Any]]:
+    if goods_value <= 0:
+        return None
+    try:
+        from customs_tools import COUNTRY_CARRIER_RULES
+    except Exception:
+        COUNTRY_CARRIER_RULES = {}
+
+    cc = (dest_country or "US").strip().upper()
+    rule = COUNTRY_CARRIER_RULES.get(cc, {
+        "country_name": cc,
+        "vat_name": "IVA / Imposta Locale Import",
+        "vat_pct": 15.0,
+        "de_minimis_eur": 50.0,
+        "clearance_fee_eur": 20.0,
+    })
+    g_val = max(0.0, float(goods_value))
+    s_val = max(0.0, float(shipping_cost))
+    cif = round(g_val + s_val, 2)
+    de_min = float(rule.get("de_minimis_eur", 50.0))
+    below = g_val <= de_min
+    duty_pct = 0.0 if below else max(0.0, float(hs_duty_percent if hs_duty_percent is not None else 5.0))
+    est_duty = round(cif * (duty_pct / 100.0), 2)
+    vat_pct = 0.0 if below else float(rule.get("vat_pct", 15.0))
+    est_vat = round((cif + est_duty) * (vat_pct / 100.0), 2)
+    clearance = 0.0 if below else float(rule.get("clearance_fee_eur", 20.0))
+    inc = (incoterms or "DAP").upper()
+    ddp_adv = 15.0 if inc == "DDP" else 0.0
+    total = round(est_duty + est_vat + clearance + ddp_adv, 2)
+    return {
+        "destination_country": cc,
+        "cif_value_eur": cif,
+        "below_de_minimis": below,
+        "de_minimis_eur": de_min,
+        "duty_percent": duty_pct,
+        "estimated_duty_eur": est_duty,
+        "vat_name": rule.get("vat_name", "IVA / Tax"),
+        "vat_percent": vat_pct,
+        "estimated_vat_eur": est_vat,
+        "carrier_clearance_eur": clearance,
+        "ddp_advancement_eur": ddp_adv,
+        "total_customs_estimate_eur": total,
+        "payer": "mittente (DDP)" if inc == "DDP" else "destinatario (DAP)",
+    }
+
+
 async def _reseller_markup_for_carrier(user: dict, carrier_id: str, zone_macro: str) -> Dict[str, float]:
     if user.get("role") in ("reseller_admin", "super_admin", "admin"):
         return {"freight_pct": 0.0, "surcharge_pct": 0.0}
@@ -1312,6 +1369,7 @@ def _build_quote_option(
     missing_surcharges: Optional[List[str]] = None,
     rate_source: str = "api",
     surcharge_notes: Optional[List[Dict[str, str]]] = None,
+    duty_estimate: Optional[Dict[str, Any]] = None,
 ) -> dict:
     admin_freight_pct = opt["admin_markup_percent"] if opt["owner"] == "admin" else 0.0
     admin_surch_pct = opt.get("admin_surcharge_markup_percent", 0.0) if opt["owner"] == "admin" else 0.0
@@ -1364,6 +1422,7 @@ def _build_quote_option(
         "billed_weight": round(billed_weight, 2),
         "zone": zone_macro,
         "contract_owner": opt["owner"],
+        "duty_estimate": duty_estimate,
     }
 
 
@@ -1426,6 +1485,17 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
 
     optional_labels = _requested_optional_surcharge_labels(q.services)
 
+    def _attach_duty(opt_dict: dict) -> dict:
+        if customs_needed and q.customs.customs_value > 0:
+            opt_dict["duty_estimate"] = _compute_duty_estimate_for_option(
+                dest_country=q.recipient.country,
+                goods_value=q.customs.customs_value,
+                shipping_cost=opt_dict.get("price", 0.0),
+                incoterms=q.customs.incoterms,
+                hs_duty_percent=q.customs.hs_duty_percent,
+            )
+        return opt_dict
+
     for c in MOCK_CARRIERS:
         cid = c["id"]
         if q.pickup_point and q.pickup_point.carrier_id:
@@ -1462,7 +1532,7 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
                     )
                     for lr in rates:
                         r_src = lr.get("rate_source", "rate_card")
-                        quotes.append(
+                        quotes.append(_attach_duty(
                             _build_quote_option(
                                 cid=cid,
                                 carrier_label=lr["service_name"],
@@ -1482,7 +1552,7 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
                                 rate_source=r_src,
                                 surcharge_notes=lr.get("surcharge_notes") or _default_live_surcharge_notes(cid, q.services),
                             )
-                        )
+                        ))
                 except Exception as e:
                     warnings.append(f"{c['name']}: {e}")
                 continue
@@ -1577,7 +1647,7 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
                         raw_surcharge_items.append({"type": "DDP", "label": "Gestione Resa DDP (Dazi Mittente)", "amount": 15.00})
                         carrier_cost = round(carrier_cost + 15.00, 2)
 
-                    target_bucket.append(
+                    target_bucket.append(_attach_duty(
                         _build_quote_option(
                             cid=cid,
                             carrier_label=lr["service_name"],
@@ -1597,14 +1667,14 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
                             rate_source="api",
                             surcharge_notes=_default_live_surcharge_notes(cid, q.services) if not is_alt else [],
                         )
-                    )
+                    ))
             elif last_err:
                 warnings.append(f"{provider.carrier_name}: {last_err}")
         else:
             bk = _mock_carrier_breakdown(cid, billed_weight, zone_info, len(q.parcels), q.services, q.customs, customs_needed)
             transit = 1 if zone_info["macro"] == "NAZ" else (3 if cid in ["dhl", "ups"] else 5)
             hint = "Consegna standard entro fine giornata (Simulazione Demo)" if DEMO_MODE else "Consegna standard entro fine giornata"
-            quotes.append(
+            quotes.append(_attach_duty(
                 _build_quote_option(
                     cid=cid,
                     carrier_label=c["name"],
@@ -1624,7 +1694,7 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
                     rate_source="demo" if DEMO_MODE else "rate_card",
                     surcharge_notes=_default_live_surcharge_notes(cid, q.services),
                 )
-            )
+            ))
 
     quotes.sort(key=lambda x: x["price"])
     alternative_quotes.sort(key=lambda x: x["price"])
@@ -1651,6 +1721,7 @@ def _sanitize_quote_list_for_user(items: List[Dict[str, Any]]) -> List[Dict[str,
             "is_alternative": item.get("is_alternative", False),
             "missing_surcharges": item.get("missing_surcharges", []),
             "surcharge_notes": item.get("surcharge_notes", []),
+            "duty_estimate": item.get("duty_estimate"),
             "price": item["price"],
             "transit_days": item["transit_days"],
             "commit_hint": item.get("commit_hint", ""),
@@ -2260,7 +2331,7 @@ async def create_shipment(inp: CreateShipmentInput, user=Depends(require_approve
     if idem_key:
         existing_ship = await db.shipments.find_one(
             {"user_id": user["id"], "idempotency_key": idem_key},
-            {"_id": 0, "label_pdf_base64": 0, "_pending_etd_docs": 0},
+            {"_id": 0, "label_pdf_base64": 0, "_pending_etd_docs": 0, "customs_docs_files": 0},
         )
         if existing_ship:
             if existing_ship.get("status") == "awaiting_payment" and existing_ship.get("checkout_url"):
@@ -2314,6 +2385,7 @@ async def create_shipment(inp: CreateShipmentInput, user=Depends(require_approve
     billing_mode = _effective_user_billing_mode(user, reseller_doc)
 
     etd_docs = []
+    customs_docs_files: Dict[str, Any] = {}
     if full_quotes["is_extra_eu"]:
         if effective_quote.customs.proforma_base64:
             etd_docs.append({
@@ -2321,15 +2393,36 @@ async def create_shipment(inp: CreateShipmentInput, user=Depends(require_approve
                 "content_type": "application/pdf",
                 "base64": effective_quote.customs.proforma_base64,
             })
+            customs_docs_files["proforma"] = {
+                "filename": effective_quote.customs.proforma_name or "proforma.pdf",
+                "base64": effective_quote.customs.proforma_base64,
+            }
         if effective_quote.customs.dae_base64:
             etd_docs.append({
                 "doc_type": "OTHER",
                 "content_type": "application/pdf",
                 "base64": effective_quote.customs.dae_base64,
             })
+            customs_docs_files["dae"] = {
+                "filename": effective_quote.customs.dae_name or "dae.pdf",
+                "base64": effective_quote.customs.dae_base64,
+            }
+        if effective_quote.customs.dual_use_base64:
+            etd_docs.append({
+                "doc_type": "OTHER",
+                "content_type": "application/pdf",
+                "base64": effective_quote.customs.dual_use_base64,
+            })
+            customs_docs_files["dual_use"] = {
+                "filename": effective_quote.customs.dual_use_name or "dual_use.pdf",
+                "base64": effective_quote.customs.dual_use_base64,
+            }
 
-    customs_saved = effective_quote.customs.model_dump(exclude={"proforma_base64", "dae_base64"})
+    customs_saved = effective_quote.customs.model_dump(exclude={"proforma_base64", "dae_base64", "dual_use_base64"})
     customs_saved["required"] = full_quotes["is_extra_eu"]
+    customs_saved["has_proforma"] = "proforma" in customs_docs_files
+    customs_saved["has_dae"] = "dae" in customs_docs_files
+    customs_saved["has_dual_use"] = "dual_use" in customs_docs_files
 
     creator_role = user.get("role", "user")
     creator_name = user.get("company_name", "")
@@ -2360,6 +2453,7 @@ async def create_shipment(inp: CreateShipmentInput, user=Depends(require_approve
         "parcels": [p.model_dump() for p in effective_quote.parcels],
         "goods_description": effective_quote.goods_description,
         "customs": customs_saved,
+        "customs_docs_files": customs_docs_files,
         "services": effective_quote.services.model_dump(),
         "billed_weight": chosen["billed_weight"],
         "zone": chosen["zone"],
@@ -2436,6 +2530,7 @@ async def create_shipment(inp: CreateShipmentInput, user=Depends(require_approve
         shipment.pop("_id", None)
         shipment.pop("label_pdf_base64", None)
         shipment.pop("_pending_etd_docs", None)
+        shipment.pop("customs_docs_files", None)
         return {
             "requires_payment": True,
             "checkout_url": session.url,
@@ -2453,7 +2548,29 @@ async def create_shipment(inp: CreateShipmentInput, user=Depends(require_approve
 
     shipment.pop("_id", None)
     shipment.pop("label_pdf_base64", None)
+    shipment.pop("customs_docs_files", None)
     return _sanitize_shipment_for_role(shipment, creator_role)
+
+
+@api_router.get("/shipments/{sid}/customs-doc/{doc_kind}")
+async def download_shipment_customs_doc(sid: str, doc_kind: str, user=Depends(require_approved)):
+    if doc_kind not in ("proforma", "dae", "dual_use"):
+        raise HTTPException(400, "Tipo documento non valido")
+    q = tenant_filter(user, {"id": sid})
+    s = await db.shipments.find_one(q, {"_id": 0, "customs_docs_files": 1, "tracking_number": 1})
+    if not s:
+        raise HTTPException(404, "Spedizione non trovata")
+    doc_entry = ((s.get("customs_docs_files") or {}).get(doc_kind))
+    if not doc_entry or not doc_entry.get("base64"):
+        raise HTTPException(404, "Documento doganale non presente in archivio")
+    raw_b64 = doc_entry["base64"].split(",", 1)[-1]
+    pdf_bytes = base64.b64decode(raw_b64)
+    filename = doc_entry.get("filename") or f"{doc_kind}-{s.get('tracking_number', sid[:8])}.pdf"
+    return StreamingResponse(
+        io.BytesIO(pdf_bytes),
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @api_router.post("/shipments/{sid}/retry-dispatch")
@@ -2478,6 +2595,7 @@ async def retry_failed_dispatch(sid: str, user=Depends(require_approved)):
 
     ship.pop("_id", None)
     ship.pop("label_pdf_base64", None)
+    ship.pop("customs_docs_files", None)
     return _sanitize_shipment_for_role(ship, user.get("role", "user"))
 
 
@@ -2532,7 +2650,7 @@ async def _sync_live_tracking(s: dict) -> dict:
 @api_router.get("/shipments")
 async def list_shipments(user=Depends(require_approved)):
     q = tenant_filter(user, {"status": {"$nin": ["awaiting_payment", "failed"]}})
-    proj = {"_id": 0, "label_pdf_base64": 0, "_pending_etd_docs": 0}
+    proj = {"_id": 0, "label_pdf_base64": 0, "_pending_etd_docs": 0, "customs_docs_files": 0}
     if user.get("role") == "user":
         proj.update({
             "cost": 0, "carrier_cost": 0, "reseller_cost": 0, "reseller_transport_cost": 0,
@@ -2563,7 +2681,7 @@ async def list_shipments(user=Depends(require_approved)):
 @api_router.get("/shipments/{sid}")
 async def get_shipment(sid: str, user=Depends(require_approved)):
     q = tenant_filter(user, {"id": sid})
-    proj = {"_id": 0, "label_pdf_base64": 0, "_pending_etd_docs": 0}
+    proj = {"_id": 0, "label_pdf_base64": 0, "_pending_etd_docs": 0, "customs_docs_files": 0}
     s = await db.shipments.find_one(q, proj)
     if not s:
         raise HTTPException(404, "Spedizione non trovata")
@@ -2579,7 +2697,7 @@ async def get_shipment(sid: str, user=Depends(require_approved)):
 @api_router.post("/shipments/{sid}/track/refresh")
 async def refresh_shipment_tracking(sid: str, user=Depends(require_approved)):
     q = tenant_filter(user, {"id": sid})
-    proj = {"_id": 0, "label_pdf_base64": 0, "_pending_etd_docs": 0}
+    proj = {"_id": 0, "label_pdf_base64": 0, "_pending_etd_docs": 0, "customs_docs_files": 0}
     s = await db.shipments.find_one(q, proj)
     if not s:
         raise HTTPException(404, "Spedizione non trovata")
@@ -2590,7 +2708,7 @@ async def refresh_shipment_tracking(sid: str, user=Depends(require_approved)):
 @api_router.post("/shipments/{sid}/pickup")
 async def book_shipment_pickup(sid: str, inp: PickupRequestInput, user=Depends(require_approved)):
     q = tenant_filter(user, {"id": sid})
-    s = await db.shipments.find_one(q, {"_id": 0, "label_pdf_base64": 0})
+    s = await db.shipments.find_one(q, {"_id": 0, "label_pdf_base64": 0, "customs_docs_files": 0})
     if not s:
         raise HTTPException(404, "Spedizione non trovata")
 
@@ -2656,14 +2774,14 @@ async def book_shipment_pickup(sid: str, inp: PickupRequestInput, user=Depends(r
         {"id": sid},
         {"$set": {"pickup": pickup_doc}, "$push": {"tracking_events": ev}},
     )
-    updated = await db.shipments.find_one({"id": sid}, {"_id": 0, "label_pdf_base64": 0})
+    updated = await db.shipments.find_one({"id": sid}, {"_id": 0, "label_pdf_base64": 0, "customs_docs_files": 0})
     return _sanitize_shipment_for_role(updated, user.get("role", "user"))
 
 
 @api_router.post("/shipments/{sid}/pickup/cancel")
 async def cancel_shipment_pickup(sid: str, user=Depends(require_approved)):
     q = tenant_filter(user, {"id": sid})
-    s = await db.shipments.find_one(q, {"_id": 0, "label_pdf_base64": 0})
+    s = await db.shipments.find_one(q, {"_id": 0, "label_pdf_base64": 0, "customs_docs_files": 0})
     if not s:
         raise HTTPException(404, "Spedizione non trovata")
 
@@ -2700,14 +2818,14 @@ async def cancel_shipment_pickup(sid: str, user=Depends(require_approved)):
             "$push": {"tracking_events": ev},
         },
     )
-    updated = await db.shipments.find_one({"id": sid}, {"_id": 0, "label_pdf_base64": 0})
+    updated = await db.shipments.find_one({"id": sid}, {"_id": 0, "label_pdf_base64": 0, "customs_docs_files": 0})
     return _sanitize_shipment_for_role(updated, user.get("role", "user"))
 
 
 @api_router.post("/shipments/{sid}/cancel")
 async def cancel_shipment(sid: str, user=Depends(require_approved)):
     q = tenant_filter(user, {"id": sid})
-    s = await db.shipments.find_one(q, {"_id": 0, "label_pdf_base64": 0})
+    s = await db.shipments.find_one(q, {"_id": 0, "label_pdf_base64": 0, "customs_docs_files": 0})
     if not s:
         raise HTTPException(404, "Spedizione non trovata")
 
@@ -2815,7 +2933,7 @@ async def cancel_shipment(sid: str, user=Depends(require_approved)):
                 "created_at": now_iso(),
             })
 
-    updated = await db.shipments.find_one({"id": sid}, {"_id": 0, "label_pdf_base64": 0})
+    updated = await db.shipments.find_one({"id": sid}, {"_id": 0, "label_pdf_base64": 0, "customs_docs_files": 0})
     return _sanitize_shipment_for_role(updated, user.get("role", "user"))
 
 
@@ -2841,7 +2959,7 @@ def _simulate_status(s: dict) -> str:
 @api_router.get("/shipments/{sid}/label")
 async def download_label(sid: str, user=Depends(require_approved)):
     q = tenant_filter(user, {"id": sid})
-    s = await db.shipments.find_one(q, {"_id": 0})
+    s = await db.shipments.find_one(q, {"_id": 0, "customs_docs_files": 0})
     if not s:
         raise HTTPException(404, "Spedizione non trovata")
     if s.get("source_channel") == "imported":
@@ -2894,7 +3012,7 @@ async def download_label(sid: str, user=Depends(require_approved)):
 @api_router.get("/shipments/export/xlsx")
 async def export_shipments(user=Depends(require_approved)):
     q = tenant_filter(user, {"status": {"$nin": ["awaiting_payment", "failed"]}})
-    ships = await db.shipments.find(q, {"_id": 0, "label_pdf_base64": 0}).sort("created_at", -1).to_list(5000)
+    ships = await db.shipments.find(q, {"_id": 0, "label_pdf_base64": 0, "customs_docs_files": 0}).sort("created_at", -1).to_list(5000)
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Spedizioni"
@@ -3124,7 +3242,7 @@ async def payment_status(session_id: str, user=Depends(get_current_user)):
         "amount": rec.get("amount", 0),
     }
     if kind == "shipment_instant" and rec.get("shipment_id"):
-        ship = await db.shipments.find_one({"id": rec["shipment_id"]}, {"_id": 0, "label_pdf_base64": 0, "_pending_etd_docs": 0})
+        ship = await db.shipments.find_one({"id": rec["shipment_id"]}, {"_id": 0, "label_pdf_base64": 0, "_pending_etd_docs": 0, "customs_docs_files": 0})
         if ship:
             resp_payload["shipment"] = _sanitize_shipment_for_role(ship, user.get("role", "user"))
     return resp_payload
@@ -3162,7 +3280,7 @@ async def generate_invoice(user_id: str, admin=Depends(require_admin)):
         raise HTTPException(403, "Utente di altro reseller")
     ships = await db.shipments.find(
         {"user_id": user_id, "source_channel": {"$ne": "imported"}, "invoice_id": {"$exists": False}, "status": {"$nin": ["cancelled", "awaiting_payment", "failed", "dispatch_failed"]}},
-        {"_id": 0, "label_pdf_base64": 0}
+        {"_id": 0, "label_pdf_base64": 0, "customs_docs_files": 0}
     ).to_list(1000)
     if not ships:
         raise HTTPException(400, "Nessuna spedizione da fatturare")
@@ -3184,7 +3302,7 @@ async def invoice_pdf(iid: str, user=Depends(require_approved)):
     inv = await db.invoices.find_one(tenant_filter(user, {"id": iid}), {"_id": 0})
     if not inv:
         raise HTTPException(404, "Fattura non trovata")
-    ships = await db.shipments.find({"id": {"$in": inv["shipment_ids"]}}, {"_id": 0, "label_pdf_base64": 0}).to_list(1000)
+    ships = await db.shipments.find({"id": {"$in": inv["shipment_ids"]}}, {"_id": 0, "label_pdf_base64": 0, "customs_docs_files": 0}).to_list(1000)
     u = await db.users.find_one({"id": inv["user_id"]}, {"_id": 0, "password": 0})
     buf = io.BytesIO()
     c = canvas.Canvas(buf, pagesize=A4)
