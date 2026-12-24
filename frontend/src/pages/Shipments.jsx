@@ -22,11 +22,20 @@ export default function Shipments() {
   const { user } = useAuth();
   const isResellerOrAdmin = ["reseller_admin", "super_admin", "admin"].includes(user?.role);
   const features = user?.features || {};
+  const hasTrackAlert =
+    user?.role === "super_admin" ||
+    !!user?.packages?.track_alert ||
+    !!features.tracking_control;
+  const hasShipCore =
+    user?.role === "super_admin" ||
+    (user?.packages?.ship_core !== false && features.shipment_creation !== false);
+
   const [params] = useSearchParams();
   const filter = params.get("filter") || "all";
   const [ships, setShips] = useState([]);
   const [pendingManifest, setPendingManifest] = useState(null);
   const [loading, setLoading] = useState(false);
+  const [syncing, setSyncing] = useState(false);
   const [q, setQ] = useState("");
   const [originFilter, setOriginFilter] = useState("all");
 
@@ -46,6 +55,23 @@ export default function Shipments() {
     }
   };
   useEffect(() => { load(); }, []);
+
+  const handleRefreshTracking = async () => {
+    setSyncing(true);
+    try {
+      if (hasTrackAlert) {
+        const r = await api.post("/control-tower/sync");
+        toast.success(`Tracking aggiornati: ${r.data.synced ?? 0} · Nuove anomalie: ${r.data.new_alerts ?? 0}`);
+      } else {
+        toast.success("Elenco spedizioni aggiornato");
+      }
+      await load();
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || "Errore durante l'aggiornamento tracking");
+    } finally {
+      setSyncing(false);
+    }
+  };
 
   const exportXlsx = async () => {
     try {
@@ -101,9 +127,16 @@ export default function Shipments() {
           <h1 className="text-4xl font-black tracking-tighter text-slate-900" style={{ fontFamily: "Chivo" }}>Spedizioni</h1>
         </div>
         <div className="flex gap-2 flex-wrap">
-          <Button variant="outline" onClick={load} disabled={loading} className="rounded-sm h-11"><ArrowClockwise size={16} className={`mr-2 ${loading ? "animate-spin" : ""}`} /> Aggiorna Tracking</Button>
+          <Button variant="outline" onClick={handleRefreshTracking} disabled={loading || syncing} className="rounded-sm h-11">
+            <ArrowClockwise size={16} className={`mr-2 ${loading || syncing ? "animate-spin" : ""}`} />
+            {syncing ? "Sincronizzazione…" : "Aggiorna Tracking"}
+          </Button>
           <Button variant="outline" onClick={exportXlsx} className="rounded-sm h-11"><DownloadSimple size={16} className="mr-2" /> Excel</Button>
-          <Link to="/shipments/new" className="inline-flex items-center gap-2 bg-orange-600 hover:bg-orange-700 text-white px-4 h-11 rounded-sm font-semibold"><Package size={16} weight="fill" /> Nuova</Link>
+          {hasShipCore && (
+            <Link to="/shipments/new" className="inline-flex items-center gap-2 bg-orange-600 hover:bg-orange-700 text-white px-4 h-11 rounded-sm font-semibold">
+              <Package size={16} weight="fill" /> Nuova
+            </Link>
+          )}
         </div>
       </div>
 
