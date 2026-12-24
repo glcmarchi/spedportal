@@ -45,6 +45,8 @@ export default function ShipmentDetail() {
 
   if (!s) return <div className="text-slate-500">Caricamento…</div>;
 
+  const isImported = s.source_channel === "imported";
+
   const label = async () => {
     const r = await api.get(`/shipments/${id}/label`, { responseType: "blob" });
     const url = URL.createObjectURL(r.data);
@@ -152,8 +154,8 @@ export default function ShipmentDetail() {
   const events = s.tracking_events || [];
   const hasActivePickup = s.pickup?.status === "scheduled";
   const isTerminalOrDelivered = ["cancelled", "delivered", "out_for_delivery", "failed", "dispatch_failed"].includes(s.status);
-  const canBookPickup = !isTerminalOrDelivered && !hasActivePickup;
-  const canCancelShipment = s.status === "created";
+  const canBookPickup = !isImported && !isTerminalOrDelivered && !hasActivePickup;
+  const canCancelShipment = !isImported && s.status === "created";
   const isClientShip = s.created_by_role === "user";
   const resellerCost = Number(s.reseller_cost ?? s.cost ?? 0);
   const platformFee = Number(s.platform_fee ?? s.applied_fee ?? 0);
@@ -176,8 +178,19 @@ export default function ShipmentDetail() {
           <div>
             <div className="label-caps text-orange-600 mb-1 flex items-center gap-2 flex-wrap">
               <span>{s.carrier_name}</span>
-              {s.is_live && <span className="bg-green-100 text-green-800 px-1.5 py-0.5 rounded-sm text-[10px]">API LIVE</span>}
-              {isResellerOrAdmin && (
+              {isImported ? (
+                <span className="bg-indigo-100 text-indigo-800 border border-indigo-200 px-1.5 py-0.5 rounded-sm text-[10px] font-bold">
+                  IMPORTATA
+                </span>
+              ) : (
+                <span className="bg-slate-100 text-slate-700 px-1.5 py-0.5 rounded-sm text-[10px] font-bold">
+                  PORTALE
+                </span>
+              )}
+              {!isImported && s.is_live && (
+                <span className="bg-green-100 text-green-800 px-1.5 py-0.5 rounded-sm text-[10px]">API LIVE</span>
+              )}
+              {isResellerOrAdmin && !isImported && (
                 <span className={`px-2 py-0.5 rounded-sm text-[10px] font-bold ${isClientShip ? "bg-blue-100 text-blue-800" : "bg-slate-200 text-slate-800"}`}>
                   {isClientShip ? `Cliente: ${s.user_company_name || "Sub-cliente"}` : "Reseller"}
                 </span>
@@ -245,13 +258,30 @@ export default function ShipmentDetail() {
                   {downloadingPod ? "Download…" : "Scarica POD"}
                 </Button>
               )}
-              <Button onClick={label} className="bg-orange-600 hover:bg-orange-700 rounded-sm h-11">
-                <Printer size={16} className="mr-2" /> Stampa Etichetta
-              </Button>
+              {!isImported && (
+                <Button onClick={label} className="bg-orange-600 hover:bg-orange-700 rounded-sm h-11">
+                  <Printer size={16} className="mr-2" /> Stampa Etichetta
+                </Button>
+              )}
             </>
           )}
         </div>
       </div>
+
+      {/* Avviso informativo se importata */}
+      {isImported && (
+        <div className="bg-indigo-50 border border-indigo-200 rounded-sm p-3.5 text-xs text-indigo-950 flex items-center justify-between flex-wrap gap-2">
+          <span>
+            <b>Spedizione importata da file esterno</b>
+            {s.import_filename ? ` (${s.import_filename})` : ""}. Monitoraggio tracking e POD disponibili; etichetta e ritiro gestiti esternamente.
+          </span>
+          {s.external_reference && (
+            <span className="font-mono font-bold bg-white px-2 py-0.5 rounded-sm border border-indigo-200">
+              Rif: {s.external_reference}
+            </span>
+          )}
+        </div>
+      )}
 
       {/* Banner Rosso Anti-Frode: Spedizione partita nonostante annullamento */}
       {s.cancelled_but_shipped && (
@@ -283,7 +313,7 @@ export default function ShipmentDetail() {
         </div>
       )}
 
-      {hasActivePickup && (
+      {!isImported && hasActivePickup && (
         <div className="bg-green-50 border border-green-200 rounded-sm p-4 flex items-center justify-between gap-4 flex-wrap">
           <div className="flex items-center gap-3">
             <CheckCircle size={22} weight="fill" className="text-green-600 shrink-0" />
@@ -423,10 +453,10 @@ export default function ShipmentDetail() {
           <Kv k="Imballaggio" v={s.parcel_type} />
           <Kv k="Peso tassato" v={`${s.billed_weight} kg`} />
           <Kv k="Zona" v={s.zone} />
-          <Kv k={isResellerOrAdmin && isClientShip ? "Prezzo Cliente" : "Prezzo Totale"} v={`€ ${clientPrice.toFixed(2)}`} />
+          <Kv k={isImported ? "Costo Stimato Import" : (isResellerOrAdmin && isClientShip ? "Prezzo Cliente" : "Prezzo Totale")} v={`€ ${(isImported ? resellerCost : clientPrice).toFixed(2)}`} />
         </div>
 
-        {isResellerOrAdmin && isClientShip && (
+        {isResellerOrAdmin && !isImported && isClientShip && (
           <div className="mt-4 bg-orange-50/60 border border-orange-200 rounded-sm p-4 space-y-2">
             <div className="label-caps text-orange-800">Riepilogo Economico Reseller (Sub-Cliente: {s.user_company_name})</div>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-sm pt-1">
@@ -463,7 +493,7 @@ export default function ShipmentDetail() {
           </div>
         )}
 
-        {isResellerOrAdmin && !isClientShip && s.reseller_base_freight !== undefined && (
+        {isResellerOrAdmin && !isImported && !isClientShip && s.reseller_base_freight !== undefined && (
           <div className="mt-4 bg-slate-50 border border-slate-200 rounded-sm p-3.5 text-xs space-y-1.5">
             <div className="flex flex-wrap gap-x-6 gap-y-1 text-sm">
               <span>Nolo base: <b className="text-slate-900">€ {Number(s.reseller_base_freight).toFixed(2)}</b></span>
