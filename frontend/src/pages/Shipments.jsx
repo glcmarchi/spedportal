@@ -69,7 +69,10 @@ export default function Shipments() {
     }
     if (isResellerOrAdmin && originFilter !== "all") {
       const isClient = s.created_by_role === "user";
-      if (originFilter === "reseller" && isClient) return false;
+      const isImported = s.source_channel === "imported";
+      if (originFilter === "imported" && !isImported) return false;
+      if (originFilter === "portal" && isImported) return false;
+      if (originFilter === "reseller" && (isClient || isImported)) return false;
       if (originFilter === "subclients" && !isClient) return false;
     }
     if (!q) return true;
@@ -151,6 +154,8 @@ export default function Shipments() {
           <div className="flex gap-1.5 flex-wrap">
             {[
               ["all", "Tutte"],
+              ["portal", "Da Portale"],
+              ["imported", "Importate"],
               ["reseller", "Reseller"],
               ["subclients", "Sub-Clienti"],
             ].map(([k, lbl]) => (
@@ -191,6 +196,7 @@ export default function Shipments() {
             <tbody>
               {filtered.map((s, i) => {
                 const isClientShip = s.created_by_role === "user";
+                const isImported = s.source_channel === "imported";
                 const cancelNote = cancelledByText(s);
 
                 return (
@@ -207,7 +213,11 @@ export default function Shipments() {
                     </td>
                     {isResellerOrAdmin && (
                       <td className="px-4 py-2.5 text-xs">
-                        {isClientShip ? (
+                        {isImported ? (
+                          <span className="inline-block bg-indigo-50 text-indigo-800 border border-indigo-200 px-2 py-0.5 rounded-sm font-bold text-[10px] uppercase">
+                            Importata
+                          </span>
+                        ) : isClientShip ? (
                           <span className="inline-block bg-blue-50 text-blue-800 border border-blue-200 px-2 py-0.5 rounded-sm font-semibold">
                             {s.user_company_name || "Sub-cliente"}
                           </span>
@@ -225,7 +235,7 @@ export default function Shipments() {
                     <td className="px-4 py-2.5">
                       <div className="flex flex-col items-start gap-1">
                         <StatusBadge status={s.status} />
-                        {s.requires_manifest_close && !s.manifest_id && s.status !== "cancelled" && (
+                        {!isImported && s.requires_manifest_close && !s.manifest_id && s.status !== "cancelled" && (
                           <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-sm bg-amber-100 text-amber-900">
                             Da chiudere su Manifest
                           </span>
@@ -242,9 +252,11 @@ export default function Shipments() {
                       </div>
                     </td>
                     <td className="px-4 py-2.5">
-                      <button onClick={() => label(s)} title="Etichetta" className="text-slate-500 hover:text-orange-600">
-                        <Printer size={16} />
-                      </button>
+                      {!isImported && s.status !== "cancelled" && (
+                        <button onClick={() => label(s)} title="Etichetta" className="text-slate-500 hover:text-orange-600">
+                          <Printer size={16} />
+                        </button>
+                      )}
                     </td>
                   </tr>
                 );
