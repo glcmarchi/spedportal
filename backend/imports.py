@@ -264,8 +264,20 @@ async def _ensure_import_access(user: dict) -> str:
         rid = res["id"] if res else "default"
     if not rid:
         raise HTTPException(400, "Reseller non associato")
-    feats = user.get("features") or {}
-    if role != "super_admin" and not (feats.get("tracking_control") or feats.get("invoice_reconciliation")):
+    if role == "super_admin":
+        return rid
+
+    # Legge direttamente dal DB i pacchetti e le feature del Reseller
+    res_doc = await db.resellers.find_one({"id": rid}, {"_id": 0, "packages": 1, "features": 1}) or {}
+    pkgs = res_doc.get("packages") or user.get("packages") or {}
+    feats = res_doc.get("features") or user.get("features") or {}
+    allowed = (
+        bool(pkgs.get("track_alert"))
+        or bool(pkgs.get("audit_invoices"))
+        or bool(feats.get("tracking_control"))
+        or bool(feats.get("invoice_reconciliation"))
+    )
+    if not allowed:
         raise HTTPException(403, "Attiva il pacchetto 'Track & Alert' o 'Audit & Fatture' per importare spedizioni")
     return rid
 
