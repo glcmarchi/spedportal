@@ -3,7 +3,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, EmailStr, Field
 from typing import Optional, Dict, Any, List
 from datetime import datetime, timezone
-import os, io, uuid, secrets, base64, logging
+import os, io, uuid, secrets, base64, logging, inspect, asyncio
 import bcrypt
 from motor.motor_asyncio import AsyncIOMotorClient
 
@@ -91,6 +91,65 @@ def _tenant_query(user: dict, extra: Optional[dict] = None) -> dict:
         return q
     q["user_id"] = user["id"]
     return q
+
+
+def _extract_cred_values(entry: Optional[dict]) -> Dict[str, Any]:
+    if not isinstance(entry, dict):
+        return {}
+    vals = dict(entry.get("values") or {})
+    for k in (
+        "customer_code", "password", "departure_depot",
+        "sede", "contract_code",
+        "client_id", "secret_key", "cdc",
+        "site_id", "api_key", "api_secret",
+    ):
+        if entry.get(k) and not vals.get(k):
+            vals[k] = entry[k]
+    if entry.get("primary_code") and not vals.get("customer_code"):
+        vals["customer_code"] = entry["primary_code"]
+    return vals
+
+
+async def _resolve_tracking_carrier_values(
+    reseller_id: Optional[str],
+    carrier_id: str,
+    master_carriers_cache: Optional[Dict[str, Any]] = None,
+    reseller_cache: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """
+    Risolve le credenziali da usare per il tracking/POD:
+    - Se il Reseller ha ship_core attivo, usa policy reseller_only/hybrid e ha credenziali proprie salvate -> usa le sue.
+    - Altrimenti (es. Reseller con solo track_alert, policy admin_only, o senza credenziali proprie) -> usa Master Admin.
+    """
+    if reseller_id:
+        if reseller_cache is not None and reseller_id in reseller_cache:
+            res = reseller_cache[reseller_id]
+        else:
+            res = await db.resellers.find_one(
+                {"id": reseller_id},
+                {"_id": 0, "packages": 1, "features": 1, "carrier_policies": 1, "carrier_credentials": 1},
+            ) or {}
+            if reseller_cache is not None:
+                reseller_cache[reseller_id] = res
+
+        pkgs = res.get("packages") or {}
+        feats = res.get("features") or {}
+        has_ship_core = bool(pkgs.get("ship_core", False) or feats.get("shipment_creation", False))
+        if has_ship_core:
+            pol = (res.get("carrier_policies") or {}).get(carrier_id, "admin_only")
+            own_entry = (res.get("carrier_credentials") or {}).get(carrier_id)
+            if pol in ("reseller_only", "hybrid") and own_entry:
+                own_vals = _extract_cred_values(own_entry)
+                if own_vals:
+                    return own_vals
+
+    if master_carriers_cache is not None:
+        master_carriers = master_carriers_cache
+    else:
+        master_doc = await db.system_settings.find_one({"id": "master_carriers"}, {"_id": 0}) or {}
+        master_carriers = master_doc.get("carriers") or {}
+
+    return _extract_cred_values(master_carriers.get(carrier_id))
 
 
 async def _ensure_public_track_token(shipment: dict) -> str:
@@ -217,7 +276,6 @@ class OccasionalRegisterInput(BaseModel):
     phone: Optional[str] = ""
 
 
-# Import lazy di get_current_user per evitare import circolari
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 import jwt as pyjwt
 
@@ -426,29 +484,45 @@ async def get_carrier_instructions_text(aid: str, user: dict = Depends(_get_user
 async def sync_active_shipments(user: dict = Depends(_get_user)):
     await _require_control_tower_user(user)
     demo_mode = os.environ.get("DEMO_MODE", "false").strip().lower() in ("1", "true", "yes")
+    if demo_mode:
+        return {"ok": True, "synced": 0, "new_alerts": 0, "note": "DEMO_MODE attivo"}
+
     q = _tenant_query(user, {"status": {"$nin": list(TERMINAL_STATUSES)}})
     ships = await db.shipments.find(q, {"_id": 0, "label_pdf_base64": 0, "customs_docs_files": 0}).to_list(200)
 
-    synced = 0
-    new_alerts = 0
-    for s in ships:
+    master_doc = await db.system_settings.find_one({"id": "master_carriers"}, {"_id": 0}) or {}
+    master_carriers = master_doc.get("carriers") or {}
+    reseller_cache: Dict[str, Dict[str, Any]] = {}
+    prefs_cache: Dict[str, Dict[str, Any]] = {}
+    sem = asyncio.Semaphore(10)
+
+    async def _sync_one(s: dict) -> Dict[str, int]:
         cid = s.get("carrier_id", "")
         tn = (s.get("tracking_number") or "").strip()
         if not cid or not tn:
-            continue
+            return {"synced": 0, "new_alerts": 0}
         provider = get_provider(cid)
-        if demo_mode or not provider or not provider.is_configured():
-            continue
+        if not provider or not provider.is_configured():
+            return {"synced": 0, "new_alerts": 0}
 
-        try:
-            live = await provider.track_shipment(tn)
-        except Exception as e:
-            logger.warning("Control tower sync error (%s): %s", tn, e)
-            continue
+        cvals = await _resolve_tracking_carrier_values(
+            s.get("reseller_id"), cid, master_carriers, reseller_cache
+        )
+        sig = inspect.signature(provider.track_shipment)
+
+        async with sem:
+            try:
+                if "carrier_values" in sig.parameters:
+                    live = await provider.track_shipment(tn, carrier_values=cvals)
+                else:
+                    live = await provider.track_shipment(tn)
+            except Exception as e:
+                logger.warning("Control tower sync error (%s/%s): %s", cid, tn, e)
+                return {"synced": 0, "new_alerts": 0}
 
         if not live:
-            continue
-        synced += 1
+            return {"synced": 0, "new_alerts": 0}
+
         new_status = (live.get("status") or s.get("status") or "in_transit").lower()
         updates: Dict[str, Any] = {"status": new_status, "tracking_last_sync": _now_iso()}
         if live.get("events"):
@@ -461,6 +535,7 @@ async def sync_active_shipments(user: dict = Depends(_get_user)):
             updates["signed_by"] = live["signed_by"]
         await db.shipments.update_one({"id": s["id"]}, {"$set": updates})
 
+        created_alert = 0
         if new_status in EXCEPTION_STATUSES:
             existing = await db.ct_alerts.find_one({"shipment_id": s["id"], "ticket_status": {"$ne": "resolved"}})
             if not existing:
@@ -484,14 +559,17 @@ async def sync_active_shipments(user: dict = Depends(_get_user)):
                     "updated_at": _now_iso(),
                 }
                 await db.ct_alerts.insert_one(alert_doc)
-                new_alerts += 1
+                created_alert = 1
 
-                # Notifiche automatiche secondo preferenze Reseller
-                prefs = await _get_reseller_ct_prefs(s.get("reseller_id"))
+                rid = s.get("reseller_id")
+                if rid not in prefs_cache:
+                    prefs_cache[rid] = await _get_reseller_ct_prefs(rid)
+                prefs = prefs_cache[rid]
                 rule = prefs["rules"].get("in_customs" if new_status == "in_customs" else "exception", "reseller_only")
-                if rule in ("reseller_only", "both") and s.get("reseller_id"):
+
+                if rule in ("reseller_only", "both") and rid:
                     try:
-                        res_to = await get_reseller_notification_email(s["reseller_id"])
+                        res_to = await get_reseller_notification_email(rid)
                         if res_to:
                             await send_email(
                                 to=res_to,
@@ -516,7 +594,12 @@ async def sync_active_shipments(user: dict = Depends(_get_user)):
                     except Exception:
                         pass
 
-    return {"ok": True, "synced": synced, "new_alerts": new_alerts}
+        return {"synced": 1, "new_alerts": created_alert}
+
+    results = await asyncio.gather(*(_sync_one(s) for s in ships))
+    synced = sum(r["synced"] for r in results)
+    new_alerts = sum(r["new_alerts"] for r in results)
+    return {"ok": True, "synced": synced, "new_alerts": new_alerts, "checked": len(ships)}
 
 
 @control_tower_router.get("/shipments/{sid}/pod")
@@ -528,11 +611,18 @@ async def download_shipment_pod(sid: str, user: dict = Depends(_get_user)):
     if s.get("status") != "delivered":
         raise HTTPException(400, "La prova di consegna (POD) è disponibile solo per spedizioni consegnate")
 
-    provider = get_provider(s.get("carrier_id", ""))
+    cid = s.get("carrier_id", "")
+    provider = get_provider(cid)
     if not provider or not hasattr(provider, "get_pod"):
         raise HTTPException(501, f"Download POD automatico non ancora supportato per {s.get('carrier_name', 'questo corriere')}")
 
-    pod_res = await provider.get_pod(s.get("tracking_number", ""))
+    cvals = await _resolve_tracking_carrier_values(s.get("reseller_id"), cid)
+    sig = inspect.signature(provider.get_pod)
+    if "carrier_values" in sig.parameters:
+        pod_res = await provider.get_pod(s.get("tracking_number", ""), carrier_values=cvals)
+    else:
+        pod_res = await provider.get_pod(s.get("tracking_number", ""))
+
     if not pod_res or not pod_res.get("pdf_base64"):
         raise HTTPException(404, "POD non ancora disponibile dal corriere")
 
@@ -628,7 +718,6 @@ async def public_submit_instructions(token: str, inp: RecipientInstructionsInput
             "updated_at": _now_iso(),
         })
 
-    # Notifica subito il Reseller che sono arrivate le istruzioni
     if ship.get("reseller_id"):
         try:
             res_to = await get_reseller_notification_email(ship["reseller_id"])
