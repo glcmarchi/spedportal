@@ -475,7 +475,6 @@ def calculate_gls_cost_from_rate_card(
             "amount": round(card["remote_area_fixed"], 2),
         })
 
-    # Fuori Misura / Collo Pesante (lato > 120 cm o collo > 35 kg)
     is_oversize = any(
         float(p.get("weight", 0)) > 35.0
         or max(float(p.get("length", 0)), float(p.get("width", 0)), float(p.get("height", 0))) > 120.0
@@ -593,6 +592,41 @@ def _extract_soap_inner_xml(soap_text: str, result_tag_suffix: str) -> Optional[
                     return ET.fromstring(txt)
                 return ET.fromstring(f"<Root>{_xml_escape(txt)}</Root>")
     return None
+
+
+def _normalize_gls_ts(data_str: str, ora_str: str) -> str:
+    d = (data_str or "").strip().replace("-", "/").replace(".", "/")
+    t = (ora_str or "").strip().replace(".", ":")
+    m4 = re.match(r"^(\d{2})/(\d{2})/(\d{4})$", d)
+    m2 = re.match(r"^(\d{2})/(\d{2})/(\d{2})$", d)
+    if m4:
+        d_iso = f"{m4.group(3)}-{m4.group(2)}-{m4.group(1)}"
+    elif m2:
+        d_iso = f"20{m2.group(3)}-{m2.group(2)}-{m2.group(1)}"
+    else:
+        d_iso = d
+    return f"{d_iso} {t}".strip()
+
+
+def _classify_gls_status(events: List[Dict[str, Any]]) -> str:
+    for ev in events:
+        low = (ev.get("label") or "").lower()
+        if ("consegnat" in low or "delivered" in low) and not any(
+            neg in low for neg in ("mancata consegna", "non consegnat", "tentativo", "in consegna")
+        ):
+            return "delivered"
+
+    if not events:
+        return "in_transit"
+
+    latest = (events[0].get("label") or "").lower()
+    if any(k in latest for k in ("giacenza", "mancata consegna", "non consegnat", "assente", "indirizzo", "rifiutat", "anomalia")):
+        return "exception"
+    if "in consegna" in latest:
+        return "out_for_delivery"
+    if any(k in latest for k in ("dogana", "customs")):
+        return "in_customs"
+    return "in_transit"
 
 
 def is_gls_configured() -> bool:
@@ -1176,59 +1210,98 @@ class GLSProvider(CarrierProvider):
         tracking_number: str,
         carrier_values: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
-        creds = carrier_values or {}
-        sede = (creds.get("sede") or "").strip().upper()
-        codice_cliente = (creds.get("customer_code") or "").strip()
-        password = (creds.get("password") or "").strip()
-        if not (sede and codice_cliente and password and tracking_number):
+        raw_tn = str(tracking_number or "").strip().upper()
+        if not raw_tn:
             return None
 
-        clean_num = re.sub(r"^[A-Z]{2}", "", str(tracking_number).strip().upper())
+        creds = carrier_values or {}
+        cfg_sede = (creds.get("sede") or "").strip().upper()
+        codice_cliente = (creds.get("customer_code") or "").strip()
+        password = (creds.get("password") or "").strip()
+
+        # Estrae dinamicamente la sigla filiale di partenza (es. 2 lettere iniziali) se presente nel tracking
+        m = re.match(r"^([A-Z]{2})(\d+)$", raw_tn)
+        if m:
+            detected_sede, clean_num = m.group(1), m.group(2)
+        else:
+            detected_sede, clean_num = "", re.sub(r"[^0-9A-Z]", "", raw_tn)
+
+        if not clean_num:
+            return None
+
+        # Costruisce i tentativi di interrogazione (prima sede rilevata dal tracking, poi fallback senza CodCli per importati)
+        attempts: List[Dict[str, str]] = []
+        primary_sede = detected_sede or cfg_sede
+        if primary_sede:
+            if codice_cliente and password:
+                attempts.append({
+                    "locpartenza": primary_sede,
+                    "NumSped": clean_num,
+                    "CodCli": codice_cliente,
+                    "Password": password,
+                })
+            attempts.append({
+                "locpartenza": primary_sede,
+                "NumSped": clean_num,
+            })
+        if cfg_sede and cfg_sede != primary_sede:
+            if codice_cliente and password:
+                attempts.append({
+                    "locpartenza": cfg_sede,
+                    "NumSped": clean_num,
+                    "CodCli": codice_cliente,
+                    "Password": password,
+                })
+            attempts.append({
+                "locpartenza": cfg_sede,
+                "NumSped": clean_num,
+            })
+
+        if not attempts:
+            return None
+
         try:
             async with httpx.AsyncClient(timeout=15.0) as client:
-                resp = await client.get(
-                    GLS_TRACKING_URL,
-                    params={
-                        "locpartenza": sede,
-                        "NumSped": clean_num,
-                        "CodCli": codice_cliente,
-                        "Password": password,
-                    },
-                )
-                if resp.status_code != 200 or not resp.text.strip().startswith("<"):
-                    return None
-                root = ET.fromstring(resp.text)
-                events = []
-                latest_status = "in_transit"
-                for ev in root.findall(".//TRACKING"):
-                    data_str = (ev.findtext("Data") or "").strip()
-                    ora_str = (ev.findtext("Ora") or "").strip()
-                    luogo = (ev.findtext("Luogo") or "").strip()
-                    stato = (ev.findtext("Stato") or "").strip()
-                    if not stato:
+                for params in attempts:
+                    resp = await client.get(GLS_TRACKING_URL, params=params)
+                    body = (resp.text or "").strip()
+                    if resp.status_code != 200 or not body.startswith("<"):
                         continue
-                    s_low = stato.lower()
-                    if "consegnat" in s_low:
-                        latest_status = "delivered"
-                    elif "in consegna" in s_low:
-                        latest_status = "out_for_delivery"
-                    elif "giacenza" in s_low or "mancata consegna" in s_low or "assente" in s_low:
-                        latest_status = "exception"
-                    events.append({
-                        "ts": f"{data_str} {ora_str}".strip(),
-                        "code": "gls_event",
-                        "label": stato,
-                        "location": luogo,
-                    })
-                if not events:
-                    return None
-                return {
-                    "status": latest_status,
-                    "events": events,
-                }
+                    try:
+                        root = ET.fromstring(body)
+                    except Exception:
+                        continue
+
+                    events: List[Dict[str, Any]] = []
+                    for ev in root.iter():
+                        if ev.tag.split("}")[-1].upper() != "TRACKING":
+                            continue
+                        children = {c.tag.split("}")[-1].lower(): (c.text or "").strip() for c in ev}
+                        data_str = children.get("data") or children.get("dataevento") or ""
+                        ora_str = children.get("ora") or children.get("oraevento") or ""
+                        luogo = children.get("luogo") or children.get("luogoevento") or ""
+                        stato = children.get("stato") or children.get("descrizione") or children.get("descrizioneevento") or ""
+                        note = children.get("note") or ""
+                        if not stato:
+                            continue
+                        label = f"{stato} ({note})" if note and note.lower() not in stato.lower() else stato
+                        events.append({
+                            "ts": _normalize_gls_ts(data_str, ora_str),
+                            "code": "gls_event",
+                            "label": label,
+                            "location": luogo,
+                        })
+
+                    if events:
+                        events.sort(key=lambda x: x.get("ts") or "", reverse=True)
+                        return {
+                            "status": _classify_gls_status(events),
+                            "events": events,
+                        }
         except Exception as e:
-            logger.warning("GLS Tracking fallback: %s", e)
+            logger.warning("GLS Tracking warning (%s): %s", raw_tn, e)
             return None
+        return None
 
     async def validate_address(
         self,
