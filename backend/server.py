@@ -1987,14 +1987,33 @@ def _tracking_number(carrier_id: str) -> str:
     return f"{carrier_id.upper()}{''.join(random.choices(string.digits, k=10))}"
 
 
+def _extract_carrier_vals(entry: Optional[dict]) -> Dict[str, Any]:
+    if not isinstance(entry, dict):
+        return {}
+    vals = dict(entry.get("values") or {})
+    for k in (
+        "customer_code", "password", "departure_depot",
+        "sede", "contract_code",
+        "client_id", "secret_key", "cdc",
+        "site_id", "api_key", "api_secret",
+    ):
+        if entry.get(k) and not vals.get(k):
+            vals[k] = entry[k]
+    if entry.get("primary_code") and not vals.get("customer_code"):
+        vals["customer_code"] = entry["primary_code"]
+    return vals
+
+
 async def _get_shipment_carrier_values(shipment: dict) -> Dict[str, Any]:
     cid = shipment.get("carrier_id", "")
     owner = shipment.get("contract_owner", "admin" if shipment.get("on_master_codes", True) else "reseller")
     if owner == "reseller" and shipment.get("reseller_id"):
         res = await db.resellers.find_one({"id": shipment["reseller_id"]}, {"_id": 0, "carrier_credentials": 1})
-        return (((res or {}).get("carrier_credentials") or {}).get(cid) or {}).get("values") or {}
+        own_vals = _extract_carrier_vals(((res or {}).get("carrier_credentials") or {}).get(cid))
+        if own_vals:
+            return own_vals
     master_doc = await db.system_settings.find_one({"id": "master_carriers"}, {"_id": 0})
-    return (((master_doc or {}).get("carriers") or {}).get(cid) or {}).get("values") or {}
+    return _extract_carrier_vals(((master_doc or {}).get("carriers") or {}).get(cid))
 
 
 async def _issue_single_shipment_invoice(shipment: dict) -> dict:
@@ -2612,8 +2631,11 @@ def _sanitize_shipment_for_role(s: dict, role: str) -> dict:
     return s
 
 
-async def _sync_live_tracking(s: dict) -> dict:
-    if s.get("status") in ("delivered", "cancelled", "awaiting_payment", "dispatch_failed", "paid_dispatch_pending", "failed"):
+async def _sync_live_tracking(s: dict, force: bool = False) -> dict:
+    skip_statuses = ("cancelled", "awaiting_payment", "dispatch_failed", "paid_dispatch_pending", "failed")
+    if not force:
+        skip_statuses = skip_statuses + ("delivered",)
+    if s.get("status") in skip_statuses:
         return s
 
     provider = get_provider(s.get("carrier_id", ""))
@@ -2701,7 +2723,7 @@ async def refresh_shipment_tracking(sid: str, user=Depends(require_approved)):
     s = await db.shipments.find_one(q, proj)
     if not s:
         raise HTTPException(404, "Spedizione non trovata")
-    s = await _sync_live_tracking(s)
+    s = await _sync_live_tracking(s, force=True)
     return _sanitize_shipment_for_role(s, user.get("role", "user"))
 
 
