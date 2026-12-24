@@ -277,7 +277,7 @@ def _brt_auth_block(account_number: str, carrier_values: Optional[Dict[str, Any]
 
 def _brt_error_info(data: Any, status_code: int) -> Tuple[Optional[int], str]:
     if isinstance(data, dict):
-        for wrap_key in ("createResponse", "confirmResponse", "deleteResponse", "ttParcelIdResponse", "executionMessage"):
+        for wrap_key in ("createResponse", "confirmResponse", "deleteResponse", "ttParcelIdResponse", "ttShipmentIdResponse", "executionMessage"):
             sub = data.get(wrap_key) if wrap_key != "executionMessage" else data
             if isinstance(sub, dict):
                 exec_msg = sub.get("executionMessage") if wrap_key != "executionMessage" else sub
@@ -294,6 +294,64 @@ def _brt_error_info(data: Any, status_code: int) -> Tuple[Optional[int], str]:
         if data.get("message"):
             return None, str(data["message"])
     return None, f"Errore API BRT (HTTP {status_code})"
+
+
+def _normalize_brt_event_ts(ev_date: str, ev_time: str) -> str:
+    d = (ev_date or "").strip().replace("/", ".").replace("-", ".")
+    t = (ev_time or "").strip().replace(".", ":")
+    m = re.match(r"^(\d{2})\.(\d{2})\.(\d{4})$", d)
+    if m:
+        d_iso = f"{m.group(3)}-{m.group(2)}-{m.group(1)}"
+    else:
+        m2 = re.match(r"^(\d{4})\.(\d{2})\.(\d{2})$", d)
+        d_iso = f"{m2.group(1)}-{m2.group(2)}-{m2.group(3)}" if m2 else d
+    return f"{d_iso} {t}".strip()
+
+
+def _extract_brt_events_list(tt: Dict[str, Any]) -> List[Dict[str, Any]]:
+    raw = tt.get("lista_eventi")
+    if not raw and isinstance(tt.get("bolla"), dict):
+        raw = tt["bolla"].get("lista_eventi")
+    items: List[Dict[str, Any]] = []
+    if isinstance(raw, list):
+        for entry in raw:
+            if isinstance(entry, dict):
+                ev = entry.get("evento") if isinstance(entry.get("evento"), dict) else entry
+                if isinstance(ev, dict):
+                    items.append(ev)
+    elif isinstance(raw, dict):
+        ev = raw.get("evento")
+        if isinstance(ev, list):
+            items = [x for x in ev if isinstance(x, dict)]
+        elif isinstance(ev, dict):
+            items = [ev]
+    return items
+
+
+def _classify_brt_status(events: List[Dict[str, Any]], dati_consegna: Dict[str, Any]) -> str:
+    if (dati_consegna.get("data_consegna_merce") or "").strip():
+        return "delivered"
+
+    for ev in events:
+        low = (ev.get("label") or "").lower()
+        if ("consegnat" in low or "delivered" in low) and not any(
+            neg in low for neg in ("mancata consegna", "non consegnat", "tentativo", "in consegna")
+        ):
+            return "delivered"
+
+    if not events:
+        return "in_transit"
+
+    latest = (events[0].get("label") or "").lower()
+    if any(k in latest for k in ("giacenza", "mancata consegna", "non consegnat", "assente", "indirizzo", "rifiutat", "blocc", "anomalia")):
+        return "exception"
+    if any(k in latest for k in ("dogana", "customs")):
+        return "in_customs"
+    if "in consegna" in latest or "out for delivery" in latest:
+        return "out_for_delivery"
+    if any(k in latest for k in ("dati trasmessi", "etichetta")) and len(events) == 1:
+        return "created"
+    return "in_transit"
 
 
 async def _geocode_for_pudo_fallback(address: Dict[str, Any]) -> Tuple[float, float]:
@@ -784,64 +842,125 @@ class BRTProvider(CarrierProvider):
         carrier_values: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
         user_id, password, _ = _brt_auth_block("", carrier_values)
-        if not (user_id and password and tracking_number):
+        raw_tn = (tracking_number or "").strip()
+        if not (user_id and password and raw_tn):
             return None
+
+        digits = re.sub(r"\D", "", raw_tn)
+        endpoints: List[str] = []
+        if len(digits) == 12:
+            # Numero spedizione BRT (12 cifre)
+            endpoints.append(f"{BRT_BASE_URL}/tracking/shipmentID/{digits}")
+            endpoints.append(f"{BRT_BASE_URL}/tracking/parcelID/{digits}")
+        elif len(digits) == 18:
+            # Segnacollo / parcelID BRT (18 cifre)
+            endpoints.append(f"{BRT_BASE_URL}/tracking/parcelID/{digits}")
+        else:
+            # BRTCode o altro identificativo
+            endpoints.append(f"{BRT_BASE_URL}/tracking/parcelID/{raw_tn}")
+            if digits and len(digits) == 12:
+                endpoints.append(f"{BRT_BASE_URL}/tracking/shipmentID/{digits}")
+
+        headers = {
+            "userID": user_id,
+            "password": password,
+            "Accept": "application/json",
+        }
 
         try:
             async with httpx.AsyncClient(timeout=15.0) as client:
-                resp = await client.get(
-                    f"{BRT_BASE_URL}/tracking/parcelID/{tracking_number.strip()}",
-                    headers={
-                        "userID": user_id,
-                        "password": password,
-                        "Accept": "application/json",
-                    },
-                )
-                if resp.status_code != 200:
-                    return None
-                data = resp.json()
-                tt = data.get("ttParcelIdResponse") or {}
-                bolla = tt.get("bolla") or {}
-                lista_eventi = (tt.get("lista_eventi") or {}).get("evento") or []
-                if isinstance(lista_eventi, dict):
-                    lista_eventi = [lista_eventi]
+                for url in endpoints:
+                    resp = await client.get(url, headers=headers)
+                    if resp.status_code != 200:
+                        logger.info("BRT tracking HTTP %s (%s)", resp.status_code, url)
+                        continue
+                    try:
+                        data = resp.json()
+                    except Exception:
+                        continue
 
-                mapped_status = "created"
-                events = []
-                for ev in lista_eventi:
-                    ev_date = (ev.get("data") or "").strip()
-                    ev_time = (ev.get("ora") or "").strip()
-                    ev_desc = (ev.get("descrizione") or "").strip()
-                    ev_fil = (ev.get("filiale") or "").strip()
-                    ev_id = (ev.get("id") or "BRT").strip()
+                    tt = data.get("ttParcelIdResponse") or data.get("ttShipmentIdResponse") or data
+                    if not isinstance(tt, dict):
+                        continue
 
-                    low = ev_desc.lower()
-                    if "consegnata" in low or "delivered" in low:
-                        mapped_status = "delivered"
-                    elif "in consegna" in low:
-                        mapped_status = "out_for_delivery"
-                    elif "giacenza" in low or "mancata consegna" in low:
-                        mapped_status = "exception"
-                    elif ("partita" in low or "transito" in low or "ritirata" in low) and mapped_status == "created":
-                        mapped_status = "in_transit"
+                    exec_msg = tt.get("executionMessage") or {}
+                    exec_code = exec_msg.get("code")
+                    esito = tt.get("esito")
+                    try:
+                        code_int = int(exec_code) if exec_code is not None else 0
+                    except Exception:
+                        code_int = 0
+                    try:
+                        esito_int = int(esito) if esito is not None else 0
+                    except Exception:
+                        esito_int = 0
 
-                    events.append({
-                        "ts": f"{ev_date} {ev_time}".strip(),
-                        "code": ev_id,
-                        "label": ev_desc or ev_id,
-                        "location": ev_fil,
-                    })
+                    raw_events = _extract_brt_events_list(tt)
+                    bolla = tt.get("bolla") or {}
+                    dati_consegna = bolla.get("dati_consegna") or bolla.get("consegna") or {}
+                    dati_sped = bolla.get("dati_spedizione") or {}
 
-                cons = bolla.get("consegna") or {}
-                signed_by = (cons.get("firma") or "").strip()
-                return {
-                    "status": mapped_status,
-                    "events": events,
-                    "signed_by": signed_by or None,
-                }
+                    if (code_int < 0 or esito_int != 0) and not raw_events:
+                        logger.info(
+                            "BRT tracking %s non trovato/negato: esito=%s code=%s desc=%s",
+                            raw_tn,
+                            esito,
+                            exec_code,
+                            exec_msg.get("codeDesc") or exec_msg.get("message") or "",
+                        )
+                        continue
+
+                    events: List[Dict[str, Any]] = []
+                    for ev in raw_events:
+                        ev_date = (ev.get("data") or "").strip()
+                        ev_time = (ev.get("ora") or "").strip()
+                        ev_desc = (ev.get("descrizione") or "").strip()
+                        ev_fil = (ev.get("filiale") or "").strip()
+                        ev_id = str(ev.get("id") or "BRT").strip()
+                        if not ev_desc and not ev_date:
+                            continue
+                        events.append({
+                            "ts": _normalize_brt_event_ts(ev_date, ev_time),
+                            "code": ev_id,
+                            "label": ev_desc or ev_id,
+                            "location": ev_fil,
+                        })
+
+                    # Fallback se la bolla contiene uno stato testuale ma lista_eventi è vuota
+                    if not events:
+                        st1 = (dati_sped.get("descrizione_stato_sped_parte1") or dati_sped.get("stato_sped_parte1") or "").strip()
+                        st2 = (dati_sped.get("descrizione_stato_sped_parte2") or dati_sped.get("stato_sped_parte2") or "").strip()
+                        st_txt = " · ".join(x for x in (st1, st2) if x)
+                        if st_txt:
+                            events.append({
+                                "ts": _normalize_brt_event_ts(dati_sped.get("data_spedizione") or "", ""),
+                                "code": "BRT_STATUS",
+                                "label": st_txt,
+                                "location": (dati_sped.get("filiale_arrivo") or "").strip(),
+                            })
+
+                    if not events:
+                        continue
+
+                    # Ordina dal più recente al più vecchio
+                    events.sort(key=lambda x: x.get("ts") or "", reverse=True)
+                    mapped_status = _classify_brt_status(events, dati_consegna)
+                    signed_by = (dati_consegna.get("firmatario") or dati_consegna.get("firma") or "").strip()
+                    actual_deliv = _normalize_brt_event_ts(
+                        dati_consegna.get("data_consegna_merce") or "",
+                        dati_consegna.get("ora_consegna_merce") or "",
+                    )
+
+                    return {
+                        "status": mapped_status,
+                        "events": events,
+                        "signed_by": signed_by or None,
+                        "actual_delivery": actual_deliv or None,
+                    }
         except Exception as e:
-            logger.warning("BRT tracking warning: %s", e)
+            logger.warning("BRT tracking warning (%s): %s", raw_tn, e)
             return None
+        return None
 
     async def search_locations(
         self,
