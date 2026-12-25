@@ -1,10 +1,12 @@
 from fastapi import APIRouter, HTTPException, Depends
 from fastapi.responses import StreamingResponse
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel, EmailStr, Field
 from typing import Optional, Dict, Any, List
-from datetime import datetime, timezone
-import os, io, uuid, secrets, base64, logging, inspect, asyncio
+from datetime import datetime, timezone, timedelta
+import os, io, re, uuid, secrets, base64, logging, inspect, asyncio
 import bcrypt
+import jwt as pyjwt
 from motor.motor_asyncio import AsyncIOMotorClient
 
 from carriers.base import get_provider
@@ -18,8 +20,10 @@ mongo_url = os.environ.get("MONGO_URL", "mongodb://localhost:27017")
 _client = AsyncIOMotorClient(mongo_url)
 db = _client[os.environ.get("DB_NAME", "spedportal")]
 
-EXCEPTION_STATUSES = {"exception", "giacenza", "in_customs", "failed_attempt", "address_error"}
+EXCEPTION_STATUSES = {"exception", "giacenza", "in_storage", "in_customs", "failed_attempt", "address_error"}
 TERMINAL_STATUSES = {"delivered", "cancelled", "failed", "dispatch_failed", "awaiting_payment"}
+ACTIVE_TRANSIT_STATUSES = {"created", "in_transit", "out_for_delivery"}
+STALL_HOURS_THRESHOLD = 48
 
 DEFAULT_NOTIFICATION_RULES = {
     "exception": "both",       # reseller_only | recipient_only | both | none
@@ -34,8 +38,10 @@ STATUS_LABELS_IT = {
     "in_transit": "In transito",
     "out_for_delivery": "In consegna oggi",
     "in_customs": "In dogana / Verifica doganale",
+    "delay": "In ritardo / Ferma da oltre 48h",
     "exception": "Anomalia di consegna / Giacenza",
     "giacenza": "In giacenza presso la filiale",
+    "in_storage": "In giacenza presso la filiale",
     "failed_attempt": "Tentativo di consegna non riuscito",
     "address_error": "Indirizzo incompleto o errato",
     "delivered": "Consegnata",
@@ -53,6 +59,54 @@ def _new_id() -> str:
 
 def _hash_pw(pw: str) -> str:
     return bcrypt.hashpw(pw.encode(), bcrypt.gensalt()).decode()
+
+
+def _parse_ts_utc(raw: Optional[str]) -> Optional[datetime]:
+    s = (raw or "").strip()
+    if not s:
+        return None
+    try:
+        iso = s.replace("Z", "+00:00")
+        if re.match(r"^\d{4}-\d{2}-\d{2}$", iso):
+            return datetime.strptime(iso, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        if re.match(r"^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(:\d{2})?$", iso):
+            fmt = "%Y-%m-%d %H:%M:%S" if len(iso) >= 19 else "%Y-%m-%d %H:%M"
+            return datetime.strptime(iso[:19], fmt).replace(tzinfo=timezone.utc)
+        dt = datetime.fromisoformat(iso)
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+def _is_shipment_stalled(
+    status: str,
+    events: List[Dict[str, Any]],
+    created_at: Optional[str],
+    estimated_delivery: Optional[str],
+) -> bool:
+    if status not in ACTIVE_TRANSIT_STATUSES:
+        return False
+    now = datetime.now(timezone.utc)
+
+    # 1) Superata la data stimata di consegna
+    if estimated_delivery:
+        est_dt = _parse_ts_utc(str(estimated_delivery)[:10])
+        if est_dt and now > (est_dt + timedelta(hours=24)):
+            return True
+
+    # 2) Nessun nuovo evento reale da oltre 48 ore
+    ref_dt = None
+    for ev in (events or []):
+        if ev.get("code") == "imported":
+            continue
+        parsed = _parse_ts_utc(ev.get("ts"))
+        if parsed and (ref_dt is None or parsed > ref_dt):
+            ref_dt = parsed
+    if ref_dt is None:
+        ref_dt = _parse_ts_utc(created_at)
+    if ref_dt and (now - ref_dt) > timedelta(hours=STALL_HOURS_THRESHOLD):
+        return True
+    return False
 
 
 def _has_track_alert(user: dict) -> bool:
@@ -276,9 +330,6 @@ class OccasionalRegisterInput(BaseModel):
     phone: Optional[str] = ""
 
 
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-import jwt as pyjwt
-
 _sec = HTTPBearer(auto_error=False)
 
 
@@ -333,34 +384,63 @@ async def update_ct_preferences(inp: ControlTowerPrefsInput, user: dict = Depend
 @control_tower_router.get("/summary")
 async def ct_summary(user: dict = Depends(_get_user)):
     await _require_control_tower_user(user)
-    q_ship = _tenant_query(user, {"status": {"$nin": ["awaiting_payment", "failed", "cancelled"]}})
+    q_ship = _tenant_query(user, {"status": {"$nin": ["awaiting_payment", "failed", "cancelled", "dispatch_failed"]}})
     ships = await db.shipments.find(
         q_ship,
-        {"_id": 0, "id": 1, "status": 1, "actual_delivery": 1, "tracking_last_sync": 1, "created_at": 1},
-    ).to_list(2000)
+        {"_id": 0, "id": 1, "status": 1, "tracking_last_sync": 1, "estimated_delivery": 1, "tracking_events": 1},
+    ).to_list(3000)
 
-    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    in_transit = sum(1 for s in ships if s.get("status") in ("in_transit", "out_for_delivery", "created"))
-    delivered_today = sum(
-        1 for s in ships
-        if s.get("status") == "delivered" and ((s.get("actual_delivery") or s.get("tracking_last_sync") or "")[:10] == today)
-    )
+    active_monitored = sum(1 for s in ships if s.get("status") in ACTIVE_TRANSIT_STATUSES)
+    ship_meta = {s["id"]: s for s in ships}
+
+    sync_times = [s.get("tracking_last_sync") for s in ships if s.get("tracking_last_sync")]
+    last_sync_at = max(sync_times) if sync_times else None
+    if user.get("reseller_id"):
+        res_sync = await db.resellers.find_one(
+            {"id": user["reseller_id"]}, {"_id": 0, "control_tower_last_sync_at": 1}
+        )
+        res_ts = (res_sync or {}).get("control_tower_last_sync_at")
+        if res_ts and (not last_sync_at or res_ts > last_sync_at):
+            last_sync_at = res_ts
 
     q_alert = _tenant_query(user, {"ticket_status": {"$ne": "resolved"}})
     alerts = await db.ct_alerts.find(q_alert, {"_id": 0}).sort("updated_at", -1).to_list(500)
 
-    open_count = sum(1 for a in alerts if a.get("ticket_status") in ("open", "in_progress"))
+    for a in alerts:
+        sm = ship_meta.get(a.get("shipment_id"))
+        if sm:
+            a["estimated_delivery"] = sm.get("estimated_delivery")
+            evs = sm.get("tracking_events") or []
+            if evs:
+                a["last_event_label"] = evs[0].get("label", "")
+                a["last_event_ts"] = evs[0].get("ts", "")
+
+    open_states = ("open", "in_progress")
+    open_exceptions = sum(
+        1 for a in alerts
+        if a.get("ticket_status") in open_states and a.get("status") not in ("in_customs", "delay")
+    )
+    in_customs_count = sum(
+        1 for a in alerts
+        if a.get("ticket_status") in open_states and a.get("status") == "in_customs"
+    )
+    delayed_count = sum(
+        1 for a in alerts
+        if a.get("ticket_status") in open_states and a.get("status") == "delay"
+    )
     waiting_count = sum(1 for a in alerts if a.get("ticket_status") == "waiting_recipient")
     received_count = sum(1 for a in alerts if a.get("ticket_status") == "instructions_received")
 
     return {
+        "last_sync_at": last_sync_at,
         "kpis": {
-            "open_exceptions": open_count,
+            "open_exceptions": open_exceptions,
+            "in_customs": in_customs_count,
+            "delayed": delayed_count,
             "waiting_recipient": waiting_count,
             "instructions_received": received_count,
-            "in_transit": in_transit,
-            "delivered_today": delivered_today,
-            "badge_count": open_count + received_count,
+            "active_monitored": active_monitored,
+            "badge_count": open_exceptions + in_customs_count + delayed_count + received_count,
         },
         "alerts": alerts,
     }
@@ -480,15 +560,98 @@ async def get_carrier_instructions_text(aid: str, user: dict = Depends(_get_user
     return {"text": "\n".join(lines)}
 
 
+async def _create_alert_and_notify(
+    *,
+    ship: dict,
+    alert_status: str,
+    prefs_cache: Dict[str, Dict[str, Any]],
+) -> int:
+    existing = await db.ct_alerts.find_one({"shipment_id": ship["id"], "ticket_status": {"$ne": "resolved"}})
+    if existing:
+        # Aggiorna il tipo anomalia se cambia (es. da delay a exception)
+        if existing.get("status") != alert_status:
+            await db.ct_alerts.update_one(
+                {"id": existing["id"]},
+                {"$set": {
+                    "status": alert_status,
+                    "status_label": STATUS_LABELS_IT.get(alert_status, alert_status),
+                    "updated_at": _now_iso(),
+                }},
+            )
+        return 0
+
+    token = await _ensure_public_track_token(ship)
+    tn = ship.get("tracking_number", "")
+    cid = ship.get("carrier_id", "")
+    cname = ship.get("carrier_name", cid)
+    rec = ship.get("recipient") or {}
+
+    alert_doc = {
+        "id": _new_id(),
+        "shipment_id": ship["id"],
+        "reseller_id": ship.get("reseller_id"),
+        "user_id": ship.get("user_id"),
+        "tracking_number": tn,
+        "carrier_id": cid,
+        "carrier_name": cname,
+        "recipient_name": rec.get("company_name") or "",
+        "recipient_email": rec.get("email") or "",
+        "status": alert_status,
+        "status_label": STATUS_LABELS_IT.get(alert_status, alert_status),
+        "ticket_status": "open",
+        "internal_note": "",
+        "public_track_token": token,
+        "created_at": _now_iso(),
+        "updated_at": _now_iso(),
+    }
+    await db.ct_alerts.insert_one(alert_doc)
+
+    rid = ship.get("reseller_id")
+    if rid not in prefs_cache:
+        prefs_cache[rid] = await _get_reseller_ct_prefs(rid)
+    prefs = prefs_cache[rid]
+
+    rule_key = "in_customs" if alert_status == "in_customs" else ("delay" if alert_status == "delay" else "exception")
+    rule = prefs["rules"].get(rule_key, "reseller_only")
+
+    if rule in ("reseller_only", "both") and rid:
+        try:
+            res_to = await get_reseller_notification_email(rid)
+            if res_to:
+                await send_email(
+                    to=res_to,
+                    subject=f"⚠️ Control Tower · {alert_doc['status_label']} · {tn} ({cname})",
+                    html=_tpl_reseller_exception_alert(
+                        tn, cname, alert_doc["status_label"], alert_doc["recipient_name"]
+                    ),
+                )
+        except Exception:
+            pass
+    if rule in ("recipient_only", "both") and alert_doc["recipient_email"]:
+        try:
+            track_url = f"{FRONTEND_URL.rstrip('/')}/track/{token}"
+            await send_email(
+                to=alert_doc["recipient_email"],
+                subject=f"{prefs['custom_sender_name']} · Aggiornamento consegna {tn}",
+                html=_tpl_recipient_tracking_email(
+                    prefs["custom_sender_name"], tn, cname,
+                    alert_doc["status_label"], track_url, alert_status != "delay", alert_doc["recipient_name"]
+                ),
+            )
+        except Exception:
+            pass
+    return 1
+
+
 @control_tower_router.post("/sync")
 async def sync_active_shipments(user: dict = Depends(_get_user)):
     await _require_control_tower_user(user)
     demo_mode = os.environ.get("DEMO_MODE", "false").strip().lower() in ("1", "true", "yes")
     if demo_mode:
-        return {"ok": True, "synced": 0, "new_alerts": 0, "note": "DEMO_MODE attivo"}
+        return {"ok": True, "synced": 0, "new_alerts": 0, "last_sync_at": _now_iso(), "note": "DEMO_MODE attivo"}
 
     q = _tenant_query(user, {"status": {"$nin": list(TERMINAL_STATUSES)}})
-    ships = await db.shipments.find(q, {"_id": 0, "label_pdf_base64": 0, "customs_docs_files": 0}).to_list(200)
+    ships = await db.shipments.find(q, {"_id": 0, "label_pdf_base64": 0, "customs_docs_files": 0}).to_list(300)
 
     master_doc = await db.system_settings.find_one({"id": "master_carriers"}, {"_id": 0}) or {}
     master_carriers = master_doc.get("carriers") or {}
@@ -524,6 +687,9 @@ async def sync_active_shipments(user: dict = Depends(_get_user)):
             return {"synced": 0, "new_alerts": 0}
 
         new_status = (live.get("status") or s.get("status") or "in_transit").lower()
+        new_events = live.get("events") or s.get("tracking_events") or []
+        new_est = live.get("estimated_delivery") or s.get("estimated_delivery")
+
         updates: Dict[str, Any] = {"status": new_status, "tracking_last_sync": _now_iso()}
         if live.get("events"):
             updates["tracking_events"] = live["events"]
@@ -535,71 +701,44 @@ async def sync_active_shipments(user: dict = Depends(_get_user)):
             updates["signed_by"] = live["signed_by"]
         await db.shipments.update_one({"id": s["id"]}, {"$set": updates})
 
+        # Se consegnata, chiude in automatico eventuali alert aperti
+        if new_status == "delivered":
+            await db.ct_alerts.update_many(
+                {"shipment_id": s["id"], "ticket_status": {"$ne": "resolved"}},
+                {"$set": {"ticket_status": "resolved", "resolved_reason": "delivered_auto", "updated_at": _now_iso()}},
+            )
+            return {"synced": 1, "new_alerts": 0}
+
         created_alert = 0
         if new_status in EXCEPTION_STATUSES:
-            existing = await db.ct_alerts.find_one({"shipment_id": s["id"], "ticket_status": {"$ne": "resolved"}})
-            if not existing:
-                token = await _ensure_public_track_token(s)
-                alert_doc = {
-                    "id": _new_id(),
-                    "shipment_id": s["id"],
-                    "reseller_id": s.get("reseller_id"),
-                    "user_id": s.get("user_id"),
-                    "tracking_number": tn,
-                    "carrier_id": cid,
-                    "carrier_name": s.get("carrier_name", cid),
-                    "recipient_name": ((s.get("recipient") or {}).get("company_name") or ""),
-                    "recipient_email": ((s.get("recipient") or {}).get("email") or ""),
-                    "status": new_status,
-                    "status_label": STATUS_LABELS_IT.get(new_status, new_status),
-                    "ticket_status": "open",
-                    "internal_note": "",
-                    "public_track_token": token,
-                    "created_at": _now_iso(),
-                    "updated_at": _now_iso(),
-                }
-                await db.ct_alerts.insert_one(alert_doc)
-                created_alert = 1
-
-                rid = s.get("reseller_id")
-                if rid not in prefs_cache:
-                    prefs_cache[rid] = await _get_reseller_ct_prefs(rid)
-                prefs = prefs_cache[rid]
-                rule = prefs["rules"].get("in_customs" if new_status == "in_customs" else "exception", "reseller_only")
-
-                if rule in ("reseller_only", "both") and rid:
-                    try:
-                        res_to = await get_reseller_notification_email(rid)
-                        if res_to:
-                            await send_email(
-                                to=res_to,
-                                subject=f"⚠️ Control Tower · Anomalia {tn} ({s.get('carrier_name', cid)})",
-                                html=_tpl_reseller_exception_alert(
-                                    tn, s.get("carrier_name", cid), alert_doc["status_label"], alert_doc["recipient_name"]
-                                ),
-                            )
-                    except Exception:
-                        pass
-                if rule in ("recipient_only", "both") and alert_doc["recipient_email"]:
-                    try:
-                        track_url = f"{FRONTEND_URL.rstrip('/')}/track/{token}"
-                        await send_email(
-                            to=alert_doc["recipient_email"],
-                            subject=f"{prefs['custom_sender_name']} · Azione richiesta per {tn}",
-                            html=_tpl_recipient_tracking_email(
-                                prefs["custom_sender_name"], tn, s.get("carrier_name", cid),
-                                alert_doc["status_label"], track_url, True, alert_doc["recipient_name"]
-                            ),
-                        )
-                    except Exception:
-                        pass
+            created_alert = await _create_alert_and_notify(
+                ship=s, alert_status=new_status, prefs_cache=prefs_cache
+            )
+        elif _is_shipment_stalled(new_status, new_events, s.get("created_at"), new_est):
+            created_alert = await _create_alert_and_notify(
+                ship=s, alert_status="delay", prefs_cache=prefs_cache
+            )
+        else:
+            # Se si è sbloccata da un ritardo, chiude l'eventuale alert delay aperto
+            await db.ct_alerts.update_many(
+                {"shipment_id": s["id"], "status": "delay", "ticket_status": {"$ne": "resolved"}},
+                {"$set": {"ticket_status": "resolved", "resolved_reason": "movement_resumed", "updated_at": _now_iso()}},
+            )
 
         return {"synced": 1, "new_alerts": created_alert}
 
     results = await asyncio.gather(*(_sync_one(s) for s in ships))
     synced = sum(r["synced"] for r in results)
     new_alerts = sum(r["new_alerts"] for r in results)
-    return {"ok": True, "synced": synced, "new_alerts": new_alerts, "checked": len(ships)}
+
+    sync_ts = _now_iso()
+    if user.get("reseller_id"):
+        await db.resellers.update_one(
+            {"id": user["reseller_id"]},
+            {"$set": {"control_tower_last_sync_at": sync_ts}},
+        )
+
+    return {"ok": True, "synced": synced, "new_alerts": new_alerts, "checked": len(ships), "last_sync_at": sync_ts}
 
 
 @control_tower_router.get("/shipments/{sid}/pod")
