@@ -68,6 +68,61 @@ def _is_italian_island(postal_code: str) -> bool:
     return cap[:2] in ITALY_ISLAND_PREFIXES or cap in ITALY_MINOR_ISLANDS_CAPS
 
 
+def _normalize_poste_date(raw: str) -> str:
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    m_iso = re.match(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})", s)
+    if m_iso:
+        return f"{m_iso.group(1)}-{int(m_iso.group(2)):02d}-{int(m_iso.group(3)):02d}"
+    m_it = re.match(r"^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})", s)
+    if m_it:
+        return f"{m_it.group(3)}-{int(m_it.group(2)):02d}-{int(m_it.group(1)):02d}"
+    m_it2 = re.match(r"^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2})(?:\s|$)", s)
+    if m_it2:
+        return f"20{m_it2.group(3)}-{int(m_it2.group(2)):02d}-{int(m_it2.group(1)):02d}"
+    return ""
+
+
+def _normalize_poste_ts(raw: str) -> str:
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    d_iso = _normalize_poste_date(s)
+    m_t = re.search(r"(\d{1,2})[:.](\d{2})(?::\d{2})?", s[8:] if len(s) > 8 else s)
+    t_str = f"{int(m_t.group(1)):02d}:{int(m_t.group(2)):02d}" if m_t else ""
+    if d_iso:
+        return f"{d_iso} {t_str}".strip()
+    return s
+
+
+def _classify_poste_status(events: List[Dict[str, Any]]) -> str:
+    if not events:
+        return "in_transit"
+
+    latest = (events[0].get("label") or "").lower()
+    if any(k in latest for k in (
+        "giacenza", "mancata consegna", "non consegnat", "assente",
+        "rifiutat", "indirizzo", "restituit", "reso", "anomalia", "blocc",
+    )):
+        return "exception"
+    if any(k in latest for k in ("dogana", "sdoganament", "customs")):
+        return "in_customs"
+    if "in consegna" in latest or "out for delivery" in latest:
+        return "out_for_delivery"
+
+    for ev in events:
+        low = (ev.get("label") or "").lower()
+        if ("consegnat" in low or "delivered" in low) and not any(
+            neg in low for neg in ("mancata consegna", "non consegnat", "tentativo", "in consegna", "restituit")
+        ):
+            return "delivered"
+
+    if any(k in latest for k in ("prenotat", "etichetta", "dati trasmessi")) and len(events) == 1:
+        return "created"
+    return "in_transit"
+
+
 def default_poste_limits() -> Dict[str, Any]:
     return {
         "max_parcel_weight_kg": 30.0,
@@ -955,37 +1010,50 @@ class PosteProvider(CarrierProvider):
                 ship_list = ret.get("shipment") or []
                 if not ship_list:
                     return None
-                trk_events = ship_list[0].get("tracking") or []
+                sh0 = ship_list[0]
+                trk_events = sh0.get("tracking") or []
+                if isinstance(trk_events, dict):
+                    trk_events = [trk_events]
 
-                mapped_status = "created"
-                events = []
+                events: List[Dict[str, Any]] = []
                 for ev in trk_events:
-                    phase = (ev.get("phase") or "").upper()
-                    desc = (ev.get("StatusDescription") or ev.get("synthesisStatusDescription") or "").strip()
+                    phase = (ev.get("phase") or "").strip()
+                    desc = (ev.get("StatusDescription") or ev.get("statusDescription") or ev.get("synthesisStatusDescription") or "").strip()
                     office = (ev.get("officeDescription") or "").strip()
-                    ts_str = (ev.get("data") or "").strip()
+                    ts_str = _normalize_poste_ts(ev.get("data") or "")
                     code_st = (ev.get("status") or "POSTE").strip()
-
-                    low = f"{phase} {desc}".lower()
-                    if "consegnat" in low:
-                        mapped_status = "delivered"
-                    elif "in consegna" in low:
-                        mapped_status = "out_for_delivery"
-                    elif "giacenza" in low or "mancata consegna" in low:
-                        mapped_status = "exception"
-                    elif ("transito" in low or "lavorazione" in low or "accettat" in low) and mapped_status == "created":
-                        mapped_status = "in_transit"
-
+                    label = desc or phase or code_st
+                    if not label:
+                        continue
                     events.append({
                         "ts": ts_str,
                         "code": code_st,
-                        "label": desc or phase or code_st,
+                        "label": label,
                         "location": office,
                     })
+
+                if not events:
+                    return None
+
+                events.sort(key=lambda x: x.get("ts") or "", reverse=True)
+                mapped_status = _classify_poste_status(events)
+
+                est_deliv = ""
+                for k in ("expectedDeliveryDate", "estimatedDeliveryDate", "dataPrevistaConsegna", "deliveryDate"):
+                    if sh0.get(k):
+                        est_deliv = _normalize_poste_date(str(sh0[k]))
+                        if est_deliv:
+                            break
+
+                signed_by = (sh0.get("signer") or sh0.get("firmatario") or sh0.get("receivedBy") or "").strip()
+                actual_deliv = events[0].get("ts") if mapped_status == "delivered" else None
 
                 return {
                     "status": mapped_status,
                     "events": events,
+                    "estimated_delivery": est_deliv or None,
+                    "actual_delivery": actual_deliv or None,
+                    "signed_by": signed_by or None,
                 }
         except Exception as e:
             logger.warning("Poste tracking warning: %s", e)
