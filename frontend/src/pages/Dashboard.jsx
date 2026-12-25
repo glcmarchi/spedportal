@@ -272,7 +272,7 @@ export default function Dashboard() {
             <>
               {isResellerOrAdmin && (
                 <Link
-                  to="/imports"
+                  to="/shipments/import"
                   className="inline-flex items-center gap-2 bg-white hover:bg-slate-50 text-slate-900 border border-slate-200 px-4 h-11 rounded-sm font-semibold"
                 >
                   <UploadSimple size={18} weight="bold" /> Importa Spedizioni
@@ -374,7 +374,7 @@ export default function Dashboard() {
               € {(balance?.balance ?? user?.credit_balance ?? 0).toFixed(2)}
             </div>
           </div>
-          <Link to="/topup" data-testid="dashboard-topup" className="inline-flex items-center gap-2 bg-orange-600 hover:bg-orange-700 px-5 h-11 rounded-sm font-semibold">
+          <Link to="/billing/topup" data-testid="dashboard-topup" className="inline-flex items-center gap-2 bg-orange-600 hover:bg-orange-700 px-5 h-11 rounded-sm font-semibold">
             <Wallet size={18} weight="fill" /> Ricarica
           </Link>
         </div>
