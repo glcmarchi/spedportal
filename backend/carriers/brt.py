@@ -296,16 +296,57 @@ def _brt_error_info(data: Any, status_code: int) -> Tuple[Optional[int], str]:
     return None, f"Errore API BRT (HTTP {status_code})"
 
 
-def _normalize_brt_event_ts(ev_date: str, ev_time: str) -> str:
+def _normalize_brt_date(ev_date: str) -> str:
     d = (ev_date or "").strip().replace("/", ".").replace("-", ".")
-    t = (ev_time or "").strip().replace(".", ":")
-    m = re.match(r"^(\d{2})\.(\d{2})\.(\d{4})$", d)
+    m = re.match(r"^(\d{1,2})\.(\d{1,2})\.(\d{4})$", d)
     if m:
-        d_iso = f"{m.group(3)}-{m.group(2)}-{m.group(1)}"
-    else:
-        m2 = re.match(r"^(\d{4})\.(\d{2})\.(\d{2})$", d)
-        d_iso = f"{m2.group(1)}-{m2.group(2)}-{m2.group(3)}" if m2 else d
-    return f"{d_iso} {t}".strip()
+        return f"{m.group(3)}-{int(m.group(2)):02d}-{int(m.group(1)):02d}"
+    m2 = re.match(r"^(\d{4})\.(\d{1,2})\.(\d{1,2})$", d)
+    if m2:
+        return f"{m2.group(1)}-{int(m2.group(2)):02d}-{int(m2.group(3)):02d}"
+    m3 = re.match(r"^(\d{4})(\d{2})(\d{2})$", d)
+    if m3:
+        return f"{m3.group(1)}-{m3.group(2)}-{m3.group(3)}"
+    return ""
+
+
+def _normalize_brt_time(ev_time: str) -> str:
+    t = (ev_time or "").strip().replace(".", ":")
+    m = re.match(r"^(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?$", t)
+    if m:
+        return f"{int(m.group(1)):02d}:{int(m.group(2)):02d}"
+    m4 = re.match(r"^(\d{2})(\d{2})$", t)
+    if m4:
+        return f"{m4.group(1)}:{m4.group(2)}"
+    return t[:5]
+
+
+def _normalize_brt_event_ts(ev_date: str, ev_time: str) -> str:
+    d_iso = _normalize_brt_date(ev_date) or (ev_date or "").strip()
+    t_iso = _normalize_brt_time(ev_time)
+    return f"{d_iso} {t_iso}".strip()
+
+
+def _extract_brt_estimated_delivery(tt: Dict[str, Any], bolla: Dict[str, Any], dati_consegna: Dict[str, Any], dati_sped: Dict[str, Any]) -> Optional[str]:
+    candidates = [
+        dati_consegna.get("data_teorica_consegna"),
+        dati_consegna.get("data_consegna_richiesta"),
+        dati_consegna.get("data_consegna_prevista"),
+        dati_consegna.get("data_consegna_stimata"),
+        dati_sped.get("data_teorica_consegna"),
+        dati_sped.get("data_consegna_prevista"),
+        dati_sped.get("data_consegna_stimata"),
+        bolla.get("data_teorica_consegna"),
+        bolla.get("data_consegna_prevista"),
+        tt.get("data_teorica_consegna"),
+    ]
+    for raw in candidates:
+        if not raw:
+            continue
+        norm = _normalize_brt_date(str(raw))
+        if norm and not norm.startswith("0000"):
+            return norm
+    return None
 
 
 def _extract_brt_events_list(tt: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -349,7 +390,7 @@ def _classify_brt_status(events: List[Dict[str, Any]], dati_consegna: Dict[str, 
         return "in_customs"
     if "in consegna" in latest or "out for delivery" in latest:
         return "out_for_delivery"
-    if any(k in latest for k in ("dati trasmessi", "etichetta")) and len(events) == 1:
+    if any(k in latest for k in ("dati trasmessi", "dati spediz. trasmessi", "etichetta")) and len(events) == 1:
         return "created"
     return "in_transit"
 
@@ -849,17 +890,12 @@ class BRTProvider(CarrierProvider):
         digits = re.sub(r"\D", "", raw_tn)
         endpoints: List[str] = []
         if len(digits) == 12:
-            # Numero spedizione BRT (12 cifre)
             endpoints.append(f"{BRT_BASE_URL}/tracking/shipmentID/{digits}")
             endpoints.append(f"{BRT_BASE_URL}/tracking/parcelID/{digits}")
         elif len(digits) == 18:
-            # Segnacollo / parcelID BRT (18 cifre)
             endpoints.append(f"{BRT_BASE_URL}/tracking/parcelID/{digits}")
         else:
-            # BRTCode o altro identificativo
             endpoints.append(f"{BRT_BASE_URL}/tracking/parcelID/{raw_tn}")
-            if digits and len(digits) == 12:
-                endpoints.append(f"{BRT_BASE_URL}/tracking/shipmentID/{digits}")
 
         headers = {
             "userID": user_id,
@@ -926,7 +962,6 @@ class BRTProvider(CarrierProvider):
                             "location": ev_fil,
                         })
 
-                    # Fallback se la bolla contiene uno stato testuale ma lista_eventi è vuota
                     if not events:
                         st1 = (dati_sped.get("descrizione_stato_sped_parte1") or dati_sped.get("stato_sped_parte1") or "").strip()
                         st2 = (dati_sped.get("descrizione_stato_sped_parte2") or dati_sped.get("stato_sped_parte2") or "").strip()
@@ -942,10 +977,10 @@ class BRTProvider(CarrierProvider):
                     if not events:
                         continue
 
-                    # Ordina dal più recente al più vecchio
                     events.sort(key=lambda x: x.get("ts") or "", reverse=True)
                     mapped_status = _classify_brt_status(events, dati_consegna)
                     signed_by = (dati_consegna.get("firmatario") or dati_consegna.get("firma") or "").strip()
+                    est_deliv = _extract_brt_estimated_delivery(tt, bolla, dati_consegna, dati_sped)
                     actual_deliv = _normalize_brt_event_ts(
                         dati_consegna.get("data_consegna_merce") or "",
                         dati_consegna.get("ora_consegna_merce") or "",
@@ -954,6 +989,7 @@ class BRTProvider(CarrierProvider):
                     return {
                         "status": mapped_status,
                         "events": events,
+                        "estimated_delivery": est_deliv or None,
                         "signed_by": signed_by or None,
                         "actual_delivery": actual_deliv or None,
                     }
