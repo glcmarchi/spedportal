@@ -1,6 +1,7 @@
 import os
 import io
 import re
+import html
 import uuid
 import base64
 import logging
@@ -25,7 +26,15 @@ GLS_CHECK_ADDRESS_URL = os.environ.get(
 ).rstrip("/")
 GLS_TRACKING_URL = os.environ.get(
     "GLS_TRACKING_URL",
-    "https://www.gls-italy.com/get_xml_track.php",
+    "https://infoweb.gls-italy.com/XML/get_xml_track.php",
+).rstrip("/")
+GLS_PUBLIC_REST_URL = os.environ.get(
+    "GLS_PUBLIC_REST_URL",
+    "https://gls-group.com/app/service/open/rest/IT/it/rstt001",
+).rstrip("/")
+GLS_PUBLIC_WEB_URL = os.environ.get(
+    "GLS_PUBLIC_WEB_URL",
+    "https://www.gls-italy.com/",
 ).rstrip("/")
 
 SARDEGNA_PROVINCES = {"CA", "NU", "OR", "SS", "SU"}
@@ -594,39 +603,119 @@ def _extract_soap_inner_xml(soap_text: str, result_tag_suffix: str) -> Optional[
     return None
 
 
-def _normalize_gls_ts(data_str: str, ora_str: str) -> str:
+def _normalize_gls_date(data_str: str) -> str:
     d = (data_str or "").strip().replace("-", "/").replace(".", "/")
-    t = (ora_str or "").strip().replace(".", ":")
-    m4 = re.match(r"^(\d{2})/(\d{2})/(\d{4})$", d)
-    m2 = re.match(r"^(\d{2})/(\d{2})/(\d{2})$", d)
+    m4 = re.match(r"^(\d{1,2})/(\d{1,2})/(\d{4})$", d)
+    m2 = re.match(r"^(\d{1,2})/(\d{1,2})/(\d{2})$", d)
+    m_iso = re.match(r"^(\d{4})/(\d{1,2})/(\d{1,2})$", d)
     if m4:
-        d_iso = f"{m4.group(3)}-{m4.group(2)}-{m4.group(1)}"
-    elif m2:
-        d_iso = f"20{m2.group(3)}-{m2.group(2)}-{m2.group(1)}"
-    else:
-        d_iso = d
-    return f"{d_iso} {t}".strip()
+        return f"{m4.group(3)}-{int(m4.group(2)):02d}-{int(m4.group(1)):02d}"
+    if m2:
+        return f"20{m2.group(3)}-{int(m2.group(2)):02d}-{int(m2.group(1)):02d}"
+    if m_iso:
+        return f"{m_iso.group(1)}-{int(m_iso.group(2)):02d}-{int(m_iso.group(3)):02d}"
+    return (data_str or "").strip()[:10]
+
+
+def _normalize_gls_time(ora_str: str) -> str:
+    t = (ora_str or "").strip().replace(".", ":")
+    m = re.match(r"^(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?$", t)
+    if m:
+        return f"{int(m.group(1)):02d}:{int(m.group(2)):02d}"
+    return t[:5]
+
+
+def _normalize_gls_ts(data_str: str, ora_str: str) -> str:
+    d_iso = _normalize_gls_date(data_str)
+    t_iso = _normalize_gls_time(ora_str)
+    return f"{d_iso} {t_iso}".strip()
 
 
 def _classify_gls_status(events: List[Dict[str, Any]]) -> str:
-    for ev in events:
-        low = (ev.get("label") or "").lower()
-        if ("consegnat" in low or "delivered" in low) and not any(
-            neg in low for neg in ("mancata consegna", "non consegnat", "tentativo", "in consegna")
-        ):
-            return "delivered"
-
     if not events:
         return "in_transit"
 
     latest = (events[0].get("label") or "").lower()
-    if any(k in latest for k in ("giacenza", "mancata consegna", "non consegnat", "assente", "indirizzo", "rifiutat", "anomalia")):
+    if any(k in latest for k in (
+        "restituit", "reso", "giacenza", "mancata consegna", "non consegnat",
+        "assente", "rifiutat", "indirizzo", "anomalia", "blocc", "non è stato possibile",
+    )):
         return "exception"
-    if "in consegna" in latest:
-        return "out_for_delivery"
     if any(k in latest for k in ("dogana", "customs")):
         return "in_customs"
+    if "in consegna" in latest or "out for delivery" in latest:
+        return "out_for_delivery"
+
+    for ev in events:
+        low = (ev.get("label") or "").lower()
+        if ("consegnat" in low or "delivered" in low) and not any(
+            neg in low for neg in ("mancata consegna", "non consegnat", "tentativo", "in consegna", "restituit")
+        ):
+            return "delivered"
+
+    if any(k in latest for k in ("creata dal mittente", "dati trasmessi", "attendiamo che ci venga affidata")) and len(events) == 1:
+        return "created"
     return "in_transit"
+
+
+def _strip_html(raw: str) -> str:
+    txt = re.sub(r"<[^>]+>", " ", raw or "")
+    txt = html.unescape(txt)
+    return re.sub(r"\s+", " ", txt).strip()
+
+
+def _parse_gls_public_html(page_html: str) -> Tuple[List[Dict[str, Any]], Optional[str], Optional[str]]:
+    events: List[Dict[str, Any]] = []
+    est_deliv: Optional[str] = None
+    signed_by: Optional[str] = None
+
+    m_est = re.search(
+        r"(?:consegna\s+(?:prevista|stimata)[^0-9]{0,25})(\d{2}/\d{2}/\d{2,4})",
+        page_html,
+        flags=re.IGNORECASE,
+    )
+    if m_est:
+        est_deliv = _normalize_gls_date(m_est.group(1))
+
+    m_sig = re.search(
+        r"(?:firmato\s+da|ritirato\s+da)\s*:?\s*</?(?:strong|b|span|td)[^>]*>\s*([^<\n]{2,50})",
+        page_html,
+        flags=re.IGNORECASE,
+    )
+    if m_sig:
+        signed_by = _strip_html(m_sig.group(1))
+
+    for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", page_html, flags=re.IGNORECASE | re.DOTALL):
+        tds = re.findall(r"<td[^>]*>(.*?)</td>", tr, flags=re.IGNORECASE | re.DOTALL)
+        if len(tds) < 3:
+            continue
+        cells = [_strip_html(td) for td in tds]
+        m_dt = re.search(r"(\d{2}/\d{2}/\d{2,4})(?:\s+(\d{1,2}[:.]\d{2}))?", cells[0])
+        if not m_dt:
+            continue
+        d_str = m_dt.group(1)
+        t_str = m_dt.group(2) or ""
+        if not t_str and len(cells) >= 4 and re.match(r"^\d{1,2}[:.]\d{2}$", cells[1]):
+            t_str = cells[1]
+            luogo = cells[2]
+            stato = cells[3]
+            note = cells[4] if len(cells) >= 5 else ""
+        else:
+            luogo = cells[1]
+            stato = cells[2]
+            note = cells[3] if len(cells) >= 4 else ""
+
+        if not stato or len(stato) < 3:
+            continue
+        label = f"{stato} · {note}" if note and note.lower() not in stato.lower() else stato
+        events.append({
+            "ts": _normalize_gls_ts(d_str, t_str),
+            "code": "gls_web",
+            "label": label,
+            "location": luogo,
+        })
+
+    return events, est_deliv, signed_by
 
 
 def is_gls_configured() -> bool:
@@ -1205,12 +1294,117 @@ class GLSProvider(CarrierProvider):
 
         return {"cancelled": True, "message": "Spedizione GLS annullata"}
 
+    async def _track_via_public_rest(self, client: httpx.AsyncClient, candidates: List[str]) -> Optional[Dict[str, Any]]:
+        for code in candidates:
+            if not code:
+                continue
+            try:
+                resp = await client.get(
+                    GLS_PUBLIC_REST_URL,
+                    params={"match": code},
+                    headers={"Accept": "application/json", "User-Agent": "Mozilla/5.0 (SpedPortal)"},
+                )
+                if resp.status_code != 200:
+                    continue
+                data = resp.json()
+                tu_list = data.get("tuStatus") or []
+                if not tu_list:
+                    continue
+                tu = tu_list[0]
+                history = tu.get("history") or []
+                events: List[Dict[str, Any]] = []
+                for h in history:
+                    d_str = (h.get("date") or "").strip()
+                    t_str = (h.get("time") or "").strip()
+                    desc = (h.get("evtDscr") or "").strip()
+                    addr = h.get("address") or {}
+                    city = (addr.get("city") or "").strip()
+                    cc = (addr.get("countryName") or addr.get("countryCode") or "").strip()
+                    loc = f"{city} ({cc})".strip() if (city and cc and cc.upper() != "IT" and cc.lower() != "italia") else city
+                    if not desc:
+                        continue
+                    events.append({
+                        "ts": _normalize_gls_ts(d_str, t_str),
+                        "code": "gls_rest",
+                        "label": desc,
+                        "location": loc,
+                    })
+                if not events:
+                    continue
+                events.sort(key=lambda x: x.get("ts") or "", reverse=True)
+
+                est_deliv: Optional[str] = None
+                signed_by: Optional[str] = None
+                for info in (tu.get("infos") or []):
+                    itype = (info.get("type") or "").upper()
+                    ival = (info.get("value") or "").strip()
+                    if not ival:
+                        continue
+                    if "DELIVERY" in itype and "DATE" in itype and not est_deliv:
+                        est_deliv = _normalize_gls_date(ival)
+                    elif "SIGN" in itype and not signed_by:
+                        signed_by = ival
+                if not est_deliv and tu.get("deliveryDate"):
+                    est_deliv = _normalize_gls_date(str(tu["deliveryDate"]))
+                if not signed_by and (tu.get("signature") or {}).get("name"):
+                    signed_by = str(tu["signature"]["name"]).strip()
+
+                status = _classify_gls_status(events)
+                actual_deliv = events[0]["ts"] if status == "delivered" else None
+                return {
+                    "status": status,
+                    "events": events,
+                    "estimated_delivery": est_deliv or None,
+                    "actual_delivery": actual_deliv,
+                    "signed_by": signed_by or None,
+                }
+            except Exception:
+                continue
+        return None
+
+    async def _track_via_public_web(self, client: httpx.AsyncClient, raw_tn: str) -> Optional[Dict[str, Any]]:
+        try:
+            resp = await client.get(
+                f"{GLS_PUBLIC_WEB_URL}/",
+                params={
+                    "option": "com_gls",
+                    "view": "track_e_trace",
+                    "mode": "search",
+                    "numero_spedizione": raw_tn,
+                    "tipo_codice": "nazionale",
+                },
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0 Safari/537.36",
+                    "Accept": "text/html,application/xhtml+xml",
+                    "Accept-Language": "it-IT,it;q=0.9",
+                },
+                follow_redirects=True,
+            )
+            if resp.status_code != 200 or not resp.text:
+                return None
+            events, est_deliv, signed_by = _parse_gls_public_html(resp.text)
+            if not events:
+                return None
+            events.sort(key=lambda x: x.get("ts") or "", reverse=True)
+            status = _classify_gls_status(events)
+            actual_deliv = events[0]["ts"] if status == "delivered" else None
+            return {
+                "status": status,
+                "events": events,
+                "estimated_delivery": est_deliv or None,
+                "actual_delivery": actual_deliv,
+                "signed_by": signed_by or None,
+            }
+        except Exception as e:
+            logger.info("GLS public web fallback warning (%s): %s", raw_tn, e)
+            return None
+
     async def track_shipment(
         self,
         tracking_number: str,
         carrier_values: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
-        raw_tn = str(tracking_number or "").strip().upper()
+        raw_tn = re.sub(r"\s+", "", str(tracking_number or "").strip().upper())
         if not raw_tn:
             return None
 
@@ -1219,7 +1413,6 @@ class GLSProvider(CarrierProvider):
         codice_cliente = (creds.get("customer_code") or "").strip()
         password = (creds.get("password") or "").strip()
 
-        # Estrae dinamicamente la sigla filiale di partenza (es. 2 lettere iniziali) se presente nel tracking
         m = re.match(r"^([A-Z]{2})(\d+)$", raw_tn)
         if m:
             detected_sede, clean_num = m.group(1), m.group(2)
@@ -1229,7 +1422,6 @@ class GLSProvider(CarrierProvider):
         if not clean_num:
             return None
 
-        # Costruisce i tentativi di interrogazione (prima sede rilevata dal tracking, poi fallback senza CodCli per importati)
         attempts: List[Dict[str, str]] = []
         primary_sede = detected_sede or cfg_sede
         if primary_sede:
@@ -1257,22 +1449,30 @@ class GLSProvider(CarrierProvider):
                 "NumSped": clean_num,
             })
 
-        if not attempts:
-            return None
-
         try:
             async with httpx.AsyncClient(timeout=15.0) as client:
+                # 1) Endpoint XML ufficiale GLS Italy (infoweb.gls-italy.com/XML/get_xml_track.php)
                 for params in attempts:
-                    resp = await client.get(GLS_TRACKING_URL, params=params)
-                    body = (resp.text or "").strip()
-                    if resp.status_code != 200 or not body.startswith("<"):
-                        continue
                     try:
+                        resp = await client.get(GLS_TRACKING_URL, params=params)
+                        body = (resp.text or "").strip()
+                        if resp.status_code != 200 or not body.startswith("<"):
+                            continue
                         root = ET.fromstring(body)
                     except Exception:
                         continue
 
                     events: List[Dict[str, Any]] = []
+                    est_deliv: Optional[str] = None
+                    signed_by: Optional[str] = None
+                    for node in root.iter():
+                        tname = node.tag.split("}")[-1].lower()
+                        txt = (node.text or "").strip()
+                        if tname in ("dataprevistaconsegna", "dataconsegnaprevista", "datateoricaconsegna") and txt and not est_deliv:
+                            est_deliv = _normalize_gls_date(txt)
+                        elif tname in ("firmatario", "firma") and txt and not signed_by:
+                            signed_by = txt
+
                     for ev in root.iter():
                         if ev.tag.split("}")[-1].upper() != "TRACKING":
                             continue
@@ -1287,17 +1487,32 @@ class GLSProvider(CarrierProvider):
                         label = f"{stato} ({note})" if note and note.lower() not in stato.lower() else stato
                         events.append({
                             "ts": _normalize_gls_ts(data_str, ora_str),
-                            "code": "gls_event",
+                            "code": "gls_xml",
                             "label": label,
                             "location": luogo,
                         })
 
                     if events:
                         events.sort(key=lambda x: x.get("ts") or "", reverse=True)
+                        status = _classify_gls_status(events)
+                        actual_deliv = events[0]["ts"] if status == "delivered" else None
                         return {
-                            "status": _classify_gls_status(events),
+                            "status": status,
                             "events": events,
+                            "estimated_delivery": est_deliv or None,
+                            "actual_delivery": actual_deliv,
+                            "signed_by": signed_by or None,
                         }
+
+                # 2) Fallback pubblico REST JSON (gls-group.com)
+                rest_res = await self._track_via_public_rest(client, [raw_tn, clean_num])
+                if rest_res:
+                    return rest_res
+
+                # 3) Fallback pubblico pagina web GLS Italy (utile per pacchi importati di terzi)
+                web_res = await self._track_via_public_web(client, raw_tn)
+                if web_res:
+                    return web_res
         except Exception as e:
             logger.warning("GLS Tracking warning (%s): %s", raw_tn, e)
             return None
