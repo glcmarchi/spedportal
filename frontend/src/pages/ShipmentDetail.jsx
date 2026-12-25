@@ -12,7 +12,36 @@ import { toast } from "sonner";
 import {
   ArrowLeft, Printer, ArrowsClockwise, MapPin, Clock, XCircle, Truck,
   CheckCircle, Warning, FilePdf, DownloadSimple, Globe, ShieldWarning,
+  ArrowSquareOut,
 } from "@phosphor-icons/react";
+
+function getCarrierTrackingUrl(carrierId, trackingNumber) {
+  const tn = (trackingNumber || "").trim();
+  if (!tn) return null;
+  const enc = encodeURIComponent(tn);
+  switch ((carrierId || "").toLowerCase()) {
+    case "brt": {
+      const digits = tn.replace(/\D/g, "");
+      if (digits.length === 12) {
+        return `https://vas.brt.it/vas/sped_det_show.hsm?referer=sped_numspe_par.htm&Nspediz=${encodeURIComponent(digits)}`;
+      }
+      return `https://www.mybrt.it/it/mybrt/my-parcels/incoming?parcelNumber=${enc}`;
+    }
+    case "gls":
+      return `https://www.gls-italy.com/?option=com_gls&view=track_e_trace&mode=search&numero_spedizione=${enc}&tipo_codice=nazionale`;
+    case "poste":
+      return `https://www.poste.it/cerca/index.html#/risultati-spedizioni/${enc}`;
+    case "dhl":
+      return `https://www.dhl.com/it-it/home/tracking.html?tracking-id=${enc}&submit=1`;
+    case "ups":
+      return `https://www.ups.com/track?loc=it_IT&tracknum=${enc}`;
+    case "tnt":
+    case "fedex":
+      return `https://www.fedex.com/fedextrack/?trknbr=${enc}`;
+    default:
+      return null;
+  }
+}
 
 export default function ShipmentDetail() {
   const { id } = useParams();
@@ -46,6 +75,7 @@ export default function ShipmentDetail() {
   if (!s) return <div className="text-slate-500">Caricamento…</div>;
 
   const isImported = s.source_channel === "imported";
+  const carrierTrackUrl = getCarrierTrackingUrl(s.carrier_id, s.tracking_number);
 
   const label = async () => {
     const r = await api.get(`/shipments/${id}/label`, { responseType: "blob" });
@@ -219,8 +249,15 @@ export default function ShipmentDetail() {
                     : "Annullata dal Cliente"}
                 </span>
               )}
-              {s.estimated_delivery && (
-                <span className="text-xs text-slate-600">Consegna prevista: <b>{s.estimated_delivery.slice(0, 10)}</b></span>
+              {s.estimated_delivery && s.status !== "delivered" && s.status !== "cancelled" && (
+                <span className="text-xs text-slate-600">
+                  Consegna prevista: <b className="text-slate-900">{String(s.estimated_delivery).slice(0, 10)}</b>
+                </span>
+              )}
+              {s.actual_delivery && s.status === "delivered" && (
+                <span className="text-xs text-emerald-700 font-semibold">
+                  Consegnata il: {String(s.actual_delivery).replace("T", " ").slice(0, 16)}
+                </span>
               )}
               {s.signed_by && (
                 <span className="text-xs text-green-700 font-semibold">Firmato da: {s.signed_by}</span>
@@ -229,6 +266,17 @@ export default function ShipmentDetail() {
           </div>
         </div>
         <div className="flex gap-2 flex-wrap">
+          {isResellerOrAdmin && carrierTrackUrl && (
+            <a
+              href={carrierTrackUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center justify-center gap-1.5 px-3.5 h-11 rounded-sm border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-sm font-medium transition-colors"
+            >
+              <ArrowSquareOut size={16} />
+              Sito Corriere
+            </a>
+          )}
           {canBookPickup && (
             <Button variant="outline" onClick={() => setPickupOpen(true)} className="rounded-sm h-11">
               <Truck size={16} className="mr-2" /> Prenota Ritiro
@@ -418,7 +466,14 @@ export default function ShipmentDetail() {
       )}
 
       <div className="bg-white border border-slate-200 rounded-sm p-6">
-        <h3 className="text-lg font-bold tracking-tight mb-4" style={{ fontFamily: "Chivo" }}>Cronologia Tracking</h3>
+        <div className="flex items-center justify-between gap-2 flex-wrap mb-4">
+          <h3 className="text-lg font-bold tracking-tight" style={{ fontFamily: "Chivo" }}>Cronologia Tracking</h3>
+          {s.tracking_last_sync && (
+            <span className="text-xs text-slate-500 inline-flex items-center gap-1">
+              <Clock size={13} /> Ultimo agg.: {String(s.tracking_last_sync).replace("T", " ").slice(0, 16)}
+            </span>
+          )}
+        </div>
         {events.length === 0 ? (
           <div className="text-sm text-slate-500">Nessun evento disponibile al momento.</div>
         ) : (
