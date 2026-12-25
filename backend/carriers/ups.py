@@ -122,6 +122,13 @@ def _normalize_postal(postal_code: str, country_code: str) -> str:
     return raw
 
 
+def _fmt_ups_date(d_str: str) -> str:
+    digits = re.sub(r"\D", "", str(d_str or ""))
+    if len(digits) == 8:
+        return f"{digits[:4]}-{digits[4:6]}-{digits[6:8]}"
+    return ""
+
+
 def _format_ups_address(addr: Dict[str, Any], allow_empty_street: bool = False) -> Dict[str, Any]:
     cc = (addr.get("country") or "IT").strip().upper()
     if cc == "UK":
@@ -624,19 +631,6 @@ class UPSProvider(CarrierProvider):
         st_type = (cur.get("type") or "").upper()
         st_desc = (cur.get("description") or "").upper()
 
-        if st_type == "D" or "DELIVERED" in st_desc:
-            status = "delivered"
-        elif st_type == "O" or "OUT FOR DELIVERY" in st_desc:
-            status = "out_for_delivery"
-        elif "CUSTOMS" in st_desc:
-            status = "in_customs"
-        elif st_type == "X":
-            status = "exception"
-        elif st_type == "M":
-            status = "created"
-        else:
-            status = "in_transit"
-
         events = []
         for act in (pkg.get("activity") or []):
             loc = (act.get("location") or {}).get("address") or {}
@@ -644,17 +638,59 @@ class UPSProvider(CarrierProvider):
             st_obj = act.get("status") or {}
             d_str = act.get("date") or ""
             t_str = act.get("time") or ""
-            ts_fmt = f"{d_str[:4]}-{d_str[4:6]}-{d_str[6:8]}T{t_str[:2]}:{t_str[2:4]}:00Z" if len(d_str) == 8 and len(t_str) >= 4 else ""
+            ts_fmt = f"{d_str[:4]}-{d_str[4:6]}-{d_str[6:8]}T{t_str[:2]}:{t_str[2:4]}:00Z" if len(d_str) == 8 and len(t_str) >= 4 else _fmt_ups_date(d_str)
             events.append({
                 "ts": ts_fmt,
                 "code": (st_obj.get("type") or "I").lower(),
                 "label": st_obj.get("description") or "Aggiornamento UPS",
                 "location": loc_str,
             })
+        events.sort(key=lambda x: x.get("ts") or "", reverse=True)
+
+        if st_type == "D" or (("DELIVERED" in st_desc or "CONSEGNAT" in st_desc) and not any(neg in st_desc for neg in ("NON CONSEGNAT", "MANCATA", "NOT DELIVERED"))):
+            status = "delivered"
+        elif st_type == "O" or "OUT FOR DELIVERY" in st_desc or "IN CONSEGNA" in st_desc:
+            status = "out_for_delivery"
+        elif "CUSTOMS" in st_desc or "DOGAN" in st_desc:
+            status = "in_customs"
+        elif st_type == "X" or any(k in st_desc for k in ("EXCEPTION", "ECCEZION", "GIACENZ", "HOLD", "RIFIUTAT")):
+            status = "exception"
+        elif st_type == "M":
+            status = "created"
+        else:
+            status = "in_transit"
+
+        est_deliv = ""
+        actual_deliv = ""
+        deliv_dates = pkg.get("deliveryDate") or []
+        if isinstance(deliv_dates, dict):
+            deliv_dates = [deliv_dates]
+        for dd in deliv_dates:
+            if not isinstance(dd, dict):
+                continue
+            dtype = (dd.get("type") or "").upper()
+            dfmt = _fmt_ups_date(dd.get("date") or "")
+            if not dfmt:
+                continue
+            if dtype == "DEL":
+                actual_deliv = dfmt
+            elif dtype in ("SDD", "RDD", "CBD") and not est_deliv:
+                est_deliv = dfmt
+            elif not est_deliv and status != "delivered":
+                est_deliv = dfmt
+
+        if status == "delivered" and not actual_deliv and events:
+            actual_deliv = events[0].get("ts") or ""
+
+        deliv_info = pkg.get("deliveryInformation") or {}
+        signed_by = (deliv_info.get("receivedBy") or "").strip()
 
         return {
             "status": status,
             "events": events,
+            "estimated_delivery": est_deliv or None,
+            "actual_delivery": actual_deliv or None,
+            "signed_by": signed_by or None,
         }
 
     async def validate_address(self, address: Dict[str, Any]) -> Dict[str, Any]:
