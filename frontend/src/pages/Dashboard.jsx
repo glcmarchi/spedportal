@@ -18,7 +18,16 @@ import {
   FilePdf,
   UploadSimple,
   MagnifyingGlass,
+  ShieldWarning,
 } from "@phosphor-icons/react";
+
+const EXCEPTION_STATUSES = new Set([
+  "in_storage",
+  "giacenza",
+  "exception",
+  "failed_attempt",
+  "address_error",
+]);
 
 const StatCard = ({ icon: Icon, label, value, sub, accent, testid, onClick }) => (
   <button
@@ -44,12 +53,15 @@ export default function Dashboard() {
   const nav = useNavigate();
 
   const isSuper = user?.role === "super_admin";
+  const isResellerOrAdmin = ["reseller_admin", "super_admin", "admin"].includes(user?.role);
   const f = user?.features || {};
   const pkgs = user?.packages || { ship_core: true };
   const hasShipCore = isSuper || (pkgs.ship_core !== false && f.shipment_creation !== false);
+  const hasTrackAlert = isSuper || !!pkgs.track_alert || !!f.tracking_control;
   const hasCustomsTools = isSuper || !!pkgs.customs_tools || !!f.customs_tools;
 
   const [ships, setShips] = useState([]);
+  const [ctSummary, setCtSummary] = useState(null);
   const [mrnRecords, setMrnRecords] = useState([]);
   const [balance, setBalance] = useState(null);
 
@@ -59,16 +71,19 @@ export default function Dashboard() {
   const [quickWeight, setQuickWeight] = useState("1");
 
   useEffect(() => {
-    if (hasShipCore) {
-      api.get("/shipments").then((r) => setShips(r.data)).catch(() => {});
+    if (hasShipCore || hasTrackAlert) {
+      api.get("/shipments").then((r) => setShips(r.data || [])).catch(() => {});
+    }
+    if (hasTrackAlert) {
+      api.get("/control-tower/summary").then((r) => setCtSummary(r.data || null)).catch(() => {});
     }
     if (hasCustomsTools) {
       api.get("/customs-tools/mrn/records").then((r) => setMrnRecords(r.data || [])).catch(() => {});
     }
-    if (user?.billing_type === "prepaid") {
+    if (hasShipCore && user?.billing_type === "prepaid") {
       api.get("/wallet/balance").then((r) => setBalance(r.data)).catch(() => {});
     }
-  }, [user, hasShipCore, hasCustomsTools]);
+  }, [user, hasShipCore, hasTrackAlert, hasCustomsTools]);
 
   const stats = useMemo(
     () => ({
@@ -76,7 +91,7 @@ export default function Dashboard() {
       inTransit: ships.filter((s) => ["in_transit", "out_for_delivery", "created"].includes(s.status)).length,
       delivered: ships.filter((s) => s.status === "delivered").length,
       customs: ships.filter((s) => s.status === "in_customs").length,
-      storage: ships.filter((s) => s.status === "in_storage").length,
+      storage: ships.filter((s) => EXCEPTION_STATUSES.has(s.status)).length,
     }),
     [ships]
   );
@@ -91,6 +106,7 @@ export default function Dashboard() {
   );
 
   const go = (filter) => () => nav(`/shipments?filter=${filter}`);
+  const goControlTower = () => nav("/control-tower");
 
   const handleQuickQuoteSubmit = (e) => {
     e.preventDefault();
@@ -103,8 +119,8 @@ export default function Dashboard() {
     });
   };
 
-  // --- VISTA DEDICATA: SOLO TRADE & DOGANA (senza Ship Core) ---
-  if (!hasShipCore && hasCustomsTools) {
+  // --- VISTA DEDICATA: SOLO TRADE & DOGANA (senza Ship Core e senza Track & Alert) ---
+  if (!hasShipCore && !hasTrackAlert && hasCustomsTools) {
     const quickTools = [
       { label: "Controllore Tratte", desc: "Regole Paperless, sigle e avvisi corrieri", icon: Globe },
       { label: "Validatore Indirizzi", desc: "Verifica via, civico, CAP e zone", icon: MagnifyingGlass },
@@ -118,7 +134,7 @@ export default function Dashboard() {
       <div className="space-y-6">
         <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-3">
           <div>
-            <div className="label-caps text-orange-600 mb-1">Dashboard · Trade & Dogana</div>
+            <div className="label-caps text-orange-600 mb-1">Dashboard · Trade &amp; Dogana</div>
             <h1 className="text-4xl sm:text-5xl font-black tracking-tighter text-slate-900" style={{ fontFamily: "Chivo" }}>
               Ciao, {user?.company_name?.split(" ")[0] || "Cliente"}.
             </h1>
@@ -127,7 +143,7 @@ export default function Dashboard() {
             to="/customs-tools"
             className="inline-flex items-center gap-2 bg-orange-600 hover:bg-orange-700 text-white px-5 h-11 rounded-sm font-semibold"
           >
-            <Globe size={18} weight="fill" /> Apri Trade & Dogana
+            <Globe size={18} weight="fill" /> Apri Trade &amp; Dogana
           </Link>
         </div>
 
@@ -229,76 +245,128 @@ export default function Dashboard() {
     );
   }
 
-  // --- VISTA STANDARD: SHIP CORE ---
+  const ctBadgeCount = ctSummary?.kpis?.badge_count ?? 0;
+
+  // --- VISTA OPERATIVA: SHIP CORE e/o TRACK & ALERT ---
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-3">
         <div>
-          <div className="label-caps text-orange-600 mb-1">Dashboard</div>
+          <div className="label-caps text-orange-600 mb-1">
+            {hasShipCore ? "Dashboard" : "Dashboard · Track & Alert"}
+          </div>
           <h1 className="text-4xl sm:text-5xl font-black tracking-tighter text-slate-900" style={{ fontFamily: "Chivo" }}>
             Ciao, {user?.company_name?.split(" ")[0] || "Cliente"}.
           </h1>
         </div>
-        <Link
-          to="/shipments/new"
-          data-testid="dashboard-new-shipment"
-          className="inline-flex items-center gap-2 bg-orange-600 hover:bg-orange-700 text-white px-5 h-11 rounded-sm font-semibold"
-        >
-          <Package size={18} weight="fill" /> Nuova Spedizione
-        </Link>
+        <div className="flex gap-2 flex-wrap">
+          {hasShipCore ? (
+            <Link
+              to="/shipments/new"
+              data-testid="dashboard-new-shipment"
+              className="inline-flex items-center gap-2 bg-orange-600 hover:bg-orange-700 text-white px-5 h-11 rounded-sm font-semibold"
+            >
+              <Package size={18} weight="fill" /> Nuova Spedizione
+            </Link>
+          ) : (
+            <>
+              {isResellerOrAdmin && (
+                <Link
+                  to="/imports"
+                  className="inline-flex items-center gap-2 bg-white hover:bg-slate-50 text-slate-900 border border-slate-200 px-4 h-11 rounded-sm font-semibold"
+                >
+                  <UploadSimple size={18} weight="bold" /> Importa Spedizioni
+                </Link>
+              )}
+              {hasTrackAlert && (
+                <Link
+                  to="/control-tower"
+                  className="inline-flex items-center gap-2 bg-orange-600 hover:bg-orange-700 text-white px-5 h-11 rounded-sm font-semibold"
+                >
+                  <ShieldWarning size={18} weight="fill" /> Apri Control Tower
+                </Link>
+              )}
+            </>
+          )}
+        </div>
       </div>
 
-      {/* Mini-Barra Preventivo Rapido */}
-      <form onSubmit={handleQuickQuoteSubmit} className="bg-white border-2 border-orange-200 rounded-sm p-4 shadow-sm flex flex-col lg:flex-row lg:items-center gap-3">
-        <div className="flex items-center gap-2 text-orange-700 font-black text-xs uppercase tracking-wider shrink-0">
-          <Lightning size={18} weight="fill" className="text-orange-600" />
-          Preventivo al Volo
-        </div>
-        <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 flex-1">
-          <div className="sm:col-span-5 flex items-center gap-2 border border-slate-200 rounded-sm px-2.5 h-10 bg-slate-50">
-            <CountryFlag code={quickCountry} />
-            <select
-              value={quickCountry}
-              onChange={(e) => setQuickCountry(e.target.value)}
-              className="w-full bg-transparent text-xs font-semibold text-slate-800 outline-none"
-            >
-              {COUNTRIES.map((c) => (
-                <option key={c.code} value={c.code}>
-                  {c.name} ({c.code})
-                </option>
-              ))}
-            </select>
+      {/* Mini-Barra Preventivo Rapido (solo se Ship Core è attivo) */}
+      {hasShipCore && (
+        <form onSubmit={handleQuickQuoteSubmit} className="bg-white border-2 border-orange-200 rounded-sm p-4 shadow-sm flex flex-col lg:flex-row lg:items-center gap-3">
+          <div className="flex items-center gap-2 text-orange-700 font-black text-xs uppercase tracking-wider shrink-0">
+            <Lightning size={18} weight="fill" className="text-orange-600" />
+            Preventivo al Volo
           </div>
-          <div className="sm:col-span-4">
-            <input
-              type="text"
-              value={quickCap}
-              onChange={(e) => setQuickCap(e.target.value)}
-              placeholder="CAP destinazione (es. 00100)"
-              className="w-full h-10 px-3 border border-slate-200 rounded-sm text-xs bg-white outline-none focus:border-orange-500"
-            />
+          <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 flex-1">
+            <div className="sm:col-span-5 flex items-center gap-2 border border-slate-200 rounded-sm px-2.5 h-10 bg-slate-50">
+              <CountryFlag code={quickCountry} />
+              <select
+                value={quickCountry}
+                onChange={(e) => setQuickCountry(e.target.value)}
+                className="w-full bg-transparent text-xs font-semibold text-slate-800 outline-none"
+              >
+                {COUNTRIES.map((c) => (
+                  <option key={c.code} value={c.code}>
+                    {c.name} ({c.code})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="sm:col-span-4">
+              <input
+                type="text"
+                value={quickCap}
+                onChange={(e) => setQuickCap(e.target.value)}
+                placeholder="CAP destinazione (es. 00100)"
+                className="w-full h-10 px-3 border border-slate-200 rounded-sm text-xs bg-white outline-none focus:border-orange-500"
+              />
+            </div>
+            <div className="sm:col-span-3 flex items-center border border-slate-200 rounded-sm px-3 h-10 bg-white">
+              <input
+                type="number"
+                min="0.1"
+                step="0.1"
+                value={quickWeight}
+                onChange={(e) => setQuickWeight(e.target.value)}
+                className="w-full text-xs font-bold text-slate-900 outline-none"
+              />
+              <span className="text-[11px] font-bold text-slate-400 ml-1">kg</span>
+            </div>
           </div>
-          <div className="sm:col-span-3 flex items-center border border-slate-200 rounded-sm px-3 h-10 bg-white">
-            <input
-              type="number"
-              min="0.1"
-              step="0.1"
-              value={quickWeight}
-              onChange={(e) => setQuickWeight(e.target.value)}
-              className="w-full text-xs font-bold text-slate-900 outline-none"
-            />
-            <span className="text-[11px] font-bold text-slate-400 ml-1">kg</span>
-          </div>
-        </div>
-        <button
-          type="submit"
-          className="inline-flex items-center justify-center gap-1.5 bg-slate-900 hover:bg-orange-600 text-white px-5 h-10 rounded-sm text-xs font-bold shrink-0 transition-colors"
-        >
-          Calcola Subito <ArrowRight size={14} />
-        </button>
-      </form>
+          <button
+            type="submit"
+            className="inline-flex items-center justify-center gap-1.5 bg-slate-900 hover:bg-orange-600 text-white px-5 h-10 rounded-sm text-xs font-bold shrink-0 transition-colors"
+          >
+            Calcola Subito <ArrowRight size={14} />
+          </button>
+        </form>
+      )}
 
-      {user?.billing_type === "prepaid" && (
+      {/* Banner Alert Control Tower se ci sono segnalazioni aperte */}
+      {hasTrackAlert && ctBadgeCount > 0 && (
+        <div className="bg-red-50 border-2 border-red-200 rounded-sm p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <ShieldWarning size={22} weight="fill" className="text-red-600 shrink-0 mt-0.5" />
+            <div className="text-xs text-red-950 space-y-0.5">
+              <div className="font-bold text-sm text-red-900">
+                Control Tower: {ctBadgeCount} {ctBadgeCount === 1 ? "segnalazione da gestire" : "segnalazioni da gestire"}
+              </div>
+              <div>
+                Giacenze, ritardi oltre 48h, blocchi doganali o istruzioni ricevute dai destinatari attendono la tua attenzione.
+              </div>
+            </div>
+          </div>
+          <Link
+            to="/control-tower"
+            className="inline-flex items-center justify-center gap-1.5 bg-red-600 hover:bg-red-700 text-white px-4 h-9 rounded-sm text-xs font-bold shrink-0"
+          >
+            Gestisci Ora <ArrowRight size={13} />
+          </Link>
+        </div>
+      )}
+
+      {hasShipCore && user?.billing_type === "prepaid" && (
         <div className="bg-gradient-to-r from-slate-900 to-slate-800 text-white rounded-sm p-6 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
           <div>
             <div className="label-caps text-slate-400 mb-1">Credito residuo</div>
@@ -316,8 +384,24 @@ export default function Dashboard() {
         <StatCard testid="stat-total" icon={Package} label="Spedizioni Totali" value={stats.tot} accent="bg-slate-100 text-slate-700" onClick={go("all")} />
         <StatCard testid="stat-transit" icon={Truck} label="In Transito" value={stats.inTransit} accent="bg-blue-100 text-blue-700" onClick={go("in_transit")} />
         <StatCard testid="stat-delivered" icon={CheckCircle} label="Consegnate" value={stats.delivered} accent="bg-green-100 text-green-700" onClick={go("delivered")} />
-        <StatCard testid="stat-customs" icon={Warning} label="In Dogana" value={stats.customs} accent="bg-yellow-100 text-yellow-700" onClick={go("in_customs")} />
-        <StatCard testid="stat-storage" icon={Archive} label="Giacenze" value={stats.storage} accent="bg-red-100 text-red-700" onClick={go("in_storage")} />
+        <StatCard
+          testid="stat-customs"
+          icon={Warning}
+          label="In Dogana"
+          value={stats.customs}
+          sub={hasTrackAlert ? "Apri Control Tower →" : undefined}
+          accent="bg-yellow-100 text-yellow-700"
+          onClick={hasTrackAlert ? goControlTower : go("in_customs")}
+        />
+        <StatCard
+          testid="stat-storage"
+          icon={Archive}
+          label="Giacenze / Anomalie"
+          value={stats.storage}
+          sub={hasTrackAlert ? "Apri Control Tower →" : undefined}
+          accent="bg-red-100 text-red-700"
+          onClick={hasTrackAlert ? goControlTower : go("in_storage")}
+        />
       </div>
 
       <div className="bg-white border border-slate-200 rounded-sm">
@@ -341,17 +425,40 @@ export default function Dashboard() {
               </tr>
             </thead>
             <tbody>
-              {ships.slice(0, 6).map((s) => (
-                <tr key={s.id} className="border-b border-slate-100 hover:bg-slate-50/60">
-                  <td className="px-5 py-3 font-mono text-xs">{s.tracking_number}</td>
-                  <td className="px-5 py-3 font-semibold">{s.carrier_name}</td>
-                  <td className="px-5 py-3">{s.recipient?.company_name}</td>
-                  <td className="px-5 py-3 font-semibold">€ {s.price.toFixed(2)}</td>
-                  <td className="px-5 py-3">
-                    <StatusBadge status={s.status} />
-                  </td>
-                </tr>
-              ))}
+              {ships.slice(0, 6).map((s) => {
+                const isImported = s.source_channel === "imported";
+                const importCost = Number(s.cost || s.reseller_cost || 0);
+                return (
+                  <tr key={s.id} className="border-b border-slate-100 hover:bg-slate-50/60">
+                    <td className="px-5 py-3 font-mono text-xs whitespace-nowrap">
+                      <Link to={`/shipments/${s.id}`} className="text-orange-600 font-semibold hover:underline">
+                        {s.tracking_number}
+                      </Link>
+                      {isImported && (
+                        <span className="ml-2 inline-block bg-indigo-50 text-indigo-800 border border-indigo-200 px-1.5 py-0.5 rounded-sm font-sans font-bold text-[10px] uppercase">
+                          Importata
+                        </span>
+                      )}
+                    </td>
+                    <td className="px-5 py-3 font-semibold">{s.carrier_name}</td>
+                    <td className="px-5 py-3">{s.recipient?.company_name}</td>
+                    <td className="px-5 py-3 font-semibold whitespace-nowrap">
+                      {isImported ? (
+                        importCost > 0 ? (
+                          <span className="text-slate-600">€ {importCost.toFixed(2)}</span>
+                        ) : (
+                          <span className="text-slate-400">—</span>
+                        )
+                      ) : (
+                        <>€ {Number(s.price || 0).toFixed(2)}</>
+                      )}
+                    </td>
+                    <td className="px-5 py-3">
+                      <StatusBadge status={s.status} />
+                    </td>
+                  </tr>
+                );
+              })}
               {ships.length === 0 && (
                 <tr>
                   <td colSpan={5} className="px-5 py-10 text-center text-slate-500">
@@ -374,8 +481,12 @@ export function StatusBadge({ status }) {
     out_for_delivery: { c: "bg-indigo-50 text-indigo-700 border-indigo-200", l: "In Consegna" },
     delivered: { c: "bg-green-50 text-green-700 border-green-200", l: "Consegnata" },
     in_customs: { c: "bg-yellow-50 text-yellow-800 border-yellow-200", l: "In Dogana" },
+    delay: { c: "bg-amber-50 text-amber-800 border-amber-200", l: "In Ritardo" },
     in_storage: { c: "bg-red-50 text-red-700 border-red-200", l: "Giacenza" },
+    giacenza: { c: "bg-red-50 text-red-700 border-red-200", l: "Giacenza" },
     exception: { c: "bg-red-50 text-red-700 border-red-200", l: "Anomalia" },
+    failed_attempt: { c: "bg-red-50 text-red-700 border-red-200", l: "Tentativo Fallito" },
+    address_error: { c: "bg-red-50 text-red-700 border-red-200", l: "Indirizzo Errato" },
     cancelled: { c: "bg-red-100 text-red-800 border-red-300", l: "Annullata" },
   };
   const m = map[status] || map.created;
