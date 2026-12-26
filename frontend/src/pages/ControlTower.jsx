@@ -21,14 +21,19 @@ import {
   HourglassHigh,
   EnvelopeOpen,
   Truck,
+  ArrowSquareOut,
+  MapPin,
+  Package,
+  ArrowRight,
+  X,
 } from "@phosphor-icons/react";
 
 const TICKET_BADGES = {
   open: { cls: "bg-red-50 text-red-700 border-red-200", label: "Aperta" },
   in_progress: { cls: "bg-amber-50 text-amber-800 border-amber-200", label: "In lavorazione" },
-  waiting_recipient: { cls: "bg-purple-50 text-purple-800 border-purple-200", label: "In attesa cliente" },
-  instructions_received: { cls: "bg-blue-50 text-blue-800 border-blue-200", label: "Istruzioni ricevute" },
-  resolved: { cls: "bg-emerald-50 text-emerald-800 border-emerald-200", label: "Risolta" },
+  waiting_recipient: { cls: "bg-purple-50 text-purple-700 border-purple-200", label: "In attesa cliente" },
+  instructions_received: { cls: "bg-blue-50 text-blue-700 border-blue-200", label: "Istruzioni ricevute" },
+  resolved: { cls: "bg-emerald-50 text-emerald-700 border-emerald-200", label: "Risolta" },
 };
 
 const RULE_OPTIONS = [
@@ -39,12 +44,61 @@ const RULE_OPTIONS = [
 ];
 
 const RULE_EVENTS = [
-  { key: "exception", label: "Giacenza / Tentativo fallito / Indirizzo errato" },
+  { key: "exception", label: "Giacenza / Tentativo fallito / Indirizzo errato / Reso" },
   { key: "in_customs", label: "Blocco o verifica doganale" },
+  { key: "ready_for_pickup", label: "Arrivata al Locker / Punto Ritiro (in attesa ritiro)" },
   { key: "delay", label: "Ritardo anomalo / Spedizione ferma (>48h)" },
   { key: "in_transit", label: "Partita / In transito" },
   { key: "delivered", label: "Consegnata" },
 ];
+
+const CARRIER_SUPPORT_FIELDS = [
+  { id: "brt", label: "BRT / DPD" },
+  { id: "gls", label: "GLS" },
+  { id: "poste", label: "Poste Italiane" },
+  { id: "dhl", label: "DHL Express" },
+  { id: "ups", label: "UPS" },
+  { id: "tnt", label: "FedEx" },
+];
+
+const AREA_LABELS = {
+  IT: "Italia",
+  EU: "Europa",
+  WORLD: "Mondo",
+};
+
+function getCarrierTrackingUrl(carrierId, trackingNumber, carrierShipmentId = null) {
+  const tn = (trackingNumber || "").trim();
+  const csid = (carrierShipmentId || "").trim();
+  if (!tn && !csid) return null;
+  const enc = encodeURIComponent(tn);
+  switch ((carrierId || "").toLowerCase()) {
+    case "brt": {
+      const shipDigits = csid.replace(/\D/g, "");
+      if (shipDigits.length >= 10 && shipDigits.length <= 14) {
+        return `https://vas.brt.it/vas/sped_det_show.hsm?referer=sped_numspe_par.htm&Nspediz=${encodeURIComponent(shipDigits)}`;
+      }
+      const tnDigits = tn.replace(/\D/g, "");
+      if (tnDigits.length === 12) {
+        return `https://vas.brt.it/vas/sped_det_show.hsm?referer=sped_numspe_par.htm&Nspediz=${encodeURIComponent(tnDigits)}`;
+      }
+      return `https://vas.brt.it/vas/sped_numspe_par.htm?lang=it`;
+    }
+    case "gls":
+      return `https://www.gls-italy.com/?option=com_gls&view=track_e_trace&mode=search&numero_spedizione=${enc}&tipo_codice=nazionale`;
+    case "poste":
+      return `https://www.poste.it/cerca/index.html#/risultati-spedizioni/${enc}`;
+    case "dhl":
+      return `https://www.dhl.com/it-it/home/tracking.html?tracking-id=${enc}&submit=1`;
+    case "ups":
+      return `https://www.ups.com/track?loc=it_IT&tracknum=${enc}`;
+    case "tnt":
+    case "fedex":
+      return `https://www.fedex.com/fedextrack/?trknbr=${enc}`;
+    default:
+      return null;
+  }
+}
 
 function formatSyncTime(iso) {
   if (!iso) return "Mai eseguito";
@@ -74,6 +128,7 @@ export default function ControlTower() {
     kpis: {
       open_exceptions: 0,
       in_customs: 0,
+      ready_for_pickup: 0,
       delayed: 0,
       waiting_recipient: 0,
       instructions_received: 0,
@@ -84,9 +139,11 @@ export default function ControlTower() {
   });
 
   const [activeFilter, setActiveFilter] = useState("all");
+  const [carrierFilter, setCarrierFilter] = useState("all");
+  const [areaFilter, setAreaFilter] = useState("all");
   const [searchQ, setSearchQ] = useState("");
 
-  // Dialog preferenze notifiche
+  // Dialog preferenze notifiche + email filiali corrieri
   const [prefsOpen, setPrefsOpen] = useState(false);
   const [prefsSaving, setPrefsSaving] = useState(false);
   const [prefs, setPrefs] = useState({
@@ -94,23 +151,38 @@ export default function ControlTower() {
     rules: {
       exception: "both",
       in_customs: "reseller_only",
+      ready_for_pickup: "reseller_only",
       delay: "reseller_only",
       in_transit: "none",
       delivered: "none",
     },
+    carrier_support_emails: {
+      brt: "",
+      gls: "",
+      poste: "",
+      dhl: "",
+      ups: "",
+      tnt: "",
+    },
   });
 
-  // Dialog testo svincolo corriere
-  const [carrierTextOpen, setCarrierTextOpen] = useState(false);
+  // Dialog testo + invio email svincolo corriere
+  const [carrierModalAlert, setCarrierModalAlert] = useState(null);
+  const [carrierEmail, setCarrierEmail] = useState("");
+  const [carrierSubject, setCarrierSubject] = useState("");
   const [carrierText, setCarrierText] = useState("");
+  const [carrierCcReseller, setCarrierCcReseller] = useState(true);
+  const [carrierSending, setCarrierSending] = useState(false);
 
   // Dialog nota interna
   const [noteAlert, setNoteAlert] = useState(null);
   const [noteValue, setNoteValue] = useState("");
   const [noteSaving, setNoteSaving] = useState(false);
 
-  // Stato invio email singolo alert
+  // Stati azioni singole
   const [notifyingId, setNotifyingId] = useState("");
+  const [remindingId, setRemindingId] = useState("");
+  const [monitoringReturnId, setMonitoringReturnId] = useState("");
 
   const loadSummary = async () => {
     setLoading(true);
@@ -133,7 +205,7 @@ export default function ControlTower() {
     try {
       const r = await api.post("/control-tower/sync");
       toast.success(
-        `Tracking aggiornati: ${r.data.synced ?? 0} · Nuove anomalie: ${r.data.new_alerts ?? 0}`
+        `Tracking aggiornati: ${r.data.synced ?? 0} · Nuove segnalazioni: ${r.data.new_alerts ?? 0}`
       );
       await loadSummary();
     } catch (err) {
@@ -151,10 +223,20 @@ export default function ControlTower() {
         rules: {
           exception: "both",
           in_customs: "reseller_only",
+          ready_for_pickup: "reseller_only",
           delay: "reseller_only",
           in_transit: "none",
           delivered: "none",
           ...(r.data.rules || {}),
+        },
+        carrier_support_emails: {
+          brt: "",
+          gls: "",
+          poste: "",
+          dhl: "",
+          ups: "",
+          tnt: "",
+          ...(r.data.carrier_support_emails || {}),
         },
       });
       setPrefsOpen(true);
@@ -168,7 +250,7 @@ export default function ControlTower() {
     setPrefsSaving(true);
     try {
       await api.put("/control-tower/preferences", prefs);
-      toast.success("Regole di notifica salvate");
+      toast.success("Regole e indirizzi assistenza corrieri salvati");
       setPrefsOpen(false);
     } catch (err) {
       toast.error(err?.response?.data?.detail || "Errore salvataggio preferenze");
@@ -190,11 +272,44 @@ export default function ControlTower() {
     }
   };
 
-  const openCarrierInstructions = async (aid) => {
+  const remindPickup = async (aid) => {
+    setRemindingId(aid);
     try {
-      const r = await api.get(`/control-tower/alerts/${aid}/carrier-instructions`);
+      const r = await api.post(`/control-tower/alerts/${aid}/remind-pickup`);
+      toast.success(`Promemoria ritiro inviato a ${r.data.sent_to}`);
+      await loadSummary();
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || "Errore invio promemoria ritiro");
+    } finally {
+      setRemindingId("");
+    }
+  };
+
+  const monitorReturn = async (alertObj) => {
+    setMonitoringReturnId(alertObj.id);
+    try {
+      const r = await api.post(`/control-tower/alerts/${alertObj.id}/monitor-return`);
+      toast.success(
+        r.data.already_existed
+          ? `Reso ${r.data.tracking_number} già collegato`
+          : `Reso ${r.data.tracking_number} aggiunto al monitoraggio`
+      );
+      await loadSummary();
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || "Errore attivazione monitoraggio reso");
+    } finally {
+      setMonitoringReturnId("");
+    }
+  };
+
+  const openCarrierInstructions = async (alertObj) => {
+    try {
+      const r = await api.get(`/control-tower/alerts/${alertObj.id}/carrier-instructions`);
+      setCarrierModalAlert(alertObj);
       setCarrierText(r.data.text || "");
-      setCarrierTextOpen(true);
+      setCarrierSubject(r.data.subject || `Istruzioni svincolo — ${alertObj.tracking_number}`);
+      setCarrierEmail(r.data.carrier_support_email || "");
+      setCarrierCcReseller(true);
     } catch (err) {
       toast.error(err?.response?.data?.detail || "Errore generazione testo svincolo");
     }
@@ -206,6 +321,30 @@ export default function ControlTower() {
       toast.success("Testo svincolo copiato negli appunti");
     } catch {
       toast.error("Copia non riuscita");
+    }
+  };
+
+  const sendCarrierEmail = async () => {
+    if (!carrierModalAlert) return;
+    if (!carrierEmail.trim()) {
+      toast.error("Inserisci l'indirizzo email della filiale o dell'assistenza corriere");
+      return;
+    }
+    setCarrierSending(true);
+    try {
+      const r = await api.post(`/control-tower/alerts/${carrierModalAlert.id}/send-carrier-instructions`, {
+        to_email: carrierEmail.trim(),
+        subject: carrierSubject.trim(),
+        text: carrierText,
+        cc_reseller: carrierCcReseller,
+      });
+      toast.success(`Email di svincolo inviata a ${r.data.sent_to}`);
+      setCarrierModalAlert(null);
+      await loadSummary();
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || "Errore invio email al corriere");
+    } finally {
+      setCarrierSending(false);
     }
   };
 
@@ -230,24 +369,36 @@ export default function ControlTower() {
   };
 
   const resolveAlert = async (aid) => {
-    if (!window.confirm("Segnare questa anomalia come risolta?")) return;
+    if (!window.confirm("Segnare questa segnalazione come risolta?")) return;
     try {
       await api.patch(`/control-tower/alerts/${aid}`, { ticket_status: "resolved" });
-      toast.success("Anomalia segnata come risolta");
+      toast.success("Segnalazione segnata come risolta");
       await loadSummary();
     } catch (err) {
-      toast.error(err?.response?.data?.detail || "Errore chiusura anomalia");
+      toast.error(err?.response?.data?.detail || "Errore chiusura segnalazione");
     }
+  };
+
+  const hasSubFilters = carrierFilter !== "all" || areaFilter !== "all" || searchQ.trim() !== "" || activeFilter !== "all";
+
+  const resetFilters = () => {
+    setActiveFilter("all");
+    setCarrierFilter("all");
+    setAreaFilter("all");
+    setSearchQ("");
   };
 
   const filteredAlerts = useMemo(() => {
     const list = summary.alerts || [];
     return list.filter((a) => {
       const isOpenState = ["open", "in_progress"].includes(a.ticket_status);
-      if (activeFilter === "exceptions" && !(isOpenState && !["in_customs", "delay"].includes(a.status))) {
+      if (activeFilter === "exceptions" && !(isOpenState && !["in_customs", "delay", "ready_for_pickup"].includes(a.status))) {
         return false;
       }
       if (activeFilter === "in_customs" && !(isOpenState && a.status === "in_customs")) {
+        return false;
+      }
+      if (activeFilter === "ready_for_pickup" && a.status !== "ready_for_pickup") {
         return false;
       }
       if (activeFilter === "delayed" && !(isOpenState && a.status === "delay")) {
@@ -259,17 +410,25 @@ export default function ControlTower() {
       if (activeFilter === "instructions_received" && a.ticket_status !== "instructions_received") {
         return false;
       }
+      if (carrierFilter !== "all" && (a.carrier_id || "").toLowerCase() !== carrierFilter) {
+        return false;
+      }
+      if (areaFilter !== "all" && (a.macro_area || "IT") !== areaFilter) {
+        return false;
+      }
       if (!searchQ.trim()) return true;
       const t = searchQ.toLowerCase();
       return (
         a.tracking_number?.toLowerCase().includes(t) ||
+        a.return_tracking_number?.toLowerCase().includes(t) ||
         a.carrier_name?.toLowerCase().includes(t) ||
         a.recipient_name?.toLowerCase().includes(t) ||
+        a.recipient_city?.toLowerCase().includes(t) ||
         a.status_label?.toLowerCase().includes(t) ||
         a.internal_note?.toLowerCase().includes(t)
       );
     });
-  }, [summary.alerts, activeFilter, searchQ]);
+  }, [summary.alerts, activeFilter, carrierFilter, areaFilter, searchQ]);
 
   const kpis = summary.kpis || {};
 
@@ -282,7 +441,7 @@ export default function ControlTower() {
             Control Tower
           </h1>
           <p className="text-sm text-slate-500 mt-1">
-            Monitoraggio proattivo di anomalie, giacenze, blocchi doganali e ritardi oltre 48h.
+            Monitoraggio proattivo di anomalie, giacenze, locker/punti ritiro, dogane e ritardi oltre 48h.
           </p>
         </div>
         <div className="flex items-center gap-2.5 flex-wrap">
@@ -301,14 +460,14 @@ export default function ControlTower() {
           </Button>
           {isResellerOrAdmin && (
             <Button variant="outline" onClick={openPrefs} className="rounded-sm h-11">
-              <GearSix size={16} className="mr-2" /> Regole Notifiche
+              <GearSix size={16} className="mr-2" /> Regole &amp; Email Corrieri
             </Button>
           )}
         </div>
       </div>
 
-      {/* 6 KPI Operativi cliccabili */}
-      <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
+      {/* 7 KPI Operativi cliccabili */}
+      <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-7 gap-3">
         <KpiCard
           active={activeFilter === "exceptions"}
           onClick={() => setActiveFilter(activeFilter === "exceptions" ? "all" : "exceptions")}
@@ -317,6 +476,15 @@ export default function ControlTower() {
           value={kpis.open_exceptions ?? 0}
           accent="bg-red-100 text-red-700"
           borderActive="border-red-500 ring-1 ring-red-200"
+        />
+        <KpiCard
+          active={activeFilter === "ready_for_pickup"}
+          onClick={() => setActiveFilter(activeFilter === "ready_for_pickup" ? "all" : "ready_for_pickup")}
+          icon={MapPin}
+          label="Al Locker / Point"
+          value={kpis.ready_for_pickup ?? 0}
+          accent="bg-teal-100 text-teal-700"
+          borderActive="border-teal-500 ring-1 ring-teal-200"
         />
         <KpiCard
           active={activeFilter === "in_customs"}
@@ -366,12 +534,13 @@ export default function ControlTower() {
         />
       </div>
 
-      {/* Barra filtri e ricerca */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+      {/* Barra filtri: Stato + Corriere + Macroarea + Ricerca */}
+      <div className="bg-white border border-slate-200 rounded-sm p-3.5 space-y-3">
         <div className="flex gap-1.5 flex-wrap">
           {[
             ["all", `Tutte aperte (${(summary.alerts || []).length})`],
             ["exceptions", "Giacenze / Anomalie"],
+            ["ready_for_pickup", "Al Locker / Point"],
             ["in_customs", "In Dogana"],
             ["delayed", "Ferme >48h"],
             ["waiting_recipient", "Attesa Cliente"],
@@ -381,7 +550,7 @@ export default function ControlTower() {
               key={k}
               type="button"
               onClick={() => setActiveFilter(k)}
-              className={`text-xs px-3 h-9 rounded-sm font-semibold border transition-colors ${
+              className={`text-xs px-3 h-8 rounded-sm font-semibold border transition-colors ${
                 activeFilter === k
                   ? "bg-slate-900 text-white border-slate-900"
                   : "bg-white text-slate-600 border-slate-200 hover:bg-slate-50"
@@ -391,13 +560,55 @@ export default function ControlTower() {
             </button>
           ))}
         </div>
-        <div className="w-full sm:w-64">
-          <Input
-            value={searchQ}
-            onChange={(e) => setSearchQ(e.target.value)}
-            placeholder="Filtra tracking, destinatario…"
-            className="h-9 rounded-sm text-xs"
-          />
+
+        <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 pt-2 border-t border-slate-100">
+          <div className="flex items-center gap-2 flex-wrap">
+            <select
+              value={carrierFilter}
+              onChange={(e) => setCarrierFilter(e.target.value)}
+              aria-label="Filtra per corriere"
+              className="h-9 border border-slate-200 rounded-sm px-2.5 text-xs font-semibold bg-white text-slate-700"
+            >
+              <option value="all">Corriere: Tutti</option>
+              <option value="brt">BRT / DPD</option>
+              <option value="gls">GLS</option>
+              <option value="poste">Poste Italiane</option>
+              <option value="dhl">DHL Express</option>
+              <option value="ups">UPS</option>
+              <option value="tnt">FedEx</option>
+            </select>
+
+            <select
+              value={areaFilter}
+              onChange={(e) => setAreaFilter(e.target.value)}
+              aria-label="Filtra per macroarea"
+              className="h-9 border border-slate-200 rounded-sm px-2.5 text-xs font-semibold bg-white text-slate-700"
+            >
+              <option value="all">Area: Tutte</option>
+              <option value="IT">Italia (Domestico)</option>
+              <option value="EU">Europa</option>
+              <option value="WORLD">Mondo (Extra-EU)</option>
+            </select>
+          </div>
+
+          <div className="flex-1 sm:max-w-xs sm:ml-auto flex items-center gap-2">
+            <Input
+              value={searchQ}
+              onChange={(e) => setSearchQ(e.target.value)}
+              placeholder="Cerca tracking, reso, destinatario, città…"
+              className="h-9 rounded-sm text-xs"
+            />
+            {hasSubFilters && (
+              <button
+                type="button"
+                onClick={resetFilters}
+                title="Azzera filtri"
+                className="inline-flex items-center gap-1 text-xs font-semibold text-orange-600 hover:text-orange-700 whitespace-nowrap px-2"
+              >
+                <X size={13} /> Reset
+              </button>
+            )}
+          </div>
         </div>
       </div>
 
@@ -405,14 +616,14 @@ export default function ControlTower() {
       <div className="space-y-3">
         {loading ? (
           <div className="bg-white border border-slate-200 rounded-sm p-10 text-center text-sm text-slate-500">
-            Caricamento coda anomalie…
+            Caricamento coda operativa…
           </div>
         ) : filteredAlerts.length === 0 ? (
           <div className="bg-white border border-slate-200 rounded-sm p-12 text-center space-y-2">
             <CheckCircle size={36} weight="fill" className="mx-auto text-emerald-500" />
-            <div className="font-bold text-slate-900">Nessuna anomalia aperta in questa vista</div>
+            <div className="font-bold text-slate-900">Nessuna segnalazione aperta in questa vista</div>
             <p className="text-xs text-slate-500">
-              Tutte le spedizioni monitorate procedono regolarmente oppure sono già state risolte.
+              Tutte le spedizioni monitorate procedono regolarmente oppure i filtri selezionati non hanno corrispondenze.
             </p>
           </div>
         ) : (
@@ -421,11 +632,24 @@ export default function ControlTower() {
             const ins = a.recipient_instructions;
             const isDelay = a.status === "delay";
             const isCustoms = a.status === "in_customs";
-            const leftBorder = isCustoms
+            const isLocker = a.status === "ready_for_pickup";
+            const isReturn = a.status === "return_to_sender";
+
+            const leftBorder = isLocker
+              ? "border-l-teal-600"
+              : isCustoms
               ? "border-l-orange-500"
               : isDelay
               ? "border-l-amber-500"
+              : isReturn
+              ? "border-l-rose-700"
               : "border-l-red-600";
+
+            const carrierTrackUrl = getCarrierTrackingUrl(
+              a.carrier_id,
+              a.tracking_number,
+              a.carrier_shipment_id
+            );
 
             return (
               <div
@@ -433,7 +657,7 @@ export default function ControlTower() {
                 className={`bg-white border border-slate-200 border-l-4 ${leftBorder} rounded-sm p-4 space-y-3`}
               >
                 <div className="flex flex-col lg:flex-row lg:items-start lg:justify-between gap-3">
-                  <div className="space-y-1 min-w-0">
+                  <div className="space-y-1.5 min-w-0">
                     <div className="flex items-center gap-2 flex-wrap">
                       <Link
                         to={`/shipments/${a.shipment_id}`}
@@ -444,9 +668,26 @@ export default function ControlTower() {
                       <span className="text-xs font-bold bg-slate-100 text-slate-800 px-2 py-0.5 rounded-sm">
                         {a.carrier_name}
                       </span>
-                      <span className={`text-[11px] font-bold px-2 py-0.5 rounded-sm border ${tb.cls}`}>
-                        {tb.label}
-                      </span>
+                      {a.macro_area && (
+                        <span className="text-[10px] font-bold uppercase bg-slate-50 text-slate-600 border border-slate-200 px-1.5 py-0.5 rounded-sm">
+                          {AREA_LABELS[a.macro_area] || a.macro_area}
+                          {a.recipient_country && a.macro_area !== "IT" ? ` · ${a.recipient_country}` : ""}
+                        </span>
+                      )}
+                      {isLocker ? (
+                        <span className="text-[11px] font-bold px-2 py-0.5 rounded-sm border bg-teal-50 text-teal-800 border-teal-200">
+                          Al Locker / Point
+                          {typeof a.days_waiting_pickup === "number" ? ` · ${a.days_waiting_pickup}g` : ""}
+                        </span>
+                      ) : isReturn ? (
+                        <span className="text-[11px] font-bold px-2 py-0.5 rounded-sm border bg-rose-50 text-rose-800 border-rose-200">
+                          Reso al mittente
+                        </span>
+                      ) : (
+                        <span className={`text-[11px] font-bold px-2 py-0.5 rounded-sm border ${tb.cls}`}>
+                          {tb.label}
+                        </span>
+                      )}
                       <span className="text-xs font-semibold text-slate-700">
                         · {a.status_label}
                       </span>
@@ -455,7 +696,8 @@ export default function ControlTower() {
                     <div className="text-xs text-slate-600 flex items-center gap-3 flex-wrap">
                       <span>
                         Destinatario: <b className="text-slate-900">{a.recipient_name || "—"}</b>
-                        {a.recipient_email ? ` (${a.recipient_email})` : ""}
+                        {a.recipient_city ? ` (${a.recipient_city})` : ""}
+                        {a.recipient_email ? ` · ${a.recipient_email}` : ""}
                       </span>
                       {a.estimated_delivery && (
                         <span>
@@ -471,6 +713,49 @@ export default function ControlTower() {
                       </div>
                     )}
 
+                    {/* Riquadro Codice Reso Collegato */}
+                    {a.return_tracking_number && (
+                      <div className="inline-flex items-center gap-2.5 flex-wrap bg-rose-50 border border-rose-200 text-rose-950 px-2.5 py-1.5 rounded-sm text-xs mt-1">
+                        <span>
+                          Codice spedizione di reso: <b className="font-mono">{a.return_tracking_number}</b>
+                        </span>
+                        {a.return_shipment_id ? (
+                          <Link
+                            to={`/shipments/${a.return_shipment_id}`}
+                            className="inline-flex items-center gap-1 font-bold text-rose-700 hover:text-rose-900 underline"
+                          >
+                            Apri spedizione reso <ArrowRight size={12} />
+                          </Link>
+                        ) : (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={monitoringReturnId === a.id}
+                            onClick={() => monitorReturn(a)}
+                            className="h-7 px-2.5 text-[11px] font-bold border-rose-300 bg-white text-rose-800 hover:bg-rose-100 rounded-sm"
+                          >
+                            <Package size={13} className="mr-1" />
+                            {monitoringReturnId === a.id ? "Attivazione…" : `Monitora Reso (${a.return_tracking_number})`}
+                          </Button>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Conferme invio promemoria / svincolo */}
+                    <div className="flex items-center gap-3 flex-wrap">
+                      {a.pickup_reminder_sent_at && (
+                        <span className="text-[11px] text-teal-700 font-medium">
+                          ✓ Promemoria ritiro inviato ({formatSyncTime(a.pickup_reminder_sent_at)}
+                          {a.pickup_reminder_count > 1 ? ` · ${a.pickup_reminder_count}x` : ""})
+                        </span>
+                      )}
+                      {a.carrier_notified_at && (
+                        <span className="text-[11px] text-blue-700 font-medium">
+                          ✓ Email svincolo inviata a {a.carrier_notified_to} ({formatSyncTime(a.carrier_notified_at)})
+                        </span>
+                      )}
+                    </div>
+
                     {a.internal_note && (
                       <div className="text-xs bg-amber-50 border border-amber-200 text-amber-950 px-2.5 py-1.5 rounded-sm mt-1">
                         <b>Nota interna:</b> {a.internal_note}
@@ -479,21 +764,49 @@ export default function ControlTower() {
                   </div>
 
                   <div className="flex items-center gap-2 flex-wrap shrink-0">
+                    {isResellerOrAdmin && carrierTrackUrl && (
+                      <a
+                        href={carrierTrackUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        title="Apri tracking sul sito ufficiale del corriere"
+                        className="inline-flex items-center justify-center gap-1 px-2.5 h-8 rounded-sm border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium transition-colors"
+                      >
+                        <ArrowSquareOut size={14} />
+                        Sito Corriere
+                      </a>
+                    )}
+
+                    {isLocker ? (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={remindingId === a.id || !a.recipient_email}
+                        onClick={() => remindPickup(a.id)}
+                        title={!a.recipient_email ? "Email destinatario non presente" : "Invia email promemoria per il ritiro al Locker / Punto Ritiro"}
+                        className="rounded-sm text-xs h-8 border-teal-300 text-teal-800 hover:bg-teal-50"
+                      >
+                        <PaperPlaneTilt size={14} className="mr-1.5" />
+                        {remindingId === a.id ? "Invio…" : "Ricorda Ritiro"}
+                      </Button>
+                    ) : (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={notifyingId === a.id || !a.recipient_email}
+                        onClick={() => notifyRecipient(a.id)}
+                        title={!a.recipient_email ? "Email destinatario non presente" : "Invia email con modulo sblocco al destinatario"}
+                        className="rounded-sm text-xs h-8"
+                      >
+                        <PaperPlaneTilt size={14} className="mr-1.5" />
+                        {notifyingId === a.id ? "Invio…" : "Chiedi al Destinatario"}
+                      </Button>
+                    )}
+
                     <Button
                       size="sm"
                       variant="outline"
-                      disabled={notifyingId === a.id || !a.recipient_email}
-                      onClick={() => notifyRecipient(a.id)}
-                      title={!a.recipient_email ? "Email destinatario non presente" : "Invia email con modulo sblocco al destinatario"}
-                      className="rounded-sm text-xs h-8"
-                    >
-                      <PaperPlaneTilt size={14} className="mr-1.5" />
-                      {notifyingId === a.id ? "Invio…" : "Chiedi al Destinatario"}
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() => openCarrierInstructions(a.id)}
+                      onClick={() => openCarrierInstructions(a)}
                       className="rounded-sm text-xs h-8"
                     >
                       <Copy size={14} className="mr-1.5" /> Svincolo Corriere
@@ -540,13 +853,13 @@ export default function ControlTower() {
         )}
       </div>
 
-      {/* Dialog Regole Notifiche */}
+      {/* Dialog Regole Notifiche & Email Assistenza Corrieri */}
       <Dialog open={prefsOpen} onOpenChange={setPrefsOpen}>
-        <DialogContent className="rounded-sm max-w-lg">
+        <DialogContent className="rounded-sm max-w-xl max-h-[88vh] overflow-y-auto">
           <DialogHeader>
-            <DialogTitle style={{ fontFamily: "Chivo" }}>Regole Notifiche Email · Control Tower</DialogTitle>
+            <DialogTitle style={{ fontFamily: "Chivo" }}>Regole Notifiche &amp; Rubrica Corrieri</DialogTitle>
           </DialogHeader>
-          <form onSubmit={savePrefs} className="space-y-4 text-sm">
+          <form onSubmit={savePrefs} className="space-y-5 text-sm">
             <div>
               <Label className="label-caps">Nome Mittente / Brand nelle Email al Destinatario</Label>
               <Input
@@ -557,7 +870,7 @@ export default function ControlTower() {
               />
             </div>
 
-            <div className="space-y-3 border-t border-slate-200 pt-3">
+            <div className="space-y-2.5 border-t border-slate-200 pt-3">
               <div className="label-caps text-slate-600">Chi avvisare per ogni evento</div>
               {RULE_EVENTS.map((ev) => (
                 <div key={ev.key} className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
@@ -579,33 +892,110 @@ export default function ControlTower() {
               ))}
             </div>
 
+            <div className="space-y-2.5 border-t border-slate-200 pt-3">
+              <div className="label-caps text-slate-600">Email Filiali / Assistenza Corrieri (per invio svincolo 1-clic)</div>
+              <p className="text-xs text-slate-500">
+                Indirizzi precompilati automaticamente quando clicchi <b>Svincolo Corriere</b> su un&apos;anomalia.
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                {CARRIER_SUPPORT_FIELDS.map((cf) => (
+                  <div key={cf.id}>
+                    <Label className="text-[11px] font-bold text-slate-700">{cf.label}</Label>
+                    <Input
+                      type="email"
+                      value={prefs.carrier_support_emails?.[cf.id] || ""}
+                      onChange={(e) =>
+                        setPrefs({
+                          ...prefs,
+                          carrier_support_emails: {
+                            ...(prefs.carrier_support_emails || {}),
+                            [cf.id]: e.target.value,
+                          },
+                        })
+                      }
+                      placeholder={`assistenza@${cf.id}.it`}
+                      className="mt-1 rounded-sm h-9 text-xs"
+                    />
+                  </div>
+                ))}
+              </div>
+            </div>
+
             <div className="flex justify-end gap-2 pt-2">
               <Button type="button" variant="outline" onClick={() => setPrefsOpen(false)} className="rounded-sm">
                 Annulla
               </Button>
               <Button type="submit" disabled={prefsSaving} className="bg-orange-600 hover:bg-orange-700 rounded-sm">
-                {prefsSaving ? "Salvataggio…" : "Salva Regole"}
+                {prefsSaving ? "Salvataggio…" : "Salva Impostazioni"}
               </Button>
             </div>
           </form>
         </DialogContent>
       </Dialog>
 
-      {/* Dialog Testo Svincolo Corriere */}
-      <Dialog open={carrierTextOpen} onOpenChange={setCarrierTextOpen}>
+      {/* Dialog Testo & Invio Email Svincolo Corriere */}
+      <Dialog open={!!carrierModalAlert} onOpenChange={(o) => !o && setCarrierModalAlert(null)}>
         <DialogContent className="rounded-sm max-w-lg">
           <DialogHeader>
-            <DialogTitle style={{ fontFamily: "Chivo" }}>Testo Svincolo per il Corriere</DialogTitle>
+            <DialogTitle style={{ fontFamily: "Chivo" }}>
+              Svincolo Corriere · {carrierModalAlert?.tracking_number}
+            </DialogTitle>
           </DialogHeader>
-          <div className="space-y-3">
-            <Textarea value={carrierText} onChange={(e) => setCarrierText(e.target.value)} rows={12} className="font-mono text-xs rounded-sm" />
-            <div className="flex justify-end gap-2">
-              <Button variant="outline" onClick={() => setCarrierTextOpen(false)} className="rounded-sm">
-                Chiudi
-              </Button>
-              <Button onClick={copyCarrierText} className="bg-slate-900 hover:bg-slate-800 rounded-sm">
+          <div className="space-y-3 text-sm">
+            <div>
+              <Label className="label-caps">Email Filiale / Assistenza {carrierModalAlert?.carrier_name}</Label>
+              <Input
+                type="email"
+                value={carrierEmail}
+                onChange={(e) => setCarrierEmail(e.target.value)}
+                placeholder="Inserisci email filiale o configura in Regole & Email Corrieri"
+                className="mt-1 rounded-sm h-9 text-xs"
+              />
+            </div>
+            <div>
+              <Label className="label-caps">Oggetto Email</Label>
+              <Input
+                value={carrierSubject}
+                onChange={(e) => setCarrierSubject(e.target.value)}
+                className="mt-1 rounded-sm h-9 text-xs"
+              />
+            </div>
+            <div>
+              <Label className="label-caps">Testo Comunicazione</Label>
+              <Textarea
+                value={carrierText}
+                onChange={(e) => setCarrierText(e.target.value)}
+                rows={10}
+                className="mt-1 font-mono text-xs rounded-sm"
+              />
+            </div>
+            <label className="flex items-center gap-2 text-xs text-slate-600 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={carrierCcReseller}
+                onChange={(e) => setCarrierCcReseller(e.target.checked)}
+                className="rounded-sm"
+              />
+              Invia una copia di conferma all&apos;email notifiche della mia agenzia
+            </label>
+            <div className="flex items-center justify-between gap-2 pt-2 flex-wrap">
+              <Button type="button" variant="outline" onClick={copyCarrierText} className="rounded-sm text-xs">
                 <Copy size={15} className="mr-1.5" /> Copia Testo
               </Button>
+              <div className="flex items-center gap-2">
+                <Button type="button" variant="outline" onClick={() => setCarrierModalAlert(null)} className="rounded-sm text-xs">
+                  Chiudi
+                </Button>
+                <Button
+                  type="button"
+                  onClick={sendCarrierEmail}
+                  disabled={carrierSending || !carrierEmail.trim()}
+                  className="bg-orange-600 hover:bg-orange-700 text-white rounded-sm text-xs"
+                >
+                  <PaperPlaneTilt size={15} className="mr-1.5" />
+                  {carrierSending ? "Invio…" : "Invia Svincolo via Email"}
+                </Button>
+              </div>
             </div>
           </div>
         </DialogContent>
@@ -647,12 +1037,12 @@ function KpiCard({ icon: Icon, label, value, accent, active, borderActive, onCli
     <button
       type="button"
       onClick={onClick}
-      className={`text-left bg-white border rounded-sm p-4 transition-all hover:shadow-sm ${
+      className={`text-left bg-white border rounded-sm p-3.5 transition-all hover:shadow-sm ${
         active ? borderActive : "border-slate-200 hover:border-slate-300"
       }`}
     >
-      <div className="flex items-center justify-between mb-2">
-        <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">{label}</div>
+      <div className="flex items-center justify-between mb-2 gap-1">
+        <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500 leading-tight">{label}</div>
         <div className={`w-7 h-7 rounded-sm flex items-center justify-center shrink-0 ${accent}`}>
           <Icon size={15} weight="fill" />
         </div>
