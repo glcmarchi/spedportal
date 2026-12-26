@@ -349,6 +349,33 @@ def _extract_brt_estimated_delivery(tt: Dict[str, Any], bolla: Dict[str, Any], d
     return None
 
 
+def _extract_brt_shipment_id(tt: Dict[str, Any], bolla: Dict[str, Any], dati_sped: Dict[str, Any]) -> Optional[str]:
+    """Estrae il numero spedizione BRT a 12 cifre (Nspediz) per il link diretto su vas.brt.it senza login."""
+    candidates = [
+        dati_sped.get("spedizione_id"),
+        dati_sped.get("numero_spedizione"),
+        bolla.get("spedizione_id"),
+        bolla.get("numero_spedizione"),
+        tt.get("spedizione_id"),
+    ]
+    for raw in candidates:
+        digits = re.sub(r"\D", "", str(raw or ""))
+        if 10 <= len(digits) <= 14:
+            return digits.zfill(12) if len(digits) < 12 else digits
+    return None
+
+
+def _extract_brt_return_tracking(events: List[Dict[str, Any]]) -> Optional[str]:
+    for ev in events:
+        lbl = ev.get("label") or ""
+        low = lbl.lower()
+        if any(k in low for k in ("reso", "restituit", "rientro")):
+            m = re.search(r"(?:spediz(?:ione)?|codice|rif\.?|collo)\s*:?\s*([0-9]{12,18})", lbl, flags=re.IGNORECASE)
+            if m:
+                return m.group(1)
+    return None
+
+
 def _extract_brt_events_list(tt: Dict[str, Any]) -> List[Dict[str, Any]]:
     raw = tt.get("lista_eventi")
     if not raw and isinstance(tt.get("bolla"), dict):
@@ -370,20 +397,43 @@ def _extract_brt_events_list(tt: Dict[str, Any]) -> List[Dict[str, Any]]:
 
 
 def _classify_brt_status(events: List[Dict[str, Any]], dati_consegna: Dict[str, Any]) -> str:
+    latest = (events[0].get("label") or "").lower() if events else ""
+
+    if latest:
+        # 1) Reso al mittente
+        if any(k in latest for k in ("restituit", "reso al mittente", "rientro al mittente", "ritorno al mittente")):
+            return "return_to_sender"
+
+        # 2) Consegnata al Locker / Fermopoint / Punto Ritiro ma non ancora ritirata dal cliente
+        pickup_point_hints = (
+            "fermopoint", "fermo point", "pudo", "locker", "punto di ritiro",
+            "punto ritiro", "disponibile per il ritiro", "pronta per il ritiro",
+            "pronto per il ritiro", "in attesa di ritiro", "fermo deposito",
+            "consegnata al punto", "consegnato al punto", "presso il punto",
+        )
+        collected_hints = (
+            "ritirata dal destinatario", "ritirato dal destinatario",
+            "ritiro effettuato", "consegnata al destinatario", "consegnato al destinatario",
+        )
+        if any(k in latest for k in pickup_point_hints) and not any(c in latest for c in collected_hints):
+            return "ready_for_pickup"
+
+    # 3) Consegnata (al destinatario finale)
     if (dati_consegna.get("data_consegna_merce") or "").strip():
         return "delivered"
 
     for ev in events:
         low = (ev.get("label") or "").lower()
+        if any(k in low for k in ("fermopoint", "fermo point", "pudo", "locker", "fermo deposito", "punto di ritiro", "punto ritiro")):
+            continue
         if ("consegnat" in low or "delivered" in low) and not any(
-            neg in low for neg in ("mancata consegna", "non consegnat", "tentativo", "in consegna")
+            neg in low for neg in ("mancata consegna", "non consegnat", "tentativo", "in consegna", "restituit")
         ):
             return "delivered"
 
     if not events:
         return "in_transit"
 
-    latest = (events[0].get("label") or "").lower()
     if any(k in latest for k in ("giacenza", "mancata consegna", "non consegnat", "assente", "indirizzo", "rifiutat", "blocc", "anomalia")):
         return "exception"
     if any(k in latest for k in ("dogana", "customs")):
@@ -981,6 +1031,8 @@ class BRTProvider(CarrierProvider):
                     mapped_status = _classify_brt_status(events, dati_consegna)
                     signed_by = (dati_consegna.get("firmatario") or dati_consegna.get("firma") or "").strip()
                     est_deliv = _extract_brt_estimated_delivery(tt, bolla, dati_consegna, dati_sped)
+                    carrier_ship_id = _extract_brt_shipment_id(tt, bolla, dati_sped)
+                    return_trk = _extract_brt_return_tracking(events)
                     actual_deliv = _normalize_brt_event_ts(
                         dati_consegna.get("data_consegna_merce") or "",
                         dati_consegna.get("ora_consegna_merce") or "",
@@ -992,6 +1044,8 @@ class BRTProvider(CarrierProvider):
                         "estimated_delivery": est_deliv or None,
                         "signed_by": signed_by or None,
                         "actual_delivery": actual_deliv or None,
+                        "carrier_shipment_id": carrier_ship_id or None,
+                        "return_tracking_number": return_trk or None,
                     }
         except Exception as e:
             logger.warning("BRT tracking warning (%s): %s", raw_tn, e)
