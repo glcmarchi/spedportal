@@ -27,6 +27,7 @@ const EXCEPTION_STATUSES = new Set([
   "exception",
   "failed_attempt",
   "address_error",
+  "return_to_sender",
 ]);
 
 const StatCard = ({ icon: Icon, label, value, sub, accent, testid, onClick }) => (
@@ -353,7 +354,7 @@ export default function Dashboard() {
                 Control Tower: {ctBadgeCount} {ctBadgeCount === 1 ? "segnalazione da gestire" : "segnalazioni da gestire"}
               </div>
               <div>
-                Giacenze, ritardi oltre 48h, blocchi doganali o istruzioni ricevute dai destinatari attendono la tua attenzione.
+                Giacenze, pacchi al Locker/Point non ritirati, ritardi oltre 48h, dogane o istruzioni dei destinatari attendono la tua attenzione.
               </div>
             </div>
           </div>
@@ -427,6 +428,7 @@ export default function Dashboard() {
             <tbody>
               {ships.slice(0, 6).map((s) => {
                 const isImported = s.source_channel === "imported";
+                const isReturn = s.direction === "return";
                 const importCost = Number(s.cost || s.reseller_cost || 0);
                 return (
                   <tr key={s.id} className="border-b border-slate-100 hover:bg-slate-50/60">
@@ -434,11 +436,15 @@ export default function Dashboard() {
                       <Link to={`/shipments/${s.id}`} className="text-orange-600 font-semibold hover:underline">
                         {s.tracking_number}
                       </Link>
-                      {isImported && (
+                      {isReturn ? (
+                        <span className="ml-2 inline-block bg-rose-50 text-rose-800 border border-rose-200 px-1.5 py-0.5 rounded-sm font-sans font-bold text-[10px] uppercase">
+                          Reso
+                        </span>
+                      ) : isImported ? (
                         <span className="ml-2 inline-block bg-indigo-50 text-indigo-800 border border-indigo-200 px-1.5 py-0.5 rounded-sm font-sans font-bold text-[10px] uppercase">
                           Importata
                         </span>
-                      )}
+                      ) : null}
                     </td>
                     <td className="px-5 py-3 font-semibold">{s.carrier_name}</td>
                     <td className="px-5 py-3">{s.recipient?.company_name}</td>
@@ -479,6 +485,7 @@ export function StatusBadge({ status }) {
     created: { c: "bg-slate-100 text-slate-700 border-slate-200", l: "Creata" },
     in_transit: { c: "bg-blue-50 text-blue-700 border-blue-200", l: "In Transito" },
     out_for_delivery: { c: "bg-indigo-50 text-indigo-700 border-indigo-200", l: "In Consegna" },
+    ready_for_pickup: { c: "bg-teal-50 text-teal-800 border-teal-200", l: "Al Locker / Point" },
     delivered: { c: "bg-green-50 text-green-700 border-green-200", l: "Consegnata" },
     in_customs: { c: "bg-yellow-50 text-yellow-800 border-yellow-200", l: "In Dogana" },
     delay: { c: "bg-amber-50 text-amber-800 border-amber-200", l: "In Ritardo" },
@@ -487,6 +494,7 @@ export function StatusBadge({ status }) {
     exception: { c: "bg-red-50 text-red-700 border-red-200", l: "Anomalia" },
     failed_attempt: { c: "bg-red-50 text-red-700 border-red-200", l: "Tentativo Fallito" },
     address_error: { c: "bg-red-50 text-red-700 border-red-200", l: "Indirizzo Errato" },
+    return_to_sender: { c: "bg-rose-50 text-rose-800 border-rose-200", l: "Reso al Mittente" },
     cancelled: { c: "bg-red-100 text-red-800 border-red-300", l: "Annullata" },
   };
   const m = map[status] || map.created;
