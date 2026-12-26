@@ -10,22 +10,27 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/u
 import { StatusBadge } from "@/pages/Dashboard";
 import { toast } from "sonner";
 import {
-  ArrowLeft, Printer, ArrowsClockwise, MapPin, Clock, XCircle, Truck,
+  ArrowLeft, ArrowRight, Printer, ArrowsClockwise, MapPin, Clock, XCircle, Truck,
   CheckCircle, Warning, FilePdf, DownloadSimple, Globe, ShieldWarning,
   ArrowSquareOut,
 } from "@phosphor-icons/react";
 
-function getCarrierTrackingUrl(carrierId, trackingNumber) {
+function getCarrierTrackingUrl(carrierId, trackingNumber, carrierShipmentId = null) {
   const tn = (trackingNumber || "").trim();
-  if (!tn) return null;
+  const csid = (carrierShipmentId || "").trim();
+  if (!tn && !csid) return null;
   const enc = encodeURIComponent(tn);
   switch ((carrierId || "").toLowerCase()) {
     case "brt": {
+      const shipDigits = csid.replace(/\D/g, "");
+      if (shipDigits.length >= 10 && shipDigits.length <= 14) {
+        return `https://vas.brt.it/vas/sped_det_show.hsm?referer=sped_numspe_par.htm&Nspediz=${encodeURIComponent(shipDigits)}`;
+      }
       const digits = tn.replace(/\D/g, "");
       if (digits.length === 12) {
         return `https://vas.brt.it/vas/sped_det_show.hsm?referer=sped_numspe_par.htm&Nspediz=${encodeURIComponent(digits)}`;
       }
-      return `https://www.mybrt.it/it/mybrt/my-parcels/incoming?parcelNumber=${enc}`;
+      return `https://vas.brt.it/vas/sped_numspe_par.htm?lang=it`;
     }
     case "gls":
       return `https://www.gls-italy.com/?option=com_gls&view=track_e_trace&mode=search&numero_spedizione=${enc}&tipo_codice=nazionale`;
@@ -69,13 +74,15 @@ export default function ShipmentDetail() {
   });
 
   useEffect(() => {
+    setS(null);
     api.get(`/shipments/${id}`).then(r => setS(r.data));
   }, [id]);
 
   if (!s) return <div className="text-slate-500">Caricamento…</div>;
 
   const isImported = s.source_channel === "imported";
-  const carrierTrackUrl = getCarrierTrackingUrl(s.carrier_id, s.tracking_number);
+  const isReturn = s.direction === "return";
+  const carrierTrackUrl = getCarrierTrackingUrl(s.carrier_id, s.tracking_number, s.carrier_shipment_id);
 
   const label = async () => {
     const r = await api.get(`/shipments/${id}/label`, { responseType: "blob" });
@@ -208,7 +215,11 @@ export default function ShipmentDetail() {
           <div>
             <div className="label-caps text-orange-600 mb-1 flex items-center gap-2 flex-wrap">
               <span>{s.carrier_name}</span>
-              {isImported ? (
+              {isReturn ? (
+                <span className="bg-rose-100 text-rose-800 border border-rose-200 px-1.5 py-0.5 rounded-sm text-[10px] font-bold">
+                  RESO AL MITTENTE
+                </span>
+              ) : isImported ? (
                 <span className="bg-indigo-100 text-indigo-800 border border-indigo-200 px-1.5 py-0.5 rounded-sm text-[10px] font-bold">
                   IMPORTATA
                 </span>
@@ -316,8 +327,49 @@ export default function ShipmentDetail() {
         </div>
       </div>
 
+      {/* Banner collegamento Reso -> Spedizione Originale */}
+      {isReturn && s.parent_shipment_id && (
+        <div className="bg-rose-50 border border-rose-200 rounded-sm p-3.5 text-xs text-rose-950 flex items-center justify-between flex-wrap gap-2">
+          <span>
+            <b>Spedizione di rientro (Reso al mittente)</b> collegata alla spedizione originale{" "}
+            <span className="font-mono font-bold">{s.parent_tracking_number}</span>.
+          </span>
+          <Link
+            to={`/shipments/${s.parent_shipment_id}`}
+            className="inline-flex items-center gap-1 font-bold text-rose-700 hover:text-rose-900 underline"
+          >
+            Apri spedizione originale <ArrowRight size={13} />
+          </Link>
+        </div>
+      )}
+
+      {/* Banner collegamento Spedizione Originale -> Reso */}
+      {!isReturn && s.return_tracking_number && (
+        <div className="bg-rose-50 border border-rose-200 rounded-sm p-3.5 text-xs text-rose-950 flex items-center justify-between flex-wrap gap-2">
+          <span>
+            <b>Reso al mittente rilevato:</b> codice spedizione di rientro{" "}
+            <span className="font-mono font-bold">{s.return_tracking_number}</span>.
+          </span>
+          {s.return_shipment_id ? (
+            <Link
+              to={`/shipments/${s.return_shipment_id}`}
+              className="inline-flex items-center gap-1 font-bold text-rose-700 hover:text-rose-900 underline"
+            >
+              Apri spedizione di reso <ArrowRight size={13} />
+            </Link>
+          ) : (
+            <Link
+              to="/control-tower"
+              className="inline-flex items-center gap-1 font-bold text-rose-700 hover:text-rose-900 underline"
+            >
+              Monitora reso da Control Tower <ArrowRight size={13} />
+            </Link>
+          )}
+        </div>
+      )}
+
       {/* Avviso informativo se importata */}
-      {isImported && (
+      {isImported && !isReturn && (
         <div className="bg-indigo-50 border border-indigo-200 rounded-sm p-3.5 text-xs text-indigo-950 flex items-center justify-between flex-wrap gap-2">
           <span>
             <b>Spedizione importata da file esterno</b>
