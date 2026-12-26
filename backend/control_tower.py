@@ -355,6 +355,88 @@ async def _get_user(creds: HTTPAuthorizationCredentials = Depends(_sec)) -> dict
     return user
 
 
+async def _reconcile_alerts_with_shipments(user: dict, ships: List[Dict[str, Any]]) -> None:
+    """
+    Allinea in background ct_alerts con lo stato reale di shipments:
+    - Chiude eventuali ticket aperti su spedizioni ora delivered o cancelled.
+    - Crea automaticamente un ticket 'open' per spedizioni in stato anomalia/dogana
+      che non hanno ancora un ticket (es. aggiornate singolarmente da ShipmentDetail),
+      senza riaprire ticket già marcati manualmente 'resolved' per lo stesso stato.
+    """
+    if not ships:
+        return
+
+    ship_by_id = {s["id"]: s for s in ships}
+    terminal_ids = [s["id"] for s in ships if s.get("status") in ("delivered", "cancelled")]
+    if terminal_ids:
+        await db.ct_alerts.update_many(
+            {"shipment_id": {"$in": terminal_ids}, "ticket_status": {"$ne": "resolved"}},
+            {"$set": {"ticket_status": "resolved", "resolved_reason": "terminal_auto", "updated_at": _now_iso()}},
+        )
+
+    exc_ships = [s for s in ships if (s.get("status") or "").lower() in EXCEPTION_STATUSES]
+    if not exc_ships:
+        return
+
+    exc_ids = [s["id"] for s in exc_ships]
+    existing_all = await db.ct_alerts.find(
+        {"shipment_id": {"$in": exc_ids}},
+        {"_id": 0, "id": 1, "shipment_id": 1, "status": 1, "ticket_status": 1},
+    ).to_list(2000)
+
+    by_sid: Dict[str, List[Dict[str, Any]]] = {}
+    for a in existing_all:
+        by_sid.setdefault(a["shipment_id"], []).append(a)
+
+    to_insert: List[Dict[str, Any]] = []
+    for s in exc_ships:
+        sid = s["id"]
+        st = (s.get("status") or "exception").lower()
+        alist = by_sid.get(sid) or []
+
+        open_alert = next((a for a in alist if a.get("ticket_status") != "resolved"), None)
+        if open_alert:
+            if open_alert.get("status") != st:
+                await db.ct_alerts.update_one(
+                    {"id": open_alert["id"]},
+                    {"$set": {"status": st, "status_label": STATUS_LABELS_IT.get(st, st), "updated_at": _now_iso()}},
+                )
+            continue
+
+        # Se l'operatore ha già risolto questa stessa anomalia, non riaprirla
+        already_resolved_same = any(
+            a.get("ticket_status") == "resolved" and a.get("status") == st
+            for a in alist
+        )
+        if already_resolved_same:
+            continue
+
+        token = await _ensure_public_track_token(s)
+        rec = s.get("recipient") or {}
+        now_ts = _now_iso()
+        to_insert.append({
+            "id": _new_id(),
+            "shipment_id": sid,
+            "reseller_id": s.get("reseller_id"),
+            "user_id": s.get("user_id"),
+            "tracking_number": (s.get("tracking_number") or "").strip(),
+            "carrier_id": s.get("carrier_id", ""),
+            "carrier_name": s.get("carrier_name", s.get("carrier_id", "")),
+            "recipient_name": rec.get("company_name") or "",
+            "recipient_email": rec.get("email") or "",
+            "status": st,
+            "status_label": STATUS_LABELS_IT.get(st, st),
+            "ticket_status": "open",
+            "internal_note": "",
+            "public_track_token": token,
+            "created_at": now_ts,
+            "updated_at": now_ts,
+        })
+
+    if to_insert:
+        await db.ct_alerts.insert_many(to_insert)
+
+
 # --- Endpoints Protetti (Reseller / Admin) ---
 
 @control_tower_router.get("/preferences")
@@ -384,11 +466,18 @@ async def update_ct_preferences(inp: ControlTowerPrefsInput, user: dict = Depend
 @control_tower_router.get("/summary")
 async def ct_summary(user: dict = Depends(_get_user)):
     await _require_control_tower_user(user)
-    q_ship = _tenant_query(user, {"status": {"$nin": ["awaiting_payment", "failed", "cancelled", "dispatch_failed"]}})
+    q_ship = _tenant_query(user, {"status": {"$nin": ["awaiting_payment", "failed", "dispatch_failed"]}})
     ships = await db.shipments.find(
         q_ship,
-        {"_id": 0, "id": 1, "status": 1, "tracking_last_sync": 1, "estimated_delivery": 1, "tracking_events": 1},
+        {
+            "_id": 0, "id": 1, "reseller_id": 1, "user_id": 1,
+            "tracking_number": 1, "carrier_id": 1, "carrier_name": 1,
+            "recipient": 1, "status": 1, "public_track_token": 1,
+            "tracking_last_sync": 1, "estimated_delivery": 1, "tracking_events": 1,
+        },
     ).to_list(3000)
+
+    await _reconcile_alerts_with_shipments(user, ships)
 
     active_monitored = sum(1 for s in ships if s.get("status") in ACTIVE_TRANSIT_STATUSES)
     ship_meta = {s["id"]: s for s in ships}
@@ -568,7 +657,6 @@ async def _create_alert_and_notify(
 ) -> int:
     existing = await db.ct_alerts.find_one({"shipment_id": ship["id"], "ticket_status": {"$ne": "resolved"}})
     if existing:
-        # Aggiorna il tipo anomalia se cambia (es. da delay a exception)
         if existing.get("status") != alert_status:
             await db.ct_alerts.update_one(
                 {"id": existing["id"]},
