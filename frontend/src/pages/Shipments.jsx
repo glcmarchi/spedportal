@@ -20,6 +20,7 @@ import {
   X,
   CaretLeft,
   CaretRight,
+  Trash,
 } from "@phosphor-icons/react";
 
 const EUROPE_COUNTRIES = new Set([
@@ -74,6 +75,10 @@ export default function Shipments() {
   const [loading, setLoading] = useState(false);
   const [syncing, setSyncing] = useState(false);
 
+  // Selezione ed eliminazione spedizioni importate
+  const [selectedIds, setSelectedIds] = useState([]);
+  const [deleting, setDeleting] = useState(false);
+
   // Filtri operativi
   const [q, setQ] = useState("");
   const [periodFilter, setPeriodFilter] = useState("all");
@@ -101,6 +106,7 @@ export default function Shipments() {
       ]);
       setShips(shipsRes.data || []);
       setPendingManifest(pendRes.data);
+      setSelectedIds([]);
     } finally {
       setLoading(false);
     }
@@ -158,6 +164,7 @@ export default function Shipments() {
     setAreaFilter("all");
     setStatusFilter("all");
     setOriginFilter("all");
+    setSelectedIds([]);
     setPage(1);
   };
 
@@ -237,12 +244,91 @@ export default function Shipments() {
 
   useEffect(() => {
     setPage(1);
+    setSelectedIds([]);
   }, [periodFilter, carrierFilter, areaFilter, statusFilter, originFilter, q, pageSize]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
   const safePage = Math.min(page, totalPages);
   const startIdx = (safePage - 1) * pageSize;
   const pageRows = filtered.slice(startIdx, startIdx + pageSize);
+
+  const filteredImportedIds = useMemo(
+    () => filtered.filter((s) => s.source_channel === "imported").map((s) => s.id),
+    [filtered]
+  );
+
+  const pageImportedIds = useMemo(
+    () => pageRows.filter((s) => s.source_channel === "imported").map((s) => s.id),
+    [pageRows]
+  );
+
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const allPageImportedSelected =
+    pageImportedIds.length > 0 && pageImportedIds.every((id) => selectedSet.has(id));
+
+  const toggleSelectOne = (id) => {
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  };
+
+  const toggleSelectPage = () => {
+    if (allPageImportedSelected) {
+      const pageSet = new Set(pageImportedIds);
+      setSelectedIds((prev) => prev.filter((id) => !pageSet.has(id)));
+    } else {
+      setSelectedIds((prev) => Array.from(new Set([...prev, ...pageImportedIds])));
+    }
+  };
+
+  const selectAllFilteredImported = () => {
+    setSelectedIds(filteredImportedIds);
+  };
+
+  const deleteSingleImported = async (s) => {
+    if (!window.confirm(`Eliminare definitivamente la spedizione importata ${s.tracking_number} (${s.carrier_name})?`)) {
+      return;
+    }
+    setDeleting(true);
+    try {
+      await api.delete(`/shipments/${s.id}`);
+      toast.success(`Spedizione ${s.tracking_number} eliminata`);
+      setShips((prev) => prev.filter((x) => x.id !== s.id));
+      setSelectedIds((prev) => prev.filter((x) => x !== s.id));
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || "Errore eliminazione spedizione");
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  const deleteSelectedImported = async () => {
+    if (selectedIds.length === 0) return;
+    if (
+      !window.confirm(
+        `Eliminare definitivamente ${selectedIds.length} spedizioni importate selezionate (e i relativi alert in Control Tower)?`
+      )
+    ) {
+      return;
+    }
+    setDeleting(true);
+    try {
+      const r = await api.post("/shipments/imported/delete-bulk", {
+        shipment_ids: selectedIds,
+      });
+      const deletedSet = new Set(selectedIds);
+      setShips((prev) => prev.filter((x) => !deletedSet.has(x.id)));
+      setSelectedIds([]);
+      toast.success(
+        `Eliminate ${r.data.deleted_shipments ?? selectedIds.length} spedizioni importate` +
+          (r.data.deleted_alerts ? ` e ${r.data.deleted_alerts} alert` : "")
+      );
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || "Errore durante l'eliminazione multipla");
+    } finally {
+      setDeleting(false);
+    }
+  };
 
   const cancelledByText = (s) => {
     if (s.status !== "cancelled") return null;
@@ -448,12 +534,67 @@ export default function Shipments() {
         </div>
       </div>
 
+      {/* Barra Azioni Selezione Multipla (solo spedizioni importate) */}
+      {isResellerOrAdmin && selectedIds.length > 0 && (
+        <div className="bg-red-50 border border-red-200 rounded-sm px-4 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-3 flex-wrap text-red-950">
+            <span>
+              <b>{selectedIds.length}</b>{" "}
+              {selectedIds.length === 1 ? "spedizione importata selezionata" : "spedizioni importate selezionate"}
+            </span>
+            {filteredImportedIds.length > selectedIds.length && (
+              <button
+                type="button"
+                onClick={selectAllFilteredImported}
+                className="font-bold text-red-700 hover:text-red-900 underline"
+              >
+                Seleziona tutte le {filteredImportedIds.length} importate filtrate
+              </button>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => setSelectedIds([])}
+              className="rounded-sm h-8 text-xs bg-white"
+            >
+              Deseleziona
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              disabled={deleting}
+              onClick={deleteSelectedImported}
+              className="bg-red-600 hover:bg-red-700 text-white rounded-sm h-8 text-xs font-semibold"
+            >
+              <Trash size={14} className="mr-1.5" />
+              {deleting ? "Eliminazione…" : `Elimina selezionate (${selectedIds.length})`}
+            </Button>
+          </div>
+        </div>
+      )}
+
       {/* Tabella Spedizioni */}
       <div className="bg-white border border-slate-200 rounded-sm overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full text-sm">
             <thead className="bg-slate-50 border-b border-slate-200">
               <tr className="text-left label-caps">
+                {isResellerOrAdmin && (
+                  <th className="px-3 py-3 w-9">
+                    {pageImportedIds.length > 0 && (
+                      <input
+                        type="checkbox"
+                        checked={allPageImportedSelected}
+                        onChange={toggleSelectPage}
+                        title="Seleziona tutte le spedizioni importate in questa pagina"
+                        className="rounded-sm cursor-pointer"
+                      />
+                    )}
+                  </th>
+                )}
                 <th className="px-4 py-3">Data</th>
                 <th className="px-4 py-3">Tracking</th>
                 <th className="px-4 py-3">Corriere</th>
@@ -473,12 +614,28 @@ export default function Shipments() {
                 const isReturn = s.direction === "return";
                 const cancelNote = cancelledByText(s);
                 const importCost = Number(s.cost || s.reseller_cost || 0);
+                const isSelected = selectedSet.has(s.id);
 
                 return (
                   <tr
                     key={s.id}
-                    className={`border-b border-slate-100 hover:bg-slate-50/60 ${i % 2 === 0 ? "" : "bg-slate-50/40"}`}
+                    className={`border-b border-slate-100 hover:bg-slate-50/60 ${
+                      isSelected ? "bg-red-50/40" : i % 2 === 0 ? "" : "bg-slate-50/40"
+                    }`}
                   >
+                    {isResellerOrAdmin && (
+                      <td className="px-3 py-2.5">
+                        {isImported && (
+                          <input
+                            type="checkbox"
+                            checked={isSelected}
+                            onChange={() => toggleSelectOne(s.id)}
+                            aria-label={`Seleziona ${s.tracking_number}`}
+                            className="rounded-sm cursor-pointer"
+                          />
+                        )}
+                      </td>
+                    )}
                     <td className="px-4 py-2.5 text-xs text-slate-500 whitespace-nowrap">
                       {s.created_at?.slice(0, 10)}
                     </td>
@@ -554,7 +711,7 @@ export default function Shipments() {
                         )}
                       </div>
                     </td>
-                    <td className="px-4 py-2.5">
+                    <td className="px-4 py-2.5 whitespace-nowrap">
                       {!isImported && s.status !== "cancelled" && (
                         <button
                           onClick={() => label(s)}
@@ -564,13 +721,23 @@ export default function Shipments() {
                           <Printer size={16} />
                         </button>
                       )}
+                      {isResellerOrAdmin && isImported && (
+                        <button
+                          onClick={() => deleteSingleImported(s)}
+                          disabled={deleting}
+                          title="Elimina spedizione importata"
+                          className="text-slate-400 hover:text-red-600 transition-colors"
+                        >
+                          <Trash size={16} />
+                        </button>
+                      )}
                     </td>
                   </tr>
                 );
               })}
               {pageRows.length === 0 && (
                 <tr>
-                  <td colSpan={isResellerOrAdmin ? 10 : 9} className="px-4 py-10 text-center text-slate-500">
+                  <td colSpan={isResellerOrAdmin ? 11 : 9} className="px-4 py-10 text-center text-slate-500">
                     Nessuna spedizione trovata con i filtri selezionati.
                   </td>
                 </tr>
