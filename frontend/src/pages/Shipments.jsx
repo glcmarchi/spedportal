@@ -35,6 +35,7 @@ const EXCEPTION_SET = new Set([
   "in_storage",
   "failed_attempt",
   "address_error",
+  "return_to_sender",
 ]);
 
 function getMacroArea(s) {
@@ -210,7 +211,9 @@ export default function Shipments() {
       if (isResellerOrAdmin && originFilter !== "all") {
         const isClient = s.created_by_role === "user";
         const isImported = s.source_channel === "imported";
-        if (originFilter === "imported" && !isImported) return false;
+        const isReturn = s.direction === "return";
+        if (originFilter === "returns" && !isReturn) return false;
+        if (originFilter === "imported" && (!isImported || isReturn)) return false;
         if (originFilter === "portal" && isImported) return false;
         if (originFilter === "reseller" && (isClient || isImported)) return false;
         if (originFilter === "subclients" && !isClient) return false;
@@ -221,6 +224,8 @@ export default function Shipments() {
       const t = q.trim().toLowerCase();
       return (
         s.tracking_number?.toLowerCase().includes(t) ||
+        s.return_tracking_number?.toLowerCase().includes(t) ||
+        s.parent_tracking_number?.toLowerCase().includes(t) ||
         s.recipient?.company_name?.toLowerCase().includes(t) ||
         s.recipient?.city?.toLowerCase().includes(t) ||
         s.carrier_name?.toLowerCase().includes(t) ||
@@ -322,7 +327,7 @@ export default function Shipments() {
               onChange={(e) => setQ(e.target.value)}
               placeholder={
                 isResellerOrAdmin
-                  ? "Cerca tracking, destinatario, città, rif. ordine, cliente…"
+                  ? "Cerca tracking, reso, destinatario, città, rif. ordine, cliente…"
                   : "Cerca per tracking, destinatario, città, corriere…"
               }
               className="pl-9 h-10 rounded-sm text-sm"
@@ -380,8 +385,10 @@ export default function Shipments() {
               <option value="created">Creata</option>
               <option value="in_transit">In Transito</option>
               <option value="out_for_delivery">In Consegna</option>
+              <option value="ready_for_pickup">Al Locker / Point</option>
               <option value="in_customs">In Dogana</option>
               <option value="exception">Anomalia / Giacenza</option>
+              <option value="return_to_sender">Reso al Mittente</option>
               <option value="delivered">Consegnata</option>
               <option value="cancelled">Annullata</option>
             </select>
@@ -396,6 +403,7 @@ export default function Shipments() {
                 <option value="all">Origine: Tutte</option>
                 <option value="portal">Da Portale</option>
                 <option value="imported">Importate</option>
+                <option value="returns">Resi collegati</option>
                 <option value="reseller">Reseller</option>
                 <option value="subclients">Sub-Clienti</option>
               </select>
@@ -462,6 +470,7 @@ export default function Shipments() {
               {pageRows.map((s, i) => {
                 const isClientShip = s.created_by_role === "user";
                 const isImported = s.source_channel === "imported";
+                const isReturn = s.direction === "return";
                 const cancelNote = cancelledByText(s);
                 const importCost = Number(s.cost || s.reseller_cost || 0);
 
@@ -486,7 +495,11 @@ export default function Shipments() {
                     </td>
                     {isResellerOrAdmin && (
                       <td className="px-4 py-2.5 text-xs whitespace-nowrap">
-                        {isImported ? (
+                        {isReturn ? (
+                          <span className="inline-block bg-rose-50 text-rose-800 border border-rose-200 px-2 py-0.5 rounded-sm font-bold text-[10px] uppercase">
+                            Reso
+                          </span>
+                        ) : isImported ? (
                           <span className="inline-block bg-indigo-50 text-indigo-800 border border-indigo-200 px-2 py-0.5 rounded-sm font-bold text-[10px] uppercase">
                             Importata
                           </span>
@@ -518,7 +531,7 @@ export default function Shipments() {
                     <td className="px-4 py-2.5">
                       <div className="flex flex-col items-start gap-1">
                         <StatusBadge status={s.status} />
-                        {s.estimated_delivery && !["delivered", "cancelled"].includes(s.status) && (
+                        {s.estimated_delivery && !["delivered", "cancelled", "return_to_sender"].includes(s.status) && (
                           <span className="text-[10px] text-slate-500 whitespace-nowrap">
                             Stima: <b>{String(s.estimated_delivery).slice(0, 10)}</b>
                           </span>
