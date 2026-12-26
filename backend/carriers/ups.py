@@ -129,6 +129,66 @@ def _fmt_ups_date(d_str: str) -> str:
     return ""
 
 
+def _extract_ups_return_tracking(events: List[Dict[str, Any]], original_tn: str = "") -> Optional[str]:
+    orig_clean = re.sub(r"\s+", "", (original_tn or "").strip().upper())
+    for ev in events:
+        lbl = ev.get("label") or ""
+        low = lbl.lower()
+        if not any(k in low for k in ("return", "reso", "restituit", "rientro")):
+            continue
+        m = re.search(r"\b(1Z[A-Z0-9]{16})\b", lbl.upper())
+        if m and m.group(1) != orig_clean:
+            return m.group(1)
+    return None
+
+
+def _classify_ups_status(st_type: str, st_desc: str, events: List[Dict[str, Any]]) -> str:
+    latest_label = (events[0].get("label") or "") if events else ""
+    combined = f"{st_desc} {latest_label}".lower()
+
+    # 1) Reso al mittente
+    if st_type == "RS" or any(k in combined for k in (
+        "returned to sender", "returning to sender", "return to sender",
+        "returned to shipper", "returning to shipper", "return to shipper",
+        "restituit", "reso al mittente", "rientro al mittente", "ritorno al mittente",
+    )):
+        return "return_to_sender"
+
+    # 2) Consegnata al UPS Access Point / Locker ma non ancora ritirata dal cliente
+    pickup_point_hints = (
+        "access point", "locker", "ready for pickup", "ready for customer pickup",
+        "available for pickup", "hold for pickup", "pronto per il ritiro",
+        "pronta per il ritiro", "disponibile per il ritiro", "punto di ritiro",
+        "punto ritiro", "in attesa di ritiro", "fermo deposito",
+    )
+    collected_hints = (
+        "picked up by customer", "picked up by receiver", "collected by customer",
+        "ritirato dal destinatario", "ritirata dal destinatario", "ritiro effettuato",
+        "ritirato dal cliente", "ritirata dal cliente",
+    )
+    if any(k in combined for k in pickup_point_hints) and not any(c in combined for c in collected_hints):
+        return "ready_for_pickup"
+
+    # 3) Consegnata al destinatario finale
+    if st_type == "D" or (
+        ("delivered" in combined or "consegnat" in combined)
+        and not any(neg in combined for neg in ("non consegnat", "mancata", "not delivered", "restituit"))
+    ):
+        return "delivered"
+
+    if st_type == "O" or "out for delivery" in combined or "in consegna" in combined:
+        return "out_for_delivery"
+    if "customs" in combined or "dogan" in combined:
+        return "in_customs"
+    if st_type == "X" or any(k in combined for k in (
+        "exception", "eccezion", "giacenz", "hold", "rifiutat", "mancata consegna", "non consegnat",
+    )):
+        return "exception"
+    if st_type == "M":
+        return "created"
+    return "in_transit"
+
+
 def _format_ups_address(addr: Dict[str, Any], allow_empty_street: bool = False) -> Dict[str, Any]:
     cc = (addr.get("country") or "IT").strip().upper()
     if cc == "UK":
@@ -647,18 +707,7 @@ class UPSProvider(CarrierProvider):
             })
         events.sort(key=lambda x: x.get("ts") or "", reverse=True)
 
-        if st_type == "D" or (("DELIVERED" in st_desc or "CONSEGNAT" in st_desc) and not any(neg in st_desc for neg in ("NON CONSEGNAT", "MANCATA", "NOT DELIVERED"))):
-            status = "delivered"
-        elif st_type == "O" or "OUT FOR DELIVERY" in st_desc or "IN CONSEGNA" in st_desc:
-            status = "out_for_delivery"
-        elif "CUSTOMS" in st_desc or "DOGAN" in st_desc:
-            status = "in_customs"
-        elif st_type == "X" or any(k in st_desc for k in ("EXCEPTION", "ECCEZION", "GIACENZ", "HOLD", "RIFIUTAT")):
-            status = "exception"
-        elif st_type == "M":
-            status = "created"
-        else:
-            status = "in_transit"
+        status = _classify_ups_status(st_type, st_desc, events)
 
         est_deliv = ""
         actual_deliv = ""
@@ -684,6 +733,7 @@ class UPSProvider(CarrierProvider):
 
         deliv_info = pkg.get("deliveryInformation") or {}
         signed_by = (deliv_info.get("receivedBy") or "").strip()
+        return_trk = _extract_ups_return_tracking(events, trk)
 
         return {
             "status": status,
@@ -691,6 +741,7 @@ class UPSProvider(CarrierProvider):
             "estimated_delivery": est_deliv or None,
             "actual_delivery": actual_deliv or None,
             "signed_by": signed_by or None,
+            "return_tracking_number": return_trk or None,
         }
 
     async def validate_address(self, address: Dict[str, Any]) -> Dict[str, Any]:
@@ -1030,7 +1081,7 @@ class UPSProvider(CarrierProvider):
             )
             data = resp.json() if resp.content else {}
             if resp.status_code != 200:
-                msg = _extract_ups_error(data, f"Errore annullamento ritiro UPS ({resp.status_code})")
+                msg = _extract_ups_error(data, f"Errore annullamento UPS ({resp.status_code})")
                 raise RuntimeError(msg)
         return {"cancelled": True, "message": "Ritiro UPS annullato"}
 
