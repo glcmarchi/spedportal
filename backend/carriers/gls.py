@@ -631,13 +631,53 @@ def _normalize_gls_ts(data_str: str, ora_str: str) -> str:
     return f"{d_iso} {t_iso}".strip()
 
 
+def _extract_gls_return_tracking(events: List[Dict[str, Any]], original_tn: str = "") -> Optional[str]:
+    orig_clean = re.sub(r"\s+", "", (original_tn or "").strip().upper())
+    for ev in events:
+        lbl = ev.get("label") or ""
+        low = lbl.lower()
+        if not any(k in low for k in ("reso", "restituit", "rientro")):
+            continue
+        # Es. "Traccia il reso con codice: NN260501682" oppure "· M5 260531890"
+        m1 = re.search(r"(?:codice|reso)\s*[:#]?\s*([A-Z][A-Z0-9])\s*(\d{7,11})", lbl, flags=re.IGNORECASE)
+        if m1:
+            cand = f"{m1.group(1).upper()}{m1.group(2)}"
+            if cand != orig_clean:
+                return cand
+        m2 = re.search(r"\b([A-Z][A-Z0-9])\s*(\d{8,11})\b", lbl)
+        if m2:
+            cand = f"{m2.group(1).upper()}{m2.group(2)}"
+            if cand != orig_clean:
+                return cand
+    return None
+
+
 def _classify_gls_status(events: List[Dict[str, Any]]) -> str:
     if not events:
         return "in_transit"
 
     latest = (events[0].get("label") or "").lower()
+
+    # 1) Reso al mittente
+    if any(k in latest for k in ("restituit", "reso al mittente", "rientro al mittente", "traccia il reso")):
+        return "return_to_sender"
+
+    # 2) Consegnata al ParcelShop / Locker / Fermo Deposito ma non ancora ritirata dal cliente
+    pickup_point_hints = (
+        "parcelshop", "parcel shop", "locker", "punto di ritiro", "punto ritiro",
+        "fermo deposito", "disponibile per il ritiro", "pronta per il ritiro",
+        "pronto per il ritiro", "in attesa di ritiro", "consegnata al punto", "consegnato al punto",
+    )
+    collected_hints = (
+        "ritirata dal destinatario", "ritirato dal destinatario",
+        "ritiro effettuato", "consegnata al destinatario", "consegnato al destinatario",
+    )
+    if any(k in latest for k in pickup_point_hints) and not any(c in latest for c in collected_hints):
+        return "ready_for_pickup"
+
+    # 3) Anomalie / Giacenze / Rifiuti
     if any(k in latest for k in (
-        "restituit", "reso", "giacenza", "mancata consegna", "non consegnat",
+        "giacenza", "mancata consegna", "non consegnat",
         "assente", "rifiutat", "indirizzo", "anomalia", "blocc", "non è stato possibile",
     )):
         return "exception"
@@ -648,6 +688,8 @@ def _classify_gls_status(events: List[Dict[str, Any]]) -> str:
 
     for ev in events:
         low = (ev.get("label") or "").lower()
+        if any(k in low for k in ("parcelshop", "parcel shop", "locker", "fermo deposito", "punto di ritiro", "punto ritiro")):
+            continue
         if ("consegnat" in low or "delivered" in low) and not any(
             neg in low for neg in ("mancata consegna", "non consegnat", "tentativo", "in consegna", "restituit")
         ):
@@ -1211,7 +1253,7 @@ class GLSProvider(CarrierProvider):
 
         parcel_tags = []
         for trk in tracking_numbers:
-            clean_num = re.sub(r"^[A-Z]{2}", "", str(trk or "").strip().upper())
+            clean_num = re.sub(r"^[A-Z][A-Z0-9]", "", str(trk or "").strip().upper())
             if clean_num:
                 parcel_tags.append(f"<Parcel><NumeroDiSpedizioneGLSDaConfermare>{_xml_escape(clean_num)}</NumeroDiSpedizioneGLSDaConfermare></Parcel>")
 
@@ -1263,7 +1305,7 @@ class GLSProvider(CarrierProvider):
         codice_cliente = (creds.get("customer_code") or account_number or "").strip()
         password = (creds.get("password") or "").strip()
 
-        clean_num = re.sub(r"^[A-Z]{2}", "", str(tracking_number or "").strip().upper())
+        clean_num = re.sub(r"^[A-Z][A-Z0-9]", "", str(tracking_number or "").strip().upper())
 
         if not (sede and codice_cliente and password and clean_num):
             raise RuntimeError("Dati insufficienti per annullare la spedizione GLS")
@@ -1294,7 +1336,7 @@ class GLSProvider(CarrierProvider):
 
         return {"cancelled": True, "message": "Spedizione GLS annullata"}
 
-    async def _track_via_public_rest(self, client: httpx.AsyncClient, candidates: List[str]) -> Optional[Dict[str, Any]]:
+    async def _track_via_public_rest(self, client: httpx.AsyncClient, candidates: List[str], raw_tn: str) -> Optional[Dict[str, Any]]:
         for code in candidates:
             if not code:
                 continue
@@ -1351,12 +1393,14 @@ class GLSProvider(CarrierProvider):
 
                 status = _classify_gls_status(events)
                 actual_deliv = events[0]["ts"] if status == "delivered" else None
+                return_trk = _extract_gls_return_tracking(events, raw_tn)
                 return {
                     "status": status,
                     "events": events,
                     "estimated_delivery": est_deliv or None,
                     "actual_delivery": actual_deliv,
                     "signed_by": signed_by or None,
+                    "return_tracking_number": return_trk or None,
                 }
             except Exception:
                 continue
@@ -1388,12 +1432,14 @@ class GLSProvider(CarrierProvider):
             events.sort(key=lambda x: x.get("ts") or "", reverse=True)
             status = _classify_gls_status(events)
             actual_deliv = events[0]["ts"] if status == "delivered" else None
+            return_trk = _extract_gls_return_tracking(events, raw_tn)
             return {
                 "status": status,
                 "events": events,
                 "estimated_delivery": est_deliv or None,
                 "actual_delivery": actual_deliv,
                 "signed_by": signed_by or None,
+                "return_tracking_number": return_trk or None,
             }
         except Exception as e:
             logger.info("GLS public web fallback warning (%s): %s", raw_tn, e)
@@ -1413,7 +1459,8 @@ class GLSProvider(CarrierProvider):
         codice_cliente = (creds.get("customer_code") or "").strip()
         password = (creds.get("password") or "").strip()
 
-        m = re.match(r"^([A-Z]{2})(\d+)$", raw_tn)
+        # Supporta sedi GLS sia a 2 lettere (BS, NN, MI) sia alfanumeriche (M5, R2)
+        m = re.match(r"^([A-Z][A-Z0-9])(\d{7,12})$", raw_tn)
         if m:
             detected_sede, clean_num = m.group(1), m.group(2)
         else:
@@ -1484,7 +1531,7 @@ class GLSProvider(CarrierProvider):
                         note = children.get("note") or ""
                         if not stato:
                             continue
-                        label = f"{stato} ({note})" if note and note.lower() not in stato.lower() else stato
+                        label = f"{stato} · {note}" if note and note.lower() not in stato.lower() else stato
                         events.append({
                             "ts": _normalize_gls_ts(data_str, ora_str),
                             "code": "gls_xml",
@@ -1496,16 +1543,18 @@ class GLSProvider(CarrierProvider):
                         events.sort(key=lambda x: x.get("ts") or "", reverse=True)
                         status = _classify_gls_status(events)
                         actual_deliv = events[0]["ts"] if status == "delivered" else None
+                        return_trk = _extract_gls_return_tracking(events, raw_tn)
                         return {
                             "status": status,
                             "events": events,
                             "estimated_delivery": est_deliv or None,
                             "actual_delivery": actual_deliv,
                             "signed_by": signed_by or None,
+                            "return_tracking_number": return_trk or None,
                         }
 
                 # 2) Fallback pubblico REST JSON (gls-group.com)
-                rest_res = await self._track_via_public_rest(client, [raw_tn, clean_num])
+                rest_res = await self._track_via_public_rest(client, [raw_tn, clean_num], raw_tn)
                 if rest_res:
                     return rest_res
 
