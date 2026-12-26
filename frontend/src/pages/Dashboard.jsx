@@ -85,16 +85,16 @@ export default function Dashboard() {
     }
   }, [user, hasShipCore, hasTrackAlert, hasCustomsTools]);
 
-  const stats = useMemo(
-    () => ({
+  const stats = useMemo(() => {
+    const ctKpis = hasTrackAlert ? ctSummary?.kpis : null;
+    return {
       tot: ships.length,
       inTransit: ships.filter((s) => ["in_transit", "out_for_delivery", "created"].includes(s.status)).length,
       delivered: ships.filter((s) => s.status === "delivered").length,
-      customs: ships.filter((s) => s.status === "in_customs").length,
-      storage: ships.filter((s) => EXCEPTION_STATUSES.has(s.status)).length,
-    }),
-    [ships]
-  );
+      customs: ctKpis ? (ctKpis.in_customs ?? 0) : ships.filter((s) => s.status === "in_customs").length,
+      storage: ctKpis ? (ctKpis.open_exceptions ?? 0) : ships.filter((s) => EXCEPTION_STATUSES.has(s.status)).length,
+    };
+  }, [ships, hasTrackAlert, ctSummary]);
 
   const mrnStats = useMemo(
     () => ({
