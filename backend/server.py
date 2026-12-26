@@ -514,6 +514,9 @@ class PickupRequestInput(BaseModel):
     close_time: str = "18:00"
     remarks: Optional[str] = ""
 
+class BulkDeleteImportedInput(BaseModel):
+    shipment_ids: List[str]
+
 class UpdateUserInput(BaseModel):
     company_name: Optional[str] = None
     phone: Optional[str] = None
@@ -2719,6 +2722,51 @@ async def list_shipments(user=Depends(require_approved)):
     return ships
 
 
+@api_router.post("/shipments/imported/delete-bulk")
+async def delete_imported_shipments_bulk(inp: BulkDeleteImportedInput, user=Depends(require_admin)):
+    clean_ids = list({str(x).strip() for x in (inp.shipment_ids or []) if str(x).strip()})
+    if not clean_ids:
+        raise HTTPException(400, "Nessuna spedizione selezionata")
+
+    q = tenant_filter(user, {"id": {"$in": clean_ids}, "source_channel": "imported"})
+    matched_docs = await db.shipments.find(q, {"_id": 0, "id": 1}).to_list(5000)
+    matched_ids = [d["id"] for d in matched_docs]
+    if not matched_ids:
+        raise HTTPException(404, "Nessuna spedizione importata eliminabile trovata")
+
+    del_ships = await db.shipments.delete_many({"id": {"$in": matched_ids}})
+    del_alerts = await db.ct_alerts.delete_many({"shipment_id": {"$in": matched_ids}})
+    await db.shipments.update_many(
+        {"return_shipment_id": {"$in": matched_ids}},
+        {"$unset": {"return_shipment_id": ""}},
+    )
+    await db.ct_alerts.update_many(
+        {"return_shipment_id": {"$in": matched_ids}},
+        {"$unset": {"return_shipment_id": ""}},
+    )
+    return {
+        "ok": True,
+        "deleted_shipments": del_ships.deleted_count,
+        "deleted_alerts": del_alerts.deleted_count,
+    }
+
+
+@api_router.delete("/shipments/{sid}")
+async def delete_imported_shipment(sid: str, user=Depends(require_admin)):
+    q = tenant_filter(user, {"id": sid})
+    s = await db.shipments.find_one(q, {"_id": 0, "id": 1, "source_channel": 1})
+    if not s:
+        raise HTTPException(404, "Spedizione non trovata")
+    if s.get("source_channel") != "imported":
+        raise HTTPException(400, "Solo le spedizioni importate possono essere eliminate definitivamente")
+
+    await db.shipments.delete_one({"id": sid})
+    del_alerts = await db.ct_alerts.delete_many({"shipment_id": sid})
+    await db.shipments.update_many({"return_shipment_id": sid}, {"$unset": {"return_shipment_id": ""}})
+    await db.ct_alerts.update_many({"return_shipment_id": sid}, {"$unset": {"return_shipment_id": ""}})
+    return {"ok": True, "deleted_shipments": 1, "deleted_alerts": del_alerts.deleted_count}
+
+
 @api_router.get("/shipments/{sid}")
 async def get_shipment(sid: str, user=Depends(require_approved)):
     q = tenant_filter(user, {"id": sid})
@@ -3483,7 +3531,6 @@ async def _run_cancelled_shipments_audit() -> Dict[str, Any]:
         if detected_status not in ACTIVE_MOVEMENT_STATUSES:
             continue
 
-        # ANOMALIA RILEVATA: spedizione partita nonostante annullamento
         flagged += 1
         sid = s["id"]
         rid = s.get("reseller_id")
@@ -3491,7 +3538,6 @@ async def _run_cancelled_shipments_audit() -> Dict[str, Any]:
         client_name = s.get("user_company_name") or "Sub-cliente"
         recharged_amount = 0.0
 
-        # Ri-addebito automatico solo sul Wallet del Reseller se prepaid
         reseller_doc = await db.resellers.find_one({"id": rid}) if rid else None
         if reseller_doc and reseller_doc.get("billing_type") == "prepaid":
             owner_contract = s.get("contract_owner", "admin" if s.get("on_master_codes", True) else "reseller")
@@ -3535,7 +3581,6 @@ async def _run_cancelled_shipments_audit() -> Dict[str, Any]:
             },
         )
 
-        # Notifica email al Super Admin (sempre)
         res_name = (reseller_doc or {}).get("company_name") or rid or "N/D"
         recharge_txt = (
             f"Ri-addebitati <b>€ {recharged_amount:.2f}</b> sul Wallet del Reseller."
@@ -3560,7 +3605,6 @@ async def _run_cancelled_shipments_audit() -> Dict[str, Any]:
         except Exception:
             pass
 
-        # Notifica email al Reseller (solo se cancellata da un suo sub-cliente)
         if is_subclient and rid:
             try:
                 res_to = await get_reseller_notification_email(rid)
