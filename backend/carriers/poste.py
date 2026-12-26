@@ -96,14 +96,53 @@ def _normalize_poste_ts(raw: str) -> str:
     return s
 
 
+def _extract_poste_return_tracking(events: List[Dict[str, Any]], original_tn: str = "") -> Optional[str]:
+    orig_clean = re.sub(r"\s+", "", (original_tn or "").strip().upper())
+    for ev in events:
+        lbl = ev.get("label") or ""
+        low = lbl.lower()
+        if not any(k in low for k in ("reso", "restituit", "restituzione", "rientro")):
+            continue
+        m = re.search(r"(?:codice|spediz(?:ione)?|ldv|lettera)\s*[:#]?\s*([A-Z0-9]{10,20})", lbl, flags=re.IGNORECASE)
+        if m:
+            cand = m.group(1).strip().upper()
+            if cand != orig_clean:
+                return cand
+    return None
+
+
 def _classify_poste_status(events: List[Dict[str, Any]]) -> str:
     if not events:
         return "in_transit"
 
     latest = (events[0].get("label") or "").lower()
+
+    # 1) Reso al mittente
+    if any(k in latest for k in (
+        "restituit", "in restituzione", "reso al mittente",
+        "rientro al mittente", "ritorno al mittente",
+    )):
+        return "return_to_sender"
+
+    # 2) Consegnata al Punto Poste / Locker / Ufficio Postale ma non ancora ritirata dal cliente
+    pickup_point_hints = (
+        "punto poste", "locker", "fermo posta", "fermoposta", "ufficio postale",
+        "disponibile per il ritiro", "disponibile al ritiro", "pronto per il ritiro",
+        "pronta per il ritiro", "in attesa di ritiro", "punto di ritiro", "punto ritiro",
+        "consegnata al punto", "consegnato al punto", "disponibile presso",
+    )
+    collected_hints = (
+        "ritirata dal destinatario", "ritirato dal destinatario",
+        "ritiro effettuato", "consegnata al destinatario", "consegnato al destinatario",
+        "consegnata a mano", "ritirata allo sportello", "ritirato allo sportello",
+    )
+    if any(k in latest for k in pickup_point_hints) and not any(c in latest for c in collected_hints):
+        return "ready_for_pickup"
+
+    # 3) Anomalie / Giacenze / Tentativi falliti
     if any(k in latest for k in (
         "giacenza", "mancata consegna", "non consegnat", "assente",
-        "rifiutat", "indirizzo", "restituit", "reso", "anomalia", "blocc",
+        "rifiutat", "indirizzo", "anomalia", "blocc",
     )):
         return "exception"
     if any(k in latest for k in ("dogana", "sdoganament", "customs")):
@@ -113,6 +152,9 @@ def _classify_poste_status(events: List[Dict[str, Any]]) -> str:
 
     for ev in events:
         low = (ev.get("label") or "").lower()
+        if any(k in low for k in ("punto poste", "locker", "fermo posta", "fermoposta", "ufficio postale", "punto di ritiro", "punto ritiro")):
+            if not any(c in low for c in collected_hints):
+                continue
         if ("consegnat" in low or "delivered" in low) and not any(
             neg in low for neg in ("mancata consegna", "non consegnat", "tentativo", "in consegna", "restituit")
         ):
@@ -1047,6 +1089,7 @@ class PosteProvider(CarrierProvider):
 
                 signed_by = (sh0.get("signer") or sh0.get("firmatario") or sh0.get("receivedBy") or "").strip()
                 actual_deliv = events[0].get("ts") if mapped_status == "delivered" else None
+                return_trk = _extract_poste_return_tracking(events, tracking_number)
 
                 return {
                     "status": mapped_status,
@@ -1054,6 +1097,7 @@ class PosteProvider(CarrierProvider):
                     "estimated_delivery": est_deliv or None,
                     "actual_delivery": actual_deliv or None,
                     "signed_by": signed_by or None,
+                    "return_tracking_number": return_trk or None,
                 }
         except Exception as e:
             logger.warning("Poste tracking warning: %s", e)
