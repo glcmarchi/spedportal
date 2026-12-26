@@ -2679,6 +2679,10 @@ async def _sync_live_tracking(s: dict, force: bool = False) -> dict:
             updates["actual_delivery"] = live["actual_delivery"]
         if live.get("signed_by"):
             updates["signed_by"] = live["signed_by"]
+        if live.get("carrier_shipment_id"):
+            updates["carrier_shipment_id"] = live["carrier_shipment_id"]
+        if live.get("return_tracking_number"):
+            updates["return_tracking_number"] = live["return_tracking_number"]
         await db.shipments.update_one({"id": s["id"]}, {"$set": updates})
         s.update(updates)
     return s
@@ -3431,7 +3435,10 @@ async def root():
 # ANTI-FRODE TRACKING: Verifica spedizioni cancellate ma affidate al corriere
 # =========================================================================
 
-ACTIVE_MOVEMENT_STATUSES = {"in_transit", "picked_up", "out_for_delivery", "in_customs", "delivered"}
+ACTIVE_MOVEMENT_STATUSES = {
+    "in_transit", "picked_up", "out_for_delivery", "in_customs",
+    "ready_for_pickup", "return_to_sender", "delivered",
+}
 
 
 async def _run_cancelled_shipments_audit() -> Dict[str, Any]:
