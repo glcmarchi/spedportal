@@ -2007,11 +2007,26 @@ def _extract_carrier_vals(entry: Optional[dict]) -> Dict[str, Any]:
 async def _get_shipment_carrier_values(shipment: dict) -> Dict[str, Any]:
     cid = shipment.get("carrier_id", "")
     owner = shipment.get("contract_owner", "admin" if shipment.get("on_master_codes", True) else "reseller")
-    if owner == "reseller" and shipment.get("reseller_id"):
-        res = await db.resellers.find_one({"id": shipment["reseller_id"]}, {"_id": 0, "carrier_credentials": 1})
-        own_vals = _extract_carrier_vals(((res or {}).get("carrier_credentials") or {}).get(cid))
-        if own_vals:
-            return own_vals
+    rid = shipment.get("reseller_id")
+    if rid:
+        if owner == "reseller":
+            res = await db.resellers.find_one({"id": rid}, {"_id": 0, "carrier_credentials": 1})
+            own_vals = _extract_carrier_vals(((res or {}).get("carrier_credentials") or {}).get(cid))
+            if own_vals:
+                return own_vals
+        elif owner == "external":
+            res = await db.resellers.find_one(
+                {"id": rid},
+                {"_id": 0, "packages": 1, "features": 1, "carrier_policies": 1, "carrier_credentials": 1},
+            ) or {}
+            pkgs = res.get("packages") or {}
+            feats = res.get("features") or {}
+            has_ship_core = bool(pkgs.get("ship_core", False) or feats.get("shipment_creation", False))
+            pol = (res.get("carrier_policies") or {}).get(cid, "admin_only")
+            if has_ship_core and pol in ("reseller_only", "hybrid"):
+                own_vals = _extract_carrier_vals((res.get("carrier_credentials") or {}).get(cid))
+                if own_vals:
+                    return own_vals
     master_doc = await db.system_settings.find_one({"id": "master_carriers"}, {"_id": 0})
     return _extract_carrier_vals(((master_doc or {}).get("carriers") or {}).get(cid))
 
@@ -2640,7 +2655,7 @@ async def _sync_live_tracking(s: dict, force: bool = False) -> dict:
 
     provider = get_provider(s.get("carrier_id", ""))
     if DEMO_MODE or not provider or not provider.is_configured():
-        if not s.get("is_live"):
+        if DEMO_MODE and not s.get("is_live") and s.get("source_channel") != "imported":
             s["status"] = _simulate_status(s)
         return s
 
@@ -2695,7 +2710,7 @@ async def list_shipments(user=Depends(require_approved)):
             s["created_by_role"] = u_rec.get("role", s.get("created_by_role", "user"))
             if not s.get("user_company_name"):
                 s["user_company_name"] = u_rec.get("company_name", "")
-        if s.get("status") not in ("cancelled", "dispatch_failed", "paid_dispatch_pending") and not s.get("is_live"):
+        if DEMO_MODE and s.get("status") not in ("cancelled", "dispatch_failed", "paid_dispatch_pending") and not s.get("is_live") and s.get("source_channel") != "imported":
             s["status"] = _simulate_status(s)
     return ships
 
@@ -2733,8 +2748,14 @@ async def book_shipment_pickup(sid: str, inp: PickupRequestInput, user=Depends(r
     s = await db.shipments.find_one(q, {"_id": 0, "label_pdf_base64": 0, "customs_docs_files": 0})
     if not s:
         raise HTTPException(404, "Spedizione non trovata")
+    if s.get("source_channel") == "imported":
+        raise HTTPException(400, "Impossibile prenotare un ritiro per una spedizione importata da sistema esterno")
 
-    current_status = s.get("status") if (s.get("is_live") or s.get("status") == "cancelled") else _simulate_status(s)
+    current_status = (
+        _simulate_status(s)
+        if (DEMO_MODE and not s.get("is_live") and s.get("status") != "cancelled")
+        else s.get("status")
+    )
     if current_status == "cancelled":
         raise HTTPException(400, "Impossibile prenotare un ritiro per una spedizione annullata")
     if s.get("pickup", {}).get("status") == "scheduled":
@@ -2850,8 +2871,14 @@ async def cancel_shipment(sid: str, user=Depends(require_approved)):
     s = await db.shipments.find_one(q, {"_id": 0, "label_pdf_base64": 0, "customs_docs_files": 0})
     if not s:
         raise HTTPException(404, "Spedizione non trovata")
+    if s.get("source_channel") == "imported":
+        raise HTTPException(400, "Impossibile annullare una spedizione importata da sistema esterno")
 
-    current_status = s.get("status") if (s.get("is_live") or s.get("status") == "cancelled") else _simulate_status(s)
+    current_status = (
+        _simulate_status(s)
+        if (DEMO_MODE and not s.get("is_live") and s.get("status") != "cancelled")
+        else s.get("status")
+    )
     if current_status == "cancelled":
         raise HTTPException(400, "Spedizione già annullata")
     if current_status != "created":
@@ -3046,7 +3073,11 @@ async def export_shipments(user=Depends(require_approved)):
         cell.fill = PatternFill("solid", fgColor="0F172A")
     for s in ships:
         owner = s.get("contract_owner", "admin" if s.get("on_master_codes", True) else "reseller")
-        st = s.get("status") if (s.get("is_live") or s.get("status") == "cancelled") else _simulate_status(s)
+        st = (
+            _simulate_status(s)
+            if (DEMO_MODE and not s.get("is_live") and s.get("source_channel") != "imported" and s.get("status") != "cancelled")
+            else s.get("status")
+        )
         origin = s.get("user_company_name", "Cliente") if s.get("created_by_role") == "user" else "Reseller"
         ch_label = "Importata" if s.get("source_channel") == "imported" else "Portale"
         ws.append([
