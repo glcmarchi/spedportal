@@ -4,6 +4,7 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel, EmailStr, Field
 from typing import Optional, Dict, Any, List
 from datetime import datetime, timezone, timedelta
+from html import escape
 import os, io, re, uuid, secrets, base64, logging, inspect, asyncio
 import bcrypt
 import jwt as pyjwt
@@ -20,23 +21,45 @@ mongo_url = os.environ.get("MONGO_URL", "mongodb://localhost:27017")
 _client = AsyncIOMotorClient(mongo_url)
 db = _client[os.environ.get("DB_NAME", "spedportal")]
 
-EXCEPTION_STATUSES = {"exception", "giacenza", "in_storage", "in_customs", "failed_attempt", "address_error"}
+EXCEPTION_STATUSES = {
+    "exception", "giacenza", "in_storage", "in_customs",
+    "failed_attempt", "address_error", "return_to_sender",
+}
+ALERT_STATUSES = EXCEPTION_STATUSES | {"ready_for_pickup"}
 TERMINAL_STATUSES = {"delivered", "cancelled", "failed", "dispatch_failed", "awaiting_payment"}
 ACTIVE_TRANSIT_STATUSES = {"created", "in_transit", "out_for_delivery"}
 STALL_HOURS_THRESHOLD = 48
 
+EUROPE_COUNTRIES = {
+    "AT", "BE", "BG", "HR", "CY", "CZ", "DK", "EE", "FI", "FR", "DE", "GR",
+    "HU", "IE", "LV", "LT", "LU", "MT", "NL", "PL", "PT", "RO", "SK",
+    "SI", "ES", "SE", "GB", "UK", "CH", "NO", "IS", "LI", "AL", "RS",
+    "BA", "ME", "MK", "MD", "UA", "TR",
+}
+
 DEFAULT_NOTIFICATION_RULES = {
-    "exception": "both",       # reseller_only | recipient_only | both | none
+    "exception": "both",           # reseller_only | recipient_only | both | none
     "in_customs": "reseller_only",
+    "ready_for_pickup": "reseller_only",
     "delay": "reseller_only",
     "in_transit": "none",
     "delivered": "none",
+}
+
+DEFAULT_CARRIER_SUPPORT_EMAILS = {
+    "brt": "",
+    "gls": "",
+    "poste": "",
+    "dhl": "",
+    "ups": "",
+    "tnt": "",
 }
 
 STATUS_LABELS_IT = {
     "created": "Etichetta creata / In attesa di ritiro",
     "in_transit": "In transito",
     "out_for_delivery": "In consegna oggi",
+    "ready_for_pickup": "Pronta al Locker / Punto Ritiro",
     "in_customs": "In dogana / Verifica doganale",
     "delay": "In ritardo / Ferma da oltre 48h",
     "exception": "Anomalia di consegna / Giacenza",
@@ -44,6 +67,7 @@ STATUS_LABELS_IT = {
     "in_storage": "In giacenza presso la filiale",
     "failed_attempt": "Tentativo di consegna non riuscito",
     "address_error": "Indirizzo incompleto o errato",
+    "return_to_sender": "Reso al mittente",
     "delivered": "Consegnata",
     "cancelled": "Annullata",
 }
@@ -76,6 +100,49 @@ def _parse_ts_utc(raw: Optional[str]) -> Optional[datetime]:
         return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
     except Exception:
         return None
+
+
+def _compute_macro_area(ship: Optional[dict]) -> str:
+    if not ship:
+        return "IT"
+    rec_cc = ((ship.get("recipient") or {}).get("country") or "").strip().upper()
+    snd_cc = ((ship.get("sender") or {}).get("country") or "IT").strip().upper()
+    if rec_cc == "IT" and snd_cc == "IT":
+        return "IT"
+    if not rec_cc and ship.get("zone") == "NAZ":
+        return "IT"
+    if rec_cc in EUROPE_COUNTRIES or ship.get("zone") in ("UE", "EUR-EXTRA"):
+        return "EU"
+    return "WORLD"
+
+
+def _extract_return_tracking_from_events(events: List[Dict[str, Any]], original_tn: str = "") -> Optional[str]:
+    orig_clean = re.sub(r"\s+", "", (original_tn or "").strip().upper())
+    for ev in (events or []):
+        lbl = ev.get("label") or ""
+        low = lbl.lower()
+        if not any(k in low for k in ("reso", "restituit", "restituzione", "rientro", "return")):
+            continue
+        # GLS formato "codice: NN260501682" oppure "· M5 260531890"
+        m_gls1 = re.search(r"(?:codice|reso)\s*[:#]?\s*([A-Z][A-Z0-9])\s*(\d{7,11})", lbl, flags=re.IGNORECASE)
+        if m_gls1:
+            cand = f"{m_gls1.group(1).upper()}{m_gls1.group(2)}"
+            if cand != orig_clean:
+                return cand
+        m_gls2 = re.search(r"\b([A-Z][A-Z0-9])\s*(\d{8,11})\b", lbl)
+        if m_gls2:
+            cand = f"{m_gls2.group(1).upper()}{m_gls2.group(2)}"
+            if cand != orig_clean:
+                return cand
+        # UPS 1Z...
+        m_ups = re.search(r"\b(1Z[A-Z0-9]{16})\b", lbl.upper())
+        if m_ups and m_ups.group(1) != orig_clean:
+            return m_ups.group(1)
+        # BRT numerico 12-18 cifre
+        m_brt = re.search(r"(?:spediz(?:ione)?|collo|rif\.?)\s*[:#]?\s*(\d{12,18})", lbl, flags=re.IGNORECASE)
+        if m_brt and m_brt.group(1) != orig_clean:
+            return m_brt.group(1)
+    return None
 
 
 def _is_shipment_stalled(
@@ -218,13 +285,19 @@ async def _ensure_public_track_token(shipment: dict) -> str:
 
 async def _get_reseller_ct_prefs(reseller_id: Optional[str]) -> Dict[str, Any]:
     if not reseller_id:
-        return {"rules": dict(DEFAULT_NOTIFICATION_RULES), "custom_sender_name": ""}
+        return {
+            "rules": dict(DEFAULT_NOTIFICATION_RULES),
+            "custom_sender_name": "",
+            "carrier_support_emails": dict(DEFAULT_CARRIER_SUPPORT_EMAILS),
+        }
     res = await db.resellers.find_one({"id": reseller_id}, {"_id": 0, "control_tower_prefs": 1, "company_name": 1})
     saved = (res or {}).get("control_tower_prefs") or {}
     rules = {**DEFAULT_NOTIFICATION_RULES, **(saved.get("rules") or {})}
+    carrier_emails = {**DEFAULT_CARRIER_SUPPORT_EMAILS, **(saved.get("carrier_support_emails") or {})}
     return {
         "rules": rules,
         "custom_sender_name": saved.get("custom_sender_name") or (res or {}).get("company_name") or "Servizio Spedizioni",
+        "carrier_support_emails": carrier_emails,
     }
 
 
@@ -240,32 +313,73 @@ def _tpl_recipient_tracking_email(
     accent = "#DC2626" if is_exception else "#EA580C"
     cta = "Risolvi Consegna →" if is_exception else "Segui la Spedizione →"
     intro = (
-        f"Si è verificato un imprevisto con la consegna della tua spedizione (<b>{status_label}</b>). "
+        f"Si è verificato un imprevisto con la consegna della tua spedizione (<b>{escape(status_label)}</b>). "
         f"Clicca sul pulsante qui sotto per confermare o aggiornare i dati di consegna."
         if is_exception
-        else f"La tua spedizione ha raggiunto un nuovo stato: <b>{status_label}</b>."
+        else f"La tua spedizione ha raggiunto un nuovo stato: <b>{escape(status_label)}</b>."
     )
     return f"""
     <div style="font-family:Inter,Arial,sans-serif;max-width:560px;margin:0 auto;border:1px solid #e2e8f0;border-radius:4px;overflow:hidden">
       <div style="background:#0F172A;color:#fff;padding:18px 22px;border-left:4px solid {accent}">
-        <div style="font-size:11px;text-transform:uppercase;letter-spacing:1px;color:#cbd5e1">{brand_name}</div>
-        <div style="font-size:18px;font-weight:800;margin-top:4px">Aggiornamento Spedizione {tracking_number}</div>
+        <div style="font-size:11px;text-transform:uppercase;letter-spacing:1px;color:#cbd5e1">{escape(brand_name)}</div>
+        <div style="font-size:18px;font-weight:800;margin-top:4px">Aggiornamento Spedizione {escape(tracking_number)}</div>
       </div>
       <div style="padding:22px;color:#1e293b;font-size:14px;line-height:1.55">
-        <p style="margin-top:0">Ciao <b>{recipient_name or 'Cliente'}</b>,</p>
+        <p style="margin-top:0">Ciao <b>{escape(recipient_name or 'Cliente')}</b>,</p>
         <p>{intro}</p>
         <div style="background:#f8fafc;border:1px solid #e2e8f0;padding:12px 14px;border-radius:4px;margin:16px 0;font-size:13px">
-          <div><b>Corriere:</b> {carrier_name}</div>
-          <div><b>Tracking:</b> <span style="font-family:monospace">{tracking_number}</span></div>
-          <div><b>Stato attuale:</b> {status_label}</div>
+          <div><b>Corriere:</b> {escape(carrier_name)}</div>
+          <div><b>Tracking:</b> <span style="font-family:monospace">{escape(tracking_number)}</span></div>
+          <div><b>Stato attuale:</b> {escape(status_label)}</div>
         </div>
         <div style="margin:22px 0">
-          <a href="{track_url}" style="display:inline-block;background:{accent};color:#fff;text-decoration:none;font-weight:700;padding:12px 20px;border-radius:4px">
+          <a href="{escape(track_url)}" style="display:inline-block;background:{accent};color:#fff;text-decoration:none;font-weight:700;padding:12px 20px;border-radius:4px">
             {cta}
           </a>
         </div>
         <p style="font-size:12px;color:#64748b;margin-bottom:0">
-          Questa comunicazione è inviata da {brand_name}. Se hai bisogno di assistenza, rispondi a questa email.
+          Questa comunicazione è inviata da {escape(brand_name)}. Se hai bisogno di assistenza, rispondi a questa email.
+        </p>
+      </div>
+    </div>
+    """
+
+
+def _tpl_recipient_pickup_reminder(
+    brand_name: str,
+    tracking_number: str,
+    carrier_name: str,
+    track_url: str,
+    recipient_name: str,
+    last_event_label: str = "",
+) -> str:
+    extra_ev = (
+        f"<div><b>Dettaglio punto ritiro:</b> {escape(last_event_label)}</div>"
+        if last_event_label
+        else ""
+    )
+    return f"""
+    <div style="font-family:Inter,Arial,sans-serif;max-width:560px;margin:0 auto;border:1px solid #e2e8f0;border-radius:4px;overflow:hidden">
+      <div style="background:#0F172A;color:#fff;padding:18px 22px;border-left:4px solid #0D9488">
+        <div style="font-size:11px;text-transform:uppercase;letter-spacing:1px;color:#cbd5e1">{escape(brand_name)}</div>
+        <div style="font-size:18px;font-weight:800;margin-top:4px">Il tuo pacco è pronto per il ritiro · {escape(tracking_number)}</div>
+      </div>
+      <div style="padding:22px;color:#1e293b;font-size:14px;line-height:1.55">
+        <p style="margin-top:0">Ciao <b>{escape(recipient_name or 'Cliente')}</b>,</p>
+        <p>Ti ricordiamo che la tua spedizione è arrivata presso il <b>Locker / Punto di Ritiro</b> ed è in attesa di essere ritirata.</p>
+        <p>Ti invitiamo a ritirarla al più presto (con un documento d&apos;identità e l&apos;eventuale PIN ricevuto dal corriere) per evitare il rientro automatico al mittente.</p>
+        <div style="background:#f0fdfa;border:1px solid #99f6e4;padding:12px 14px;border-radius:4px;margin:16px 0;font-size:13px">
+          <div><b>Corriere:</b> {escape(carrier_name)}</div>
+          <div><b>Tracking:</b> <span style="font-family:monospace">{escape(tracking_number)}</span></div>
+          {extra_ev}
+        </div>
+        <div style="margin:22px 0">
+          <a href="{escape(track_url)}" style="display:inline-block;background:#0D9488;color:#fff;text-decoration:none;font-weight:700;padding:12px 20px;border-radius:4px">
+            Vedi Dettagli Tracking →
+          </a>
+        </div>
+        <p style="font-size:12px;color:#64748b;margin-bottom:0">
+          Questa comunicazione è inviata da {escape(brand_name)}.
         </p>
       </div>
     </div>
@@ -281,19 +395,19 @@ def _tpl_reseller_exception_alert(
 ) -> str:
     extra_block = (
         f"<div style='background:#eff6ff;border:1px solid #bfdbfe;padding:12px;margin:12px 0;font-size:13px'>"
-        f"<b>Nuove istruzioni ricevute dal destinatario:</b><br/>{instructions_text}</div>"
+        f"<b>Nuove istruzioni ricevute dal destinatario:</b><br/>{escape(instructions_text)}</div>"
         if instructions_text
-        else "<p>Accedi alla <b>Control Tower</b> per inviare una richiesta di istruzioni al destinatario o gestire lo svincolo.</p>"
+        else "<p>Accedi alla <b>Control Tower</b> per gestire l&apos;anomalia o inviare istruzioni al corriere.</p>"
     )
     return f"""
     <div style="font-family:Inter,Arial,sans-serif;max-width:560px;margin:0 auto;border:1px solid #e2e8f0;border-radius:4px;overflow:hidden">
       <div style="background:#0F172A;color:#fff;padding:16px 22px;border-left:4px solid #DC2626">
-        <div style="font-size:16px;font-weight:800">Alert Control Tower · {tracking_number}</div>
+        <div style="font-size:16px;font-weight:800">Alert Control Tower · {escape(tracking_number)}</div>
       </div>
       <div style="padding:20px;color:#1e293b;font-size:14px;line-height:1.5">
-        <p><b>Corriere:</b> {carrier_name}<br/>
-        <b>Destinatario:</b> {recipient_name}<br/>
-        <b>Stato:</b> {status_label}</p>
+        <p><b>Corriere:</b> {escape(carrier_name)}<br/>
+        <b>Destinatario:</b> {escape(recipient_name)}<br/>
+        <b>Stato:</b> {escape(status_label)}</p>
         {extra_block}
       </div>
     </div>
@@ -305,11 +419,19 @@ def _tpl_reseller_exception_alert(
 class ControlTowerPrefsInput(BaseModel):
     rules: Dict[str, str] = Field(default_factory=dict)
     custom_sender_name: Optional[str] = ""
+    carrier_support_emails: Dict[str, str] = Field(default_factory=dict)
 
 
 class AlertUpdateInput(BaseModel):
     ticket_status: Optional[str] = None   # open | in_progress | waiting_recipient | instructions_received | resolved
     internal_note: Optional[str] = None
+
+
+class SendCarrierInstructionsInput(BaseModel):
+    to_email: EmailStr
+    subject: Optional[str] = ""
+    text: str
+    cc_reseller: bool = True
 
 
 class RecipientInstructionsInput(BaseModel):
@@ -359,14 +481,13 @@ async def _reconcile_alerts_with_shipments(user: dict, ships: List[Dict[str, Any
     """
     Allinea in background ct_alerts con lo stato reale di shipments:
     - Chiude eventuali ticket aperti su spedizioni ora delivered o cancelled.
-    - Crea automaticamente un ticket 'open' per spedizioni in stato anomalia/dogana
+    - Crea automaticamente un ticket 'open' per spedizioni in stato anomalia/dogana/locker/reso
       che non hanno ancora un ticket (es. aggiornate singolarmente da ShipmentDetail),
       senza riaprire ticket già marcati manualmente 'resolved' per lo stesso stato.
     """
     if not ships:
         return
 
-    ship_by_id = {s["id"]: s for s in ships}
     terminal_ids = [s["id"] for s in ships if s.get("status") in ("delivered", "cancelled")]
     if terminal_ids:
         await db.ct_alerts.update_many(
@@ -374,14 +495,14 @@ async def _reconcile_alerts_with_shipments(user: dict, ships: List[Dict[str, Any
             {"$set": {"ticket_status": "resolved", "resolved_reason": "terminal_auto", "updated_at": _now_iso()}},
         )
 
-    exc_ships = [s for s in ships if (s.get("status") or "").lower() in EXCEPTION_STATUSES]
-    if not exc_ships:
+    alert_ships = [s for s in ships if (s.get("status") or "").lower() in ALERT_STATUSES]
+    if not alert_ships:
         return
 
-    exc_ids = [s["id"] for s in exc_ships]
+    alert_ids = [s["id"] for s in alert_ships]
     existing_all = await db.ct_alerts.find(
-        {"shipment_id": {"$in": exc_ids}},
-        {"_id": 0, "id": 1, "shipment_id": 1, "status": 1, "ticket_status": 1},
+        {"shipment_id": {"$in": alert_ids}},
+        {"_id": 0, "id": 1, "shipment_id": 1, "status": 1, "ticket_status": 1, "return_tracking_number": 1},
     ).to_list(2000)
 
     by_sid: Dict[str, List[Dict[str, Any]]] = {}
@@ -389,21 +510,30 @@ async def _reconcile_alerts_with_shipments(user: dict, ships: List[Dict[str, Any
         by_sid.setdefault(a["shipment_id"], []).append(a)
 
     to_insert: List[Dict[str, Any]] = []
-    for s in exc_ships:
+    for s in alert_ships:
         sid = s["id"]
         st = (s.get("status") or "exception").lower()
-        alist = by_sid.get(sid) or []
+        ret_trk = s.get("return_tracking_number") or _extract_return_tracking_from_events(
+            s.get("tracking_events") or [], s.get("tracking_number", "")
+        )
+        if ret_trk and not s.get("return_tracking_number"):
+            s["return_tracking_number"] = ret_trk
+            await db.shipments.update_one({"id": sid}, {"$set": {"return_tracking_number": ret_trk}})
 
+        alist = by_sid.get(sid) or []
         open_alert = next((a for a in alist if a.get("ticket_status") != "resolved"), None)
         if open_alert:
+            patch: Dict[str, Any] = {}
             if open_alert.get("status") != st:
-                await db.ct_alerts.update_one(
-                    {"id": open_alert["id"]},
-                    {"$set": {"status": st, "status_label": STATUS_LABELS_IT.get(st, st), "updated_at": _now_iso()}},
-                )
+                patch["status"] = st
+                patch["status_label"] = STATUS_LABELS_IT.get(st, st)
+            if ret_trk and open_alert.get("return_tracking_number") != ret_trk:
+                patch["return_tracking_number"] = ret_trk
+            if patch:
+                patch["updated_at"] = _now_iso()
+                await db.ct_alerts.update_one({"id": open_alert["id"]}, {"$set": patch})
             continue
 
-        # Se l'operatore ha già risolto questa stessa anomalia, non riaprirla
         already_resolved_same = any(
             a.get("ticket_status") == "resolved" and a.get("status") == st
             for a in alist
@@ -429,6 +559,8 @@ async def _reconcile_alerts_with_shipments(user: dict, ships: List[Dict[str, Any
             "ticket_status": "open",
             "internal_note": "",
             "public_track_token": token,
+            "return_tracking_number": ret_trk or None,
+            "return_shipment_id": s.get("return_shipment_id") or None,
             "created_at": now_ts,
             "updated_at": now_ts,
         })
@@ -458,7 +590,15 @@ async def update_ct_preferences(inp: ControlTowerPrefsInput, user: dict = Depend
         k: (v if v in allowed_vals else "reseller_only")
         for k, v in {**DEFAULT_NOTIFICATION_RULES, **(inp.rules or {})}.items()
     }
-    doc = {"rules": clean_rules, "custom_sender_name": (inp.custom_sender_name or "").strip()}
+    clean_emails = {
+        cid: (str((inp.carrier_support_emails or {}).get(cid) or "").strip().lower())
+        for cid in DEFAULT_CARRIER_SUPPORT_EMAILS
+    }
+    doc = {
+        "rules": clean_rules,
+        "custom_sender_name": (inp.custom_sender_name or "").strip(),
+        "carrier_support_emails": clean_emails,
+    }
     await db.resellers.update_one({"id": rid}, {"$set": {"control_tower_prefs": doc}})
     return {"ok": True, **doc}
 
@@ -472,7 +612,9 @@ async def ct_summary(user: dict = Depends(_get_user)):
         {
             "_id": 0, "id": 1, "reseller_id": 1, "user_id": 1,
             "tracking_number": 1, "carrier_id": 1, "carrier_name": 1,
-            "recipient": 1, "status": 1, "public_track_token": 1,
+            "carrier_shipment_id": 1, "return_tracking_number": 1, "return_shipment_id": 1,
+            "sender": 1, "recipient": 1, "zone": 1,
+            "status": 1, "public_track_token": 1,
             "tracking_last_sync": 1, "estimated_delivery": 1, "tracking_events": 1,
         },
     ).to_list(3000)
@@ -481,6 +623,11 @@ async def ct_summary(user: dict = Depends(_get_user)):
 
     active_monitored = sum(1 for s in ships if s.get("status") in ACTIVE_TRANSIT_STATUSES)
     ship_meta = {s["id"]: s for s in ships}
+    ship_by_trk = {
+        re.sub(r"\s+", "", (s.get("tracking_number") or "").strip().upper()): s["id"]
+        for s in ships
+        if s.get("tracking_number")
+    }
 
     sync_times = [s.get("tracking_last_sync") for s in ships if s.get("tracking_last_sync")]
     last_sync_at = max(sync_times) if sync_times else None
@@ -495,23 +642,54 @@ async def ct_summary(user: dict = Depends(_get_user)):
     q_alert = _tenant_query(user, {"ticket_status": {"$ne": "resolved"}})
     alerts = await db.ct_alerts.find(q_alert, {"_id": 0}).sort("updated_at", -1).to_list(500)
 
+    now_utc = datetime.now(timezone.utc)
     for a in alerts:
         sm = ship_meta.get(a.get("shipment_id"))
         if sm:
             a["estimated_delivery"] = sm.get("estimated_delivery")
+            a["carrier_shipment_id"] = sm.get("carrier_shipment_id")
+            a["macro_area"] = _compute_macro_area(sm)
+            rec = sm.get("recipient") or {}
+            a["recipient_country"] = (rec.get("country") or "IT").strip().upper()
+            a["recipient_city"] = rec.get("city") or ""
+
             evs = sm.get("tracking_events") or []
             if evs:
                 a["last_event_label"] = evs[0].get("label", "")
                 a["last_event_ts"] = evs[0].get("ts", "")
 
+            ret_trk = (
+                a.get("return_tracking_number")
+                or sm.get("return_tracking_number")
+                or _extract_return_tracking_from_events(evs, sm.get("tracking_number", ""))
+            )
+            if ret_trk:
+                a["return_tracking_number"] = ret_trk
+                norm_ret = re.sub(r"\s+", "", ret_trk.strip().upper())
+                a["return_shipment_id"] = a.get("return_shipment_id") or sm.get("return_shipment_id") or ship_by_trk.get(norm_ret)
+            else:
+                a["return_tracking_number"] = None
+                a["return_shipment_id"] = sm.get("return_shipment_id") or None
+
+            if a.get("status") == "ready_for_pickup":
+                ref_ts = _parse_ts_utc(a.get("last_event_ts") or a.get("created_at"))
+                if ref_ts:
+                    a["days_waiting_pickup"] = max(0, (now_utc - ref_ts).days)
+        else:
+            a["macro_area"] = "IT"
+
     open_states = ("open", "in_progress")
     open_exceptions = sum(
         1 for a in alerts
-        if a.get("ticket_status") in open_states and a.get("status") not in ("in_customs", "delay")
+        if a.get("ticket_status") in open_states and a.get("status") not in ("in_customs", "delay", "ready_for_pickup")
     )
     in_customs_count = sum(
         1 for a in alerts
         if a.get("ticket_status") in open_states and a.get("status") == "in_customs"
+    )
+    ready_pickup_count = sum(
+        1 for a in alerts
+        if a.get("status") == "ready_for_pickup"
     )
     delayed_count = sum(
         1 for a in alerts
@@ -525,11 +703,12 @@ async def ct_summary(user: dict = Depends(_get_user)):
         "kpis": {
             "open_exceptions": open_exceptions,
             "in_customs": in_customs_count,
+            "ready_for_pickup": ready_pickup_count,
             "delayed": delayed_count,
             "waiting_recipient": waiting_count,
             "instructions_received": received_count,
             "active_monitored": active_monitored,
-            "badge_count": open_exceptions + in_customs_count + delayed_count + received_count,
+            "badge_count": open_exceptions + in_customs_count + ready_pickup_count + delayed_count + received_count,
         },
         "alerts": alerts,
     }
@@ -606,6 +785,179 @@ async def notify_recipient_for_alert(aid: str, user: dict = Depends(_get_user)):
     return {"ok": True, "track_url": track_url, "sent_to": rec_email}
 
 
+@control_tower_router.post("/alerts/{aid}/remind-pickup")
+async def remind_recipient_pickup(aid: str, user: dict = Depends(_get_user)):
+    await _require_control_tower_user(user)
+    alert = await db.ct_alerts.find_one(_tenant_query(user, {"id": aid}))
+    if not alert:
+        raise HTTPException(404, "Segnalazione non trovata")
+
+    ship = await db.shipments.find_one({"id": alert["shipment_id"]}, {"_id": 0, "label_pdf_base64": 0, "customs_docs_files": 0})
+    if not ship:
+        raise HTTPException(404, "Spedizione associata non trovata")
+
+    rec_email = ((ship.get("recipient") or {}).get("email") or "").strip()
+    if not rec_email:
+        raise HTTPException(400, "Email del destinatario non presente su questa spedizione")
+
+    token = await _ensure_public_track_token(ship)
+    prefs = await _get_reseller_ct_prefs(ship.get("reseller_id"))
+    brand = prefs["custom_sender_name"]
+    track_url = f"{FRONTEND_URL.rstrip('/')}/track/{token}"
+    evs = ship.get("tracking_events") or []
+    last_lbl = evs[0].get("label", "") if evs else ""
+
+    await send_email(
+        to=rec_email,
+        subject=f"{brand} · Promemoria ritiro pacco {ship.get('tracking_number', '')}",
+        html=_tpl_recipient_pickup_reminder(
+            brand_name=brand,
+            tracking_number=ship.get("tracking_number", ""),
+            carrier_name=ship.get("carrier_name", ""),
+            track_url=track_url,
+            recipient_name=(ship.get("recipient") or {}).get("company_name", ""),
+            last_event_label=last_lbl,
+        ),
+    )
+
+    now_ts = _now_iso()
+    await db.ct_alerts.update_one(
+        {"id": aid},
+        {
+            "$set": {"pickup_reminder_sent_at": now_ts, "updated_at": now_ts},
+            "$inc": {"pickup_reminder_count": 1},
+        },
+    )
+    return {"ok": True, "sent_to": rec_email, "track_url": track_url}
+
+
+@control_tower_router.post("/alerts/{aid}/monitor-return")
+async def monitor_return_shipment(aid: str, user: dict = Depends(_get_user)):
+    await _require_control_tower_user(user)
+    alert = await db.ct_alerts.find_one(_tenant_query(user, {"id": aid}))
+    if not alert:
+        raise HTTPException(404, "Anomalia non trovata")
+
+    parent = await db.shipments.find_one({"id": alert["shipment_id"]}, {"_id": 0, "label_pdf_base64": 0, "customs_docs_files": 0})
+    if not parent:
+        raise HTTPException(404, "Spedizione originale non trovata")
+
+    ret_trk = (
+        alert.get("return_tracking_number")
+        or parent.get("return_tracking_number")
+        or _extract_return_tracking_from_events(parent.get("tracking_events") or [], parent.get("tracking_number", ""))
+    )
+    if not ret_trk:
+        raise HTTPException(400, "Nessun codice di reso rilevato dal corriere per questa spedizione")
+
+    clean_ret = re.sub(r"\s+", "", ret_trk.strip().upper())
+    rid = parent.get("reseller_id")
+    existing = await db.shipments.find_one(
+        {"reseller_id": rid, "tracking_number": {"$regex": f"^{re.escape(clean_ret)}$", "$options": "i"}},
+        {"_id": 0, "id": 1, "tracking_number": 1},
+    )
+    if existing:
+        await db.shipments.update_one({"id": parent["id"]}, {"$set": {"return_shipment_id": existing["id"], "return_tracking_number": clean_ret}})
+        await db.ct_alerts.update_one({"id": aid}, {"$set": {"return_shipment_id": existing["id"], "return_tracking_number": clean_ret, "updated_at": _now_iso()}})
+        return {"ok": True, "return_shipment_id": existing["id"], "tracking_number": existing["tracking_number"], "already_existed": True}
+
+    now_ts = _now_iso()
+    new_sid = _new_id()
+    orig_sender = parent.get("sender") or {}
+    orig_recipient = parent.get("recipient") or {}
+
+    return_ship = {
+        "id": new_sid,
+        "source_channel": "imported",
+        "direction": "return",
+        "parent_shipment_id": parent["id"],
+        "parent_tracking_number": parent.get("tracking_number", ""),
+        "external_reference": f"RESO {parent.get('tracking_number', '')}".strip(),
+        "user_id": parent.get("user_id") or user["id"],
+        "user_company_name": parent.get("user_company_name") or user.get("company_name", ""),
+        "created_by_role": parent.get("created_by_role") or user.get("role", "reseller_admin"),
+        "reseller_id": rid,
+        "on_master_codes": True,
+        "contract_owner": "external",
+        "carrier_code_used": "RETURN_LINKED",
+        "applied_fee": 0.0,
+        "is_live": True,
+        "requires_manifest_close": False,
+        "tracking_number": clean_ret,
+        "carrier_id": parent.get("carrier_id", ""),
+        "carrier_name": parent.get("carrier_name", ""),
+        "service_type": "RETURN",
+        # Nel reso il mittente originale diventa il destinatario del rientro
+        "sender": orig_recipient,
+        "recipient": orig_sender,
+        "shipment_category": "goods",
+        "parcel_type": parent.get("parcel_type", "pacco"),
+        "parcels": parent.get("parcels") or [{"length": 30, "width": 20, "height": 15, "weight": 1.0}],
+        "goods_description": f"Reso al mittente (rif. {parent.get('tracking_number', '')})",
+        "billed_weight": parent.get("billed_weight", 1.0),
+        "zone": parent.get("zone", "NAZ"),
+        "carrier_cost": 0.0,
+        "reseller_cost": 0.0,
+        "cost": 0.0,
+        "price": 0.0,
+        "status": "in_transit",
+        "tracking_events": [
+            {
+                "ts": now_ts,
+                "code": "return_linked",
+                "label": f"Spedizione di reso collegata a {parent.get('tracking_number', '')}",
+                "location": orig_recipient.get("city", ""),
+            }
+        ],
+        "created_at": now_ts,
+    }
+
+    # Primo sync immediato sul tracking del reso (best-effort)
+    cid = return_ship["carrier_id"]
+    provider = get_provider(cid)
+    if provider and provider.is_configured():
+        try:
+            cvals = await _resolve_tracking_carrier_values(rid, cid)
+            sig = inspect.signature(provider.track_shipment)
+            live = (
+                await provider.track_shipment(clean_ret, carrier_values=cvals)
+                if "carrier_values" in sig.parameters
+                else await provider.track_shipment(clean_ret)
+            )
+            if live:
+                return_ship["status"] = (live.get("status") or "in_transit").lower()
+                return_ship["tracking_last_sync"] = _now_iso()
+                if live.get("events"):
+                    return_ship["tracking_events"] = live["events"]
+                if live.get("estimated_delivery"):
+                    return_ship["estimated_delivery"] = live["estimated_delivery"]
+                if live.get("actual_delivery"):
+                    return_ship["actual_delivery"] = live["actual_delivery"]
+                if live.get("signed_by"):
+                    return_ship["signed_by"] = live["signed_by"]
+                if live.get("carrier_shipment_id"):
+                    return_ship["carrier_shipment_id"] = live["carrier_shipment_id"]
+        except Exception as e:
+            logger.info("Initial sync on return shipment %s skipped: %s", clean_ret, e)
+
+    await db.shipments.insert_one(return_ship)
+    await db.shipments.update_one(
+        {"id": parent["id"]},
+        {"$set": {"return_shipment_id": new_sid, "return_tracking_number": clean_ret}},
+    )
+    await db.ct_alerts.update_one(
+        {"id": aid},
+        {"$set": {"return_shipment_id": new_sid, "return_tracking_number": clean_ret, "updated_at": _now_iso()}},
+    )
+    return {
+        "ok": True,
+        "return_shipment_id": new_sid,
+        "tracking_number": clean_ret,
+        "status": return_ship["status"],
+        "already_existed": False,
+    }
+
+
 @control_tower_router.get("/alerts/{aid}/carrier-instructions")
 async def get_carrier_instructions_text(aid: str, user: dict = Depends(_get_user)):
     await _require_control_tower_user(user)
@@ -618,11 +970,18 @@ async def get_carrier_instructions_text(aid: str, user: dict = Depends(_get_user
     snd = (ship or {}).get("sender") or {}
     ins = alert.get("recipient_instructions") or {}
 
+    tn = alert.get("tracking_number", "")
+    cname = alert.get("carrier_name", "")
+    cid = (alert.get("carrier_id") or "").lower()
+    prefs = await _get_reseller_ct_prefs(alert.get("reseller_id"))
+    support_email = (prefs.get("carrier_support_emails") or {}).get(cid, "")
+
+    subject = f"Istruzioni svincolo / aggiornamento consegna — Tracking {tn} ({cname})"
     lines = [
-        f"OGGETTO: Istruzioni svincolo / aggiornamento consegna — Tracking {alert.get('tracking_number', '')}",
+        f"OGGETTO: {subject}",
         "",
         "Buongiorno,",
-        f"con riferimento alla spedizione {alert.get('tracking_number', '')} ({alert.get('carrier_name', '')})",
+        f"con riferimento alla spedizione {tn} ({cname})",
         f"Mittente: {snd.get('company_name', '')} ({snd.get('city', '')})",
         f"Destinatario: {rec.get('company_name', '')} — {rec.get('address', '')}, {rec.get('postal_code', '')} {rec.get('city', '')}",
         "",
@@ -644,9 +1003,62 @@ async def get_carrier_instructions_text(aid: str, user: dict = Depends(_get_user
     else:
         lines.append("Si prega di procedere con un nuovo tentativo di consegna / verifica giacenza.")
     lines.append("")
-    lines.append("Cordiali saluti.")
+    lines.append(f"Cordiali saluti,\n{prefs.get('custom_sender_name') or 'Servizio Spedizioni'}")
 
-    return {"text": "\n".join(lines)}
+    return {
+        "text": "\n".join(lines),
+        "subject": subject,
+        "carrier_support_email": support_email,
+    }
+
+
+@control_tower_router.post("/alerts/{aid}/send-carrier-instructions")
+async def send_carrier_instructions_email(aid: str, inp: SendCarrierInstructionsInput, user: dict = Depends(_get_user)):
+    await _require_control_tower_user(user)
+    alert = await db.ct_alerts.find_one(_tenant_query(user, {"id": aid}))
+    if not alert:
+        raise HTTPException(404, "Anomalia non trovata")
+
+    body_text = (inp.text or "").strip()
+    if not body_text:
+        raise HTTPException(400, "Il testo della comunicazione non può essere vuoto")
+
+    tn = alert.get("tracking_number", "")
+    cname = alert.get("carrier_name", "")
+    subj = (inp.subject or "").strip() or f"Istruzioni svincolo / verifica spedizione {tn} ({cname})"
+    html_body = (
+        '<div style="font-family:Inter,Arial,sans-serif;max-width:600px;margin:0 auto;color:#1e293b;font-size:14px;line-height:1.55">'
+        f'<div style="white-space:pre-line">{escape(body_text)}</div>'
+        '</div>'
+    )
+
+    to_norm = str(inp.to_email).strip().lower()
+    await send_email(to=to_norm, subject=subj, html=html_body)
+
+    if inp.cc_reseller and alert.get("reseller_id"):
+        try:
+            res_email = (await get_reseller_notification_email(alert["reseller_id"]) or "").strip().lower()
+            if res_email and res_email != to_norm:
+                copy_html = (
+                    f'<div style="font-family:Inter,Arial,sans-serif;max-width:600px;margin:0 auto;color:#1e293b;font-size:13px">'
+                    f'<div style="background:#f1f5f9;border:1px solid #cbd5e1;padding:10px 12px;margin-bottom:14px">'
+                    f'<b>Copia email svincolo inviata al corriere</b> ({escape(to_norm)})</div>'
+                    f'<div style="white-space:pre-line">{escape(body_text)}</div></div>'
+                )
+                await send_email(to=res_email, subject=f"[Copia] {subj}", html=copy_html)
+        except Exception:
+            pass
+
+    now_ts = _now_iso()
+    updates: Dict[str, Any] = {
+        "carrier_notified_at": now_ts,
+        "carrier_notified_to": to_norm,
+        "updated_at": now_ts,
+    }
+    if alert.get("ticket_status") in ("open", "instructions_received"):
+        updates["ticket_status"] = "in_progress"
+    await db.ct_alerts.update_one({"id": aid}, {"$set": updates})
+    return {"ok": True, "sent_to": to_norm}
 
 
 async def _create_alert_and_notify(
@@ -654,18 +1066,19 @@ async def _create_alert_and_notify(
     ship: dict,
     alert_status: str,
     prefs_cache: Dict[str, Dict[str, Any]],
+    return_tracking_number: Optional[str] = None,
 ) -> int:
     existing = await db.ct_alerts.find_one({"shipment_id": ship["id"], "ticket_status": {"$ne": "resolved"}})
     if existing:
+        patch: Dict[str, Any] = {}
         if existing.get("status") != alert_status:
-            await db.ct_alerts.update_one(
-                {"id": existing["id"]},
-                {"$set": {
-                    "status": alert_status,
-                    "status_label": STATUS_LABELS_IT.get(alert_status, alert_status),
-                    "updated_at": _now_iso(),
-                }},
-            )
+            patch["status"] = alert_status
+            patch["status_label"] = STATUS_LABELS_IT.get(alert_status, alert_status)
+        if return_tracking_number and existing.get("return_tracking_number") != return_tracking_number:
+            patch["return_tracking_number"] = return_tracking_number
+        if patch:
+            patch["updated_at"] = _now_iso()
+            await db.ct_alerts.update_one({"id": existing["id"]}, {"$set": patch})
         return 0
 
     token = await _ensure_public_track_token(ship)
@@ -689,6 +1102,8 @@ async def _create_alert_and_notify(
         "ticket_status": "open",
         "internal_note": "",
         "public_track_token": token,
+        "return_tracking_number": return_tracking_number or ship.get("return_tracking_number") or None,
+        "return_shipment_id": ship.get("return_shipment_id") or None,
         "created_at": _now_iso(),
         "updated_at": _now_iso(),
     }
@@ -699,7 +1114,14 @@ async def _create_alert_and_notify(
         prefs_cache[rid] = await _get_reseller_ct_prefs(rid)
     prefs = prefs_cache[rid]
 
-    rule_key = "in_customs" if alert_status == "in_customs" else ("delay" if alert_status == "delay" else "exception")
+    if alert_status == "in_customs":
+        rule_key = "in_customs"
+    elif alert_status == "ready_for_pickup":
+        rule_key = "ready_for_pickup"
+    elif alert_status == "delay":
+        rule_key = "delay"
+    else:
+        rule_key = "exception"
     rule = prefs["rules"].get(rule_key, "reseller_only")
 
     if rule in ("reseller_only", "both") and rid:
@@ -718,14 +1140,24 @@ async def _create_alert_and_notify(
     if rule in ("recipient_only", "both") and alert_doc["recipient_email"]:
         try:
             track_url = f"{FRONTEND_URL.rstrip('/')}/track/{token}"
-            await send_email(
-                to=alert_doc["recipient_email"],
-                subject=f"{prefs['custom_sender_name']} · Aggiornamento consegna {tn}",
-                html=_tpl_recipient_tracking_email(
-                    prefs["custom_sender_name"], tn, cname,
-                    alert_doc["status_label"], track_url, alert_status != "delay", alert_doc["recipient_name"]
-                ),
-            )
+            if alert_status == "ready_for_pickup":
+                await send_email(
+                    to=alert_doc["recipient_email"],
+                    subject=f"{prefs['custom_sender_name']} · Pacco pronto per il ritiro {tn}",
+                    html=_tpl_recipient_pickup_reminder(
+                        prefs["custom_sender_name"], tn, cname, track_url, alert_doc["recipient_name"]
+                    ),
+                )
+            else:
+                await send_email(
+                    to=alert_doc["recipient_email"],
+                    subject=f"{prefs['custom_sender_name']} · Aggiornamento consegna {tn}",
+                    html=_tpl_recipient_tracking_email(
+                        prefs["custom_sender_name"], tn, cname,
+                        alert_doc["status_label"], track_url, alert_status not in ("delay", "return_to_sender"),
+                        alert_doc["recipient_name"],
+                    ),
+                )
         except Exception:
             pass
     return 1
@@ -777,6 +1209,7 @@ async def sync_active_shipments(user: dict = Depends(_get_user)):
         new_status = (live.get("status") or s.get("status") or "in_transit").lower()
         new_events = live.get("events") or s.get("tracking_events") or []
         new_est = live.get("estimated_delivery") or s.get("estimated_delivery")
+        ret_trk = live.get("return_tracking_number") or _extract_return_tracking_from_events(new_events, tn)
 
         updates: Dict[str, Any] = {"status": new_status, "tracking_last_sync": _now_iso()}
         if live.get("events"):
@@ -787,9 +1220,13 @@ async def sync_active_shipments(user: dict = Depends(_get_user)):
             updates["actual_delivery"] = live["actual_delivery"]
         if live.get("signed_by"):
             updates["signed_by"] = live["signed_by"]
+        if live.get("carrier_shipment_id"):
+            updates["carrier_shipment_id"] = live["carrier_shipment_id"]
+        if ret_trk:
+            updates["return_tracking_number"] = ret_trk
         await db.shipments.update_one({"id": s["id"]}, {"$set": updates})
 
-        # Se consegnata, chiude in automatico eventuali alert aperti
+        # Se consegnata, chiude in automatico eventuali alert aperti (incluso ready_for_pickup)
         if new_status == "delivered":
             await db.ct_alerts.update_many(
                 {"shipment_id": s["id"], "ticket_status": {"$ne": "resolved"}},
@@ -798,16 +1235,18 @@ async def sync_active_shipments(user: dict = Depends(_get_user)):
             return {"synced": 1, "new_alerts": 0}
 
         created_alert = 0
-        if new_status in EXCEPTION_STATUSES:
+        if new_status in ALERT_STATUSES:
             created_alert = await _create_alert_and_notify(
-                ship=s, alert_status=new_status, prefs_cache=prefs_cache
+                ship=s,
+                alert_status=new_status,
+                prefs_cache=prefs_cache,
+                return_tracking_number=ret_trk,
             )
         elif _is_shipment_stalled(new_status, new_events, s.get("created_at"), new_est):
             created_alert = await _create_alert_and_notify(
                 ship=s, alert_status="delay", prefs_cache=prefs_cache
             )
         else:
-            # Se si è sbloccata da un ritardo, chiude l'eventuale alert delay aperto
             await db.ct_alerts.update_many(
                 {"shipment_id": s["id"], "status": "delay", "ticket_status": {"$ne": "resolved"}},
                 {"$set": {"ticket_status": "resolved", "resolved_reason": "movement_resumed", "updated_at": _now_iso()}},
@@ -903,7 +1342,7 @@ async def public_track_view(token: str):
             "country": rec.get("country", "IT"),
         },
         "events": ship.get("tracking_events") or [],
-        "needs_action": bool(alert or st in EXCEPTION_STATUSES),
+        "needs_action": bool((alert and st in EXCEPTION_STATUSES and st != "return_to_sender") or (st in EXCEPTION_STATUSES and st != "return_to_sender")),
         "can_register_as_subclient": can_register,
         "instructions_already_sent": bool(alert and alert.get("ticket_status") == "instructions_received"),
     }
