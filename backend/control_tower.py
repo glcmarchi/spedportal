@@ -2,13 +2,24 @@ from fastapi import APIRouter, HTTPException, Depends
 from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel, EmailStr, Field
-from typing import Optional, Dict, Any, List
-from datetime import datetime, timezone, timedelta
+from typing import Optional, Dict, Any, List, Tuple
+from datetime import datetime, date, timezone, timedelta
 from html import escape
-import os, io, re, uuid, secrets, base64, logging, inspect, asyncio
+import os, io, re, uuid, secrets, base64, logging, inspect, asyncio, unicodedata
 import bcrypt
 import jwt as pyjwt
 from motor.motor_asyncio import AsyncIOMotorClient
+
+try:
+    from zoneinfo import ZoneInfo
+    ROME_TZ = ZoneInfo("Europe/Rome")
+except Exception:
+    ROME_TZ = timezone(timedelta(hours=1))
+
+try:
+    import holidays as _holidays_lib
+except Exception:
+    _holidays_lib = None
 
 from carriers.base import get_provider
 from mail import send_email, get_reseller_notification_email, FRONTEND_URL
@@ -28,7 +39,7 @@ EXCEPTION_STATUSES = {
 ALERT_STATUSES = EXCEPTION_STATUSES | {"ready_for_pickup"}
 TERMINAL_STATUSES = {"delivered", "cancelled", "failed", "dispatch_failed", "awaiting_payment"}
 ACTIVE_TRANSIT_STATUSES = {"created", "in_transit", "out_for_delivery"}
-STALL_HOURS_THRESHOLD = 48
+STALL_HOURS_THRESHOLD = 48.0  # ore lavorative (esclusi sabati standard, domeniche e festivi)
 
 EUROPE_COUNTRIES = {
     "AT", "BE", "BG", "HR", "CY", "CZ", "DK", "EE", "FI", "FR", "DE", "GR",
@@ -61,7 +72,7 @@ STATUS_LABELS_IT = {
     "out_for_delivery": "In consegna oggi",
     "ready_for_pickup": "Pronta al Locker / Punto Ritiro",
     "in_customs": "In dogana / Verifica doganale",
-    "delay": "In ritardo / Ferma da oltre 48h",
+    "delay": "In ritardo / Ferma da oltre 48h lav.",
     "exception": "Anomalia di consegna / Giacenza",
     "giacenza": "In giacenza presso la filiale",
     "in_storage": "In giacenza presso la filiale",
@@ -71,6 +82,84 @@ STATUS_LABELS_IT = {
     "delivered": "Consegnata",
     "cancelled": "Annullata",
 }
+
+# Principali Santi Patroni italiani per comune (mese, giorno, nome)
+ITALIAN_PATRON_SAINTS: Dict[str, Tuple[int, int, str]] = {
+    "milano": (12, 7, "Sant'Ambrogio"),
+    "roma": (6, 29, "SS. Pietro e Paolo"),
+    "torino": (6, 24, "San Giovanni Battista"),
+    "firenze": (6, 24, "San Giovanni Battista"),
+    "genova": (6, 24, "San Giovanni Battista"),
+    "monza": (6, 24, "San Giovanni Battista"),
+    "napoli": (9, 19, "San Gennaro"),
+    "bologna": (10, 4, "San Petronio"),
+    "venezia": (4, 25, "San Marco"),
+    "palermo": (7, 15, "Santa Rosalia"),
+    "bari": (12, 6, "San Nicola"),
+    "verona": (5, 21, "San Zeno"),
+    "padova": (6, 13, "Sant'Antonio"),
+    "trieste": (11, 3, "San Giusto"),
+    "cagliari": (10, 30, "San Saturnino"),
+    "catania": (2, 5, "Sant'Agata"),
+    "messina": (6, 3, "Madonna della Lettera"),
+    "brescia": (2, 15, "SS. Faustino e Giovita"),
+    "bergamo": (8, 26, "Sant'Alessandro"),
+    "parma": (1, 13, "Sant'Ilario"),
+    "modena": (1, 31, "San Geminiano"),
+    "reggio emilia": (11, 24, "San Prospero"),
+    "reggio nell emilia": (11, 24, "San Prospero"),
+    "piacenza": (7, 4, "Sant'Antonino"),
+    "ferrara": (4, 23, "San Giorgio"),
+    "ravenna": (7, 23, "Sant'Apollinare"),
+    "rimini": (10, 14, "San Gaudenzo"),
+    "forli": (2, 4, "Madonna del Fuoco"),
+    "cesena": (6, 24, "San Giovanni Battista"),
+    "vicenza": (9, 8, "Madonna di Monte Berico"),
+    "treviso": (4, 27, "San Liberale"),
+    "udine": (7, 12, "SS. Ermacora e Fortunato"),
+    "pordenone": (4, 25, "San Marco"),
+    "trento": (6, 26, "San Vigilio"),
+    "bolzano": (8, 15, "Assunzione"),
+    "como": (8, 31, "Sant'Abbondio"),
+    "varese": (5, 8, "San Vittore"),
+    "pavia": (12, 9, "San Siro"),
+    "cremona": (11, 13, "Sant'Omobono"),
+    "mantova": (3, 18, "Sant'Anselmo"),
+    "lodi": (1, 19, "San Bassiano"),
+    "lecco": (12, 6, "San Nicola"),
+    "novara": (1, 22, "San Gaudenzio"),
+    "alessandria": (11, 10, "San Baudolino"),
+    "cuneo": (9, 29, "San Michele Arcangelo"),
+    "aosta": (9, 7, "San Grato"),
+    "savona": (3, 18, "Nostra Signora di Misericordia"),
+    "la spezia": (3, 19, "San Giuseppe"),
+    "prato": (12, 26, "Santo Stefano"),
+    "livorno": (5, 22, "Santa Giulia"),
+    "pisa": (6, 17, "San Ranieri"),
+    "lucca": (7, 12, "San Paolino"),
+    "siena": (12, 1, "Sant'Ansano"),
+    "arezzo": (8, 7, "San Donato"),
+    "perugia": (1, 29, "San Costanzo"),
+    "terni": (2, 14, "San Valentino"),
+    "ancona": (5, 4, "San Ciriaco"),
+    "pesaro": (9, 24, "San Terenzio"),
+    "pescara": (10, 10, "San Cetteo"),
+    "l aquila": (6, 10, "San Massimo"),
+    "salerno": (9, 21, "San Matteo"),
+    "caserta": (1, 20, "San Sebastiano"),
+    "lecce": (8, 26, "Sant'Oronzo"),
+    "taranto": (5, 10, "San Cataldo"),
+    "foggia": (3, 22, "Madonna dei Sette Veli"),
+    "brindisi": (9, 3, "San Teodoro"),
+    "potenza": (5, 30, "San Gerardo"),
+    "catanzaro": (7, 16, "San Vitaliano"),
+    "reggio calabria": (4, 23, "San Giorgio"),
+    "cosenza": (2, 12, "Madonna del Pilerio"),
+    "siracusa": (12, 13, "Santa Lucia"),
+    "sassari": (12, 6, "San Nicola"),
+}
+
+_COUNTRY_HOLIDAYS_CACHE: Dict[Tuple[str, int], Dict[date, str]] = {}
 
 
 def _now_iso() -> str:
@@ -83,6 +172,294 @@ def _new_id() -> str:
 
 def _hash_pw(pw: str) -> str:
     return bcrypt.hashpw(pw.encode(), bcrypt.gensalt()).decode()
+
+
+def _norm_city_name(raw: Optional[str]) -> str:
+    s = (raw or "").strip().lower()
+    if not s:
+        return ""
+    s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode("ascii")
+    s = re.sub(r"[^a-z0-9]+", " ", s).strip()
+    return s
+
+
+def _easter_sunday(year: int) -> date:
+    """Algoritmo di Meeus/Jones/Butcher per la domenica di Pasqua."""
+    a = year % 19
+    b = year // 100
+    c = year % 100
+    d = b // 4
+    e = b % 4
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i = c // 4
+    k = c % 4
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month = (h + l - 7 * m + 114) // 31
+    day = ((h + l - 7 * m + 114) % 31) + 1
+    return date(year, month, day)
+
+
+def _builtin_country_holidays(cc: str, year: int) -> Dict[date, str]:
+    easter = _easter_sunday(year)
+    easter_mon = easter + timedelta(days=1)
+    good_fri = easter - timedelta(days=2)
+    ascension = easter + timedelta(days=39)
+    whit_mon = easter + timedelta(days=50)
+
+    if cc == "IT":
+        return {
+            date(year, 1, 1): "Capodanno",
+            date(year, 1, 6): "Epifania",
+            easter: "Pasqua",
+            easter_mon: "Lunedì dell'Angelo (Pasquetta)",
+            date(year, 4, 25): "Festa della Liberazione",
+            date(year, 5, 1): "Festa dei Lavoratori",
+            date(year, 6, 2): "Festa della Repubblica",
+            date(year, 8, 15): "Ferragosto",
+            date(year, 11, 1): "Tutti i Santi",
+            date(year, 12, 8): "Immacolata Concezione",
+            date(year, 12, 25): "Natale",
+            date(year, 12, 26): "Santo Stefano",
+        }
+    if cc == "FR":
+        return {
+            date(year, 1, 1): "Jour de l'An",
+            easter_mon: "Lundi de Pâques",
+            date(year, 5, 1): "Fête du Travail",
+            date(year, 5, 8): "Victoire 1945",
+            ascension: "Ascension",
+            whit_mon: "Lundi de Pentecôte",
+            date(year, 7, 14): "Fête Nationale",
+            date(year, 8, 15): "Assomption",
+            date(year, 11, 1): "Toussaint",
+            date(year, 11, 11): "Armistice",
+            date(year, 12, 25): "Noël",
+        }
+    if cc == "DE":
+        return {
+            date(year, 1, 1): "Neujahr",
+            good_fri: "Karfreitag",
+            easter_mon: "Ostermontag",
+            date(year, 5, 1): "Tag der Arbeit",
+            ascension: "Christi Himmelfahrt",
+            whit_mon: "Pfingstmontag",
+            date(year, 10, 3): "Tag der Deutschen Einheit",
+            date(year, 12, 25): "1. Weihnachtstag",
+            date(year, 12, 26): "2. Weihnachtstag",
+        }
+    if cc == "ES":
+        return {
+            date(year, 1, 1): "Año Nuevo",
+            date(year, 1, 6): "Epifanía del Señor",
+            good_fri: "Viernes Santo",
+            date(year, 5, 1): "Fiesta del Trabajo",
+            date(year, 8, 15): "Asunción de la Virgen",
+            date(year, 10, 12): "Fiesta Nacional de España",
+            date(year, 11, 1): "Todos los Santos",
+            date(year, 12, 6): "Día de la Constitución",
+            date(year, 12, 8): "Inmaculada Concepción",
+            date(year, 12, 25): "Navidad",
+        }
+    if cc in ("GB", "UK"):
+        return {
+            date(year, 1, 1): "New Year's Day",
+            good_fri: "Good Friday",
+            easter_mon: "Easter Monday",
+            date(year, 12, 25): "Christmas Day",
+            date(year, 12, 26): "Boxing Day",
+        }
+    if cc == "CH":
+        return {
+            date(year, 1, 1): "Neujahr / Capodanno",
+            good_fri: "Karfreitag / Venerdì Santo",
+            easter_mon: "Ostermontag / Pasquetta",
+            ascension: "Ascensione",
+            date(year, 8, 1): "Festa Nazionale Svizzera",
+            date(year, 12, 25): "Natale",
+            date(year, 12, 26): "Santo Stefano",
+        }
+    if cc == "US":
+        return {
+            date(year, 1, 1): "New Year's Day",
+            date(year, 7, 4): "Independence Day",
+            date(year, 12, 25): "Christmas Day",
+        }
+    # Fallback generico internazionale
+    return {
+        date(year, 1, 1): "Capodanno",
+        date(year, 12, 25): "Natale",
+    }
+
+
+def _get_country_holidays_map(country_code: str, year: int) -> Dict[date, str]:
+    cc = (country_code or "IT").strip().upper()
+    if cc == "UK":
+        cc = "GB"
+    key = (cc, year)
+    if key in _COUNTRY_HOLIDAYS_CACHE:
+        return _COUNTRY_HOLIDAYS_CACHE[key]
+
+    result: Dict[date, str] = {}
+    if _holidays_lib is not None:
+        try:
+            lang = "it" if cc == "IT" else None
+            cal = _holidays_lib.country_holidays(cc, years=[year], language=lang) if lang else _holidays_lib.country_holidays(cc, years=[year])
+            for dt_key, name_val in cal.items():
+                if isinstance(dt_key, date):
+                    result[dt_key] = str(name_val)
+        except Exception:
+            result = {}
+
+    if not result:
+        result = _builtin_country_holidays(cc, year)
+
+    _COUNTRY_HOLIDAYS_CACHE[key] = result
+    return result
+
+
+def _get_location_holiday(
+    d: date,
+    country_code: str,
+    city: str = "",
+) -> Optional[Dict[str, Any]]:
+    cc = (country_code or "IT").strip().upper()
+    if cc == "UK":
+        cc = "GB"
+
+    nat_map = _get_country_holidays_map(cc, d.year)
+    if d in nat_map:
+        return {
+            "date": d.isoformat(),
+            "name": nat_map[d],
+            "scope": cc,
+            "is_local_patron": False,
+        }
+
+    if cc == "IT" and city:
+        city_norm = _norm_city_name(city)
+        patron = ITALIAN_PATRON_SAINTS.get(city_norm)
+        if patron and patron[0] == d.month and patron[1] == d.day:
+            city_disp = (city or "").strip().title()
+            return {
+                "date": d.isoformat(),
+                "name": f"{patron[2]} (Patrono {city_disp})",
+                "scope": f"IT · {city_disp}",
+                "is_local_patron": True,
+            }
+    return None
+
+
+def _is_business_day(
+    d: date,
+    dest_country: str,
+    dest_city: str = "",
+    sender_country: str = "IT",
+    allow_saturday: bool = False,
+) -> bool:
+    wd = d.weekday()
+    if wd == 6:  # Domenica
+        return False
+    if wd == 5 and not allow_saturday:  # Sabato (escluso salvo consegna al sabato)
+        return False
+    if _get_location_holiday(d, dest_country, dest_city):
+        return False
+    sc = (sender_country or "IT").strip().upper()
+    dc = (dest_country or "IT").strip().upper()
+    if sc == "IT" and dc != "IT" and _get_location_holiday(d, "IT", ""):
+        return False
+    return True
+
+
+def _compute_business_hours_elapsed(
+    start_dt: datetime,
+    end_dt: datetime,
+    *,
+    dest_country: str = "IT",
+    dest_city: str = "",
+    sender_country: str = "IT",
+    allow_saturday: bool = False,
+) -> float:
+    if end_dt <= start_dt:
+        return 0.0
+    # Taglio rapido O(1): oltre 30 giorni solari siamo sempre ben oltre 48h lavorative
+    if (end_dt - start_dt).total_seconds() > 30 * 86400:
+        return 999.0
+
+    cur = start_dt.astimezone(ROME_TZ)
+    stop = end_dt.astimezone(ROME_TZ)
+    total_sec = 0.0
+
+    while cur < stop:
+        next_day = cur.date() + timedelta(days=1)
+        next_midnight = datetime(next_day.year, next_day.month, next_day.day, tzinfo=ROME_TZ)
+        seg_end = min(stop, next_midnight)
+        if _is_business_day(
+            cur.date(),
+            dest_country=dest_country,
+            dest_city=dest_city,
+            sender_country=sender_country,
+            allow_saturday=allow_saturday,
+        ):
+            total_sec += (seg_end - cur).total_seconds()
+        cur = seg_end
+
+    return total_sec / 3600.0
+
+
+def _find_recent_holiday_for_ship(ship: dict, ref_date: date) -> Optional[Dict[str, Any]]:
+    rec = ship.get("recipient") or {}
+    dc = (rec.get("country") or "IT").strip().upper()
+    dcity = rec.get("city") or ""
+    for offset in (0, -1, -2):
+        check_d = ref_date + timedelta(days=offset)
+        h = _get_location_holiday(check_d, dc, dcity)
+        if h:
+            return h
+    return None
+
+
+def _build_holiday_notices_for_shipments(ships: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Raccoglie le festività nazionali e i Santi Patroni italiani (da ieri ai prossimi 4 giorni)
+    che impattano almeno una spedizione attiva (non consegnata/annullata).
+    """
+    today_rome = datetime.now(ROME_TZ).date()
+    active_ships = [
+        s for s in ships
+        if (s.get("status") or "").lower() not in TERMINAL_STATUSES
+    ]
+    if not active_ships:
+        return []
+
+    buckets: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+    for offset in range(-1, 5):
+        d = today_rome + timedelta(days=offset)
+        for s in active_ships:
+            rec = s.get("recipient") or {}
+            dc = (rec.get("country") or "IT").strip().upper()
+            dcity = rec.get("city") or ""
+            h = _get_location_holiday(d, dc, dcity)
+            if not h:
+                continue
+            bkey = (h["date"], h["name"], h["scope"])
+            if bkey not in buckets:
+                buckets[bkey] = {
+                    "date": h["date"],
+                    "name": h["name"],
+                    "scope": h["scope"],
+                    "is_local_patron": h["is_local_patron"],
+                    "is_today": (offset == 0),
+                    "is_past": (offset < 0),
+                    "affected_shipments": 0,
+                }
+            buckets[bkey]["affected_shipments"] += 1
+
+    notices = list(buckets.values())
+    notices.sort(key=lambda x: (x["date"], not x["is_local_patron"], -x["affected_shipments"]))
+    return notices[:12]
 
 
 def _parse_ts_utc(raw: Optional[str]) -> Optional[datetime]:
@@ -123,7 +500,6 @@ def _extract_return_tracking_from_events(events: List[Dict[str, Any]], original_
         low = lbl.lower()
         if not any(k in low for k in ("reso", "restituit", "restituzione", "rientro", "return")):
             continue
-        # GLS formato "codice: NN260501682" oppure "· M5 260531890"
         m_gls1 = re.search(r"(?:codice|reso)\s*[:#]?\s*([A-Z][A-Z0-9])\s*(\d{7,11})", lbl, flags=re.IGNORECASE)
         if m_gls1:
             cand = f"{m_gls1.group(1).upper()}{m_gls1.group(2)}"
@@ -134,11 +510,9 @@ def _extract_return_tracking_from_events(events: List[Dict[str, Any]], original_
             cand = f"{m_gls2.group(1).upper()}{m_gls2.group(2)}"
             if cand != orig_clean:
                 return cand
-        # UPS 1Z...
         m_ups = re.search(r"\b(1Z[A-Z0-9]{16})\b", lbl.upper())
         if m_ups and m_ups.group(1) != orig_clean:
             return m_ups.group(1)
-        # BRT numerico 12-18 cifre
         m_brt = re.search(r"(?:spediz(?:ione)?|collo|rif\.?)\s*[:#]?\s*(\d{12,18})", lbl, flags=re.IGNORECASE)
         if m_brt and m_brt.group(1) != orig_clean:
             return m_brt.group(1)
@@ -150,18 +524,38 @@ def _is_shipment_stalled(
     events: List[Dict[str, Any]],
     created_at: Optional[str],
     estimated_delivery: Optional[str],
+    *,
+    sender: Optional[dict] = None,
+    recipient: Optional[dict] = None,
+    services: Optional[dict] = None,
 ) -> bool:
     if status not in ACTIVE_TRANSIT_STATUSES:
         return False
-    now = datetime.now(timezone.utc)
 
-    # 1) Superata la data stimata di consegna
+    now = datetime.now(timezone.utc)
+    rec = recipient or {}
+    snd = sender or {}
+    dest_country = (rec.get("country") or "IT").strip().upper()
+    dest_city = rec.get("city") or ""
+    sender_country = (snd.get("country") or "IT").strip().upper()
+    allow_sat = bool((services or {}).get("saturday_delivery", False))
+
+    # 1) Superata la data stimata di consegna di almeno 24h lavorative
     if estimated_delivery:
         est_dt = _parse_ts_utc(str(estimated_delivery)[:10])
-        if est_dt and now > (est_dt + timedelta(hours=24)):
-            return True
+        if est_dt:
+            est_end_local = datetime(est_dt.year, est_dt.month, est_dt.day, 23, 59, tzinfo=ROME_TZ).astimezone(timezone.utc)
+            overdue_bh = _compute_business_hours_elapsed(
+                est_end_local, now,
+                dest_country=dest_country,
+                dest_city=dest_city,
+                sender_country=sender_country,
+                allow_saturday=allow_sat,
+            )
+            if overdue_bh >= 24.0:
+                return True
 
-    # 2) Nessun nuovo evento reale da oltre 48 ore
+    # 2) Nessun nuovo evento reale da oltre 48 ore LAVORATIVE (esclusi weekend e festivi/patroni)
     ref_dt = None
     for ev in (events or []):
         if ev.get("code") == "imported":
@@ -171,8 +565,16 @@ def _is_shipment_stalled(
             ref_dt = parsed
     if ref_dt is None:
         ref_dt = _parse_ts_utc(created_at)
-    if ref_dt and (now - ref_dt) > timedelta(hours=STALL_HOURS_THRESHOLD):
-        return True
+    if ref_dt:
+        elapsed_bh = _compute_business_hours_elapsed(
+            ref_dt, now,
+            dest_country=dest_country,
+            dest_city=dest_city,
+            sender_country=sender_country,
+            allow_saturday=allow_sat,
+        )
+        if elapsed_bh > STALL_HOURS_THRESHOLD:
+            return True
     return False
 
 
@@ -237,11 +639,6 @@ async def _resolve_tracking_carrier_values(
     master_carriers_cache: Optional[Dict[str, Any]] = None,
     reseller_cache: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """
-    Risolve le credenziali da usare per il tracking/POD:
-    - Se il Reseller ha ship_core attivo, usa policy reseller_only/hybrid e ha credenziali proprie salvate -> usa le sue.
-    - Altrimenti (es. Reseller con solo track_alert, policy admin_only, o senza credenziali proprie) -> usa Master Admin.
-    """
     if reseller_id:
         if reseller_cache is not None and reseller_id in reseller_cache:
             res = reseller_cache[reseller_id]
@@ -423,7 +820,7 @@ class ControlTowerPrefsInput(BaseModel):
 
 
 class AlertUpdateInput(BaseModel):
-    ticket_status: Optional[str] = None   # open | in_progress | waiting_recipient | instructions_received | resolved
+    ticket_status: Optional[str] = None
     internal_note: Optional[str] = None
 
 
@@ -441,7 +838,7 @@ class RecipientInstructionsInput(BaseModel):
     phone: Optional[str] = ""
     intercom_name: Optional[str] = ""
     preferred_date: Optional[str] = ""
-    delivery_choice: str = "redeliver"    # redeliver | pickup_point | update_address | return_to_sender
+    delivery_choice: str = "redeliver"
     notes: Optional[str] = ""
 
 
@@ -479,20 +876,51 @@ async def _get_user(creds: HTTPAuthorizationCredentials = Depends(_sec)) -> dict
 
 async def _reconcile_alerts_with_shipments(user: dict, ships: List[Dict[str, Any]]) -> None:
     """
-    Allinea in background ct_alerts con lo stato reale di shipments:
-    - Chiude eventuali ticket aperti su spedizioni ora delivered o cancelled.
-    - Crea automaticamente un ticket 'open' per spedizioni in stato anomalia/dogana/locker/reso
-      che non hanno ancora un ticket (es. aggiornate singolarmente da ShipmentDetail),
-      senza riaprire ticket già marcati manualmente 'resolved' per lo stesso stato.
+    Allinea ct_alerts con lo stato reale di shipments:
+    - Chiude ticket aperti su spedizioni ora delivered o cancelled.
+    - Chiude eventuali vecchi alert 'delay' non più in stallo con il calcolo delle 48h lavorative
+      (weekend / festivi / patroni esclusi).
+    - Crea automaticamente ticket 'open' per spedizioni in anomalia/dogana/locker/reso senza ticket.
     """
     if not ships:
         return
+
+    ship_by_id = {s["id"]: s for s in ships}
 
     terminal_ids = [s["id"] for s in ships if s.get("status") in ("delivered", "cancelled")]
     if terminal_ids:
         await db.ct_alerts.update_many(
             {"shipment_id": {"$in": terminal_ids}, "ticket_status": {"$ne": "resolved"}},
             {"$set": {"ticket_status": "resolved", "resolved_reason": "terminal_auto", "updated_at": _now_iso()}},
+        )
+
+    # Rivaluta gli alert 'delay' aperti con le 48h lavorative (escludendo weekend e festivi)
+    open_delay_alerts = await db.ct_alerts.find(
+        _tenant_query(user, {"status": "delay", "ticket_status": {"$in": ["open", "in_progress"]}}),
+        {"_id": 0, "id": 1, "shipment_id": 1},
+    ).to_list(1000)
+
+    delay_ids_to_clear: List[str] = []
+    for da in open_delay_alerts:
+        sh = ship_by_id.get(da.get("shipment_id"))
+        if not sh:
+            continue
+        still_stalled = _is_shipment_stalled(
+            (sh.get("status") or "").lower(),
+            sh.get("tracking_events") or [],
+            sh.get("created_at"),
+            sh.get("estimated_delivery"),
+            sender=sh.get("sender"),
+            recipient=sh.get("recipient"),
+            services=sh.get("services"),
+        )
+        if not still_stalled:
+            delay_ids_to_clear.append(da["id"])
+
+    if delay_ids_to_clear:
+        await db.ct_alerts.update_many(
+            {"id": {"$in": delay_ids_to_clear}},
+            {"$set": {"ticket_status": "resolved", "resolved_reason": "business_hours_recalc", "updated_at": _now_iso()}},
         )
 
     alert_ships = [s for s in ships if (s.get("status") or "").lower() in ALERT_STATUSES]
@@ -613,15 +1041,14 @@ async def ct_summary(user: dict = Depends(_get_user)):
             "_id": 0, "id": 1, "reseller_id": 1, "user_id": 1,
             "tracking_number": 1, "carrier_id": 1, "carrier_name": 1,
             "carrier_shipment_id": 1, "return_tracking_number": 1, "return_shipment_id": 1,
-            "sender": 1, "recipient": 1, "zone": 1,
-            "status": 1, "public_track_token": 1,
+            "sender": 1, "recipient": 1, "services": 1, "zone": 1,
+            "status": 1, "public_track_token": 1, "created_at": 1,
             "tracking_last_sync": 1, "estimated_delivery": 1, "tracking_events": 1,
         },
     ).to_list(3000)
 
     await _reconcile_alerts_with_shipments(user, ships)
 
-    active_monitored = sum(1 for s in ships if s.get("status") in ACTIVE_TRANSIT_STATUSES)
     ship_meta = {s["id"]: s for s in ships}
     ship_by_trk = {
         re.sub(r"\s+", "", (s.get("tracking_number") or "").strip().upper()): s["id"]
@@ -643,6 +1070,8 @@ async def ct_summary(user: dict = Depends(_get_user)):
     alerts = await db.ct_alerts.find(q_alert, {"_id": 0}).sort("updated_at", -1).to_list(500)
 
     now_utc = datetime.now(timezone.utc)
+    today_rome = now_utc.astimezone(ROME_TZ).date()
+
     for a in alerts:
         sm = ship_meta.get(a.get("shipment_id"))
         if sm:
@@ -652,6 +1081,7 @@ async def ct_summary(user: dict = Depends(_get_user)):
             rec = sm.get("recipient") or {}
             a["recipient_country"] = (rec.get("country") or "IT").strip().upper()
             a["recipient_city"] = rec.get("city") or ""
+            a["recent_holiday"] = _find_recent_holiday_for_ship(sm, today_rome)
 
             evs = sm.get("tracking_events") or []
             if evs:
@@ -677,6 +1107,7 @@ async def ct_summary(user: dict = Depends(_get_user)):
                     a["days_waiting_pickup"] = max(0, (now_utc - ref_ts).days)
         else:
             a["macro_area"] = "IT"
+            a["recent_holiday"] = None
 
     open_states = ("open", "in_progress")
     open_exceptions = sum(
@@ -698,8 +1129,11 @@ async def ct_summary(user: dict = Depends(_get_user)):
     waiting_count = sum(1 for a in alerts if a.get("ticket_status") == "waiting_recipient")
     received_count = sum(1 for a in alerts if a.get("ticket_status") == "instructions_received")
 
+    holiday_notices = _build_holiday_notices_for_shipments(ships)
+
     return {
         "last_sync_at": last_sync_at,
+        "holiday_notices": holiday_notices,
         "kpis": {
             "open_exceptions": open_exceptions,
             "in_customs": in_customs_count,
@@ -707,7 +1141,6 @@ async def ct_summary(user: dict = Depends(_get_user)):
             "delayed": delayed_count,
             "waiting_recipient": waiting_count,
             "instructions_received": received_count,
-            "active_monitored": active_monitored,
             "badge_count": open_exceptions + in_customs_count + ready_pickup_count + delayed_count + received_count,
         },
         "alerts": alerts,
@@ -887,7 +1320,6 @@ async def monitor_return_shipment(aid: str, user: dict = Depends(_get_user)):
         "carrier_id": parent.get("carrier_id", ""),
         "carrier_name": parent.get("carrier_name", ""),
         "service_type": "RETURN",
-        # Nel reso il mittente originale diventa il destinatario del rientro
         "sender": orig_recipient,
         "recipient": orig_sender,
         "shipment_category": "goods",
@@ -912,7 +1344,6 @@ async def monitor_return_shipment(aid: str, user: dict = Depends(_get_user)):
         "created_at": now_ts,
     }
 
-    # Primo sync immediato sul tracking del reso (best-effort)
     cid = return_ship["carrier_id"]
     provider = get_provider(cid)
     if provider and provider.is_configured():
@@ -1226,7 +1657,6 @@ async def sync_active_shipments(user: dict = Depends(_get_user)):
             updates["return_tracking_number"] = ret_trk
         await db.shipments.update_one({"id": s["id"]}, {"$set": updates})
 
-        # Se consegnata, chiude in automatico eventuali alert aperti (incluso ready_for_pickup)
         if new_status == "delivered":
             await db.ct_alerts.update_many(
                 {"shipment_id": s["id"], "ticket_status": {"$ne": "resolved"}},
@@ -1242,7 +1672,12 @@ async def sync_active_shipments(user: dict = Depends(_get_user)):
                 prefs_cache=prefs_cache,
                 return_tracking_number=ret_trk,
             )
-        elif _is_shipment_stalled(new_status, new_events, s.get("created_at"), new_est):
+        elif _is_shipment_stalled(
+            new_status, new_events, s.get("created_at"), new_est,
+            sender=s.get("sender"),
+            recipient=s.get("recipient"),
+            services=s.get("services"),
+        ):
             created_alert = await _create_alert_and_notify(
                 ship=s, alert_status="delay", prefs_cache=prefs_cache
             )
