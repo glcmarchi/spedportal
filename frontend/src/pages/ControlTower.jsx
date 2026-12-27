@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { Link } from "react-router-dom";
 import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { Button } from "@/components/ui/button";
@@ -20,11 +20,11 @@ import {
   Globe,
   HourglassHigh,
   EnvelopeOpen,
-  Truck,
   ArrowSquareOut,
   MapPin,
   Package,
   ArrowRight,
+  CalendarBlank,
   X,
 } from "@phosphor-icons/react";
 
@@ -47,7 +47,7 @@ const RULE_EVENTS = [
   { key: "exception", label: "Giacenza / Tentativo fallito / Indirizzo errato / Reso" },
   { key: "in_customs", label: "Blocco o verifica doganale" },
   { key: "ready_for_pickup", label: "Arrivata al Locker / Punto Ritiro (in attesa ritiro)" },
-  { key: "delay", label: "Ritardo anomalo / Spedizione ferma (>48h)" },
+  { key: "delay", label: "Ritardo anomalo / Spedizione ferma (>48h lavorative)" },
   { key: "in_transit", label: "Partita / In transito" },
   { key: "delivered", label: "Consegnata" },
 ];
@@ -116,15 +116,20 @@ function formatSyncTime(iso) {
   }
 }
 
+function formatShortDate(isoDate) {
+  if (!isoDate || isoDate.length < 10) return isoDate || "";
+  return `${isoDate.slice(8, 10)}/${isoDate.slice(5, 7)}`;
+}
+
 export default function ControlTower() {
   const { user } = useAuth();
-  const nav = useNavigate();
   const isResellerOrAdmin = ["reseller_admin", "super_admin", "admin"].includes(user?.role);
 
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
   const [summary, setSummary] = useState({
     last_sync_at: null,
+    holiday_notices: [],
     kpis: {
       open_exceptions: 0,
       in_customs: 0,
@@ -132,7 +137,6 @@ export default function ControlTower() {
       delayed: 0,
       waiting_recipient: 0,
       instructions_received: 0,
-      active_monitored: 0,
       badge_count: 0,
     },
     alerts: [],
@@ -431,6 +435,7 @@ export default function ControlTower() {
   }, [summary.alerts, activeFilter, carrierFilter, areaFilter, searchQ]);
 
   const kpis = summary.kpis || {};
+  const holidayNotices = summary.holiday_notices || [];
 
   return (
     <div className="space-y-6">
@@ -441,7 +446,7 @@ export default function ControlTower() {
             Control Tower
           </h1>
           <p className="text-sm text-slate-500 mt-1">
-            Monitoraggio proattivo di anomalie, giacenze, locker/punti ritiro, dogane e ritardi oltre 48h.
+            Monitoraggio proattivo di anomalie, giacenze, locker/punti ritiro, dogane e ritardi oltre 48h lavorative.
           </p>
         </div>
         <div className="flex items-center gap-2.5 flex-wrap">
@@ -466,8 +471,42 @@ export default function ControlTower() {
         </div>
       </div>
 
-      {/* 7 KPI Operativi cliccabili */}
-      <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-7 gap-3">
+      {/* Info Festività Nazionali & Santi Patroni sulle tratte attive */}
+      {holidayNotices.length > 0 && (
+        <div className="bg-sky-50 border border-sky-200 rounded-sm p-3.5 flex items-start gap-3">
+          <CalendarBlank size={20} weight="fill" className="text-sky-700 shrink-0 mt-0.5" />
+          <div className="space-y-1.5 text-xs text-sky-950 min-w-0">
+            <div className="font-bold text-sky-900">
+              Festività sulle tue località di destinazione attive
+              <span className="font-normal text-sky-800 ml-1.5">
+                (il timer stallo 48h si sospende automaticamente nei festivi e nel weekend)
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {holidayNotices.map((hn, idx) => (
+                <span
+                  key={`${hn.date}-${hn.scope}-${idx}`}
+                  className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-sm border text-[11px] font-semibold ${
+                    hn.is_today
+                      ? "bg-sky-700 text-white border-sky-800"
+                      : "bg-white text-sky-900 border-sky-200"
+                  }`}
+                >
+                  <span>{formatShortDate(hn.date)}</span>
+                  <span>·</span>
+                  <span>{hn.name}</span>
+                  <span className={hn.is_today ? "text-sky-100" : "text-sky-600"}>
+                    ({hn.scope} · {hn.affected_shipments} sped.)
+                  </span>
+                </span>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 6 KPI Operativi simmetrici cliccabili */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-3">
         <KpiCard
           active={activeFilter === "exceptions"}
           onClick={() => setActiveFilter(activeFilter === "exceptions" ? "all" : "exceptions")}
@@ -499,7 +538,7 @@ export default function ControlTower() {
           active={activeFilter === "delayed"}
           onClick={() => setActiveFilter(activeFilter === "delayed" ? "all" : "delayed")}
           icon={Clock}
-          label="Ferme >48h"
+          label="Ferme >48h lav."
           value={kpis.delayed ?? 0}
           accent="bg-amber-100 text-amber-800"
           borderActive="border-amber-500 ring-1 ring-amber-200"
@@ -522,16 +561,6 @@ export default function ControlTower() {
           accent="bg-blue-100 text-blue-700"
           borderActive="border-blue-500 ring-1 ring-blue-200"
         />
-        <KpiCard
-          active={false}
-          onClick={() => nav("/shipments?filter=in_transit")}
-          icon={Truck}
-          label="Attive Monitorate"
-          value={kpis.active_monitored ?? 0}
-          accent="bg-slate-100 text-slate-700"
-          borderActive="border-slate-500"
-          sub="Vai a Spedizioni →"
-        />
       </div>
 
       {/* Barra filtri: Stato + Corriere + Macroarea + Ricerca */}
@@ -542,7 +571,7 @@ export default function ControlTower() {
             ["exceptions", "Giacenze / Anomalie"],
             ["ready_for_pickup", "Al Locker / Point"],
             ["in_customs", "In Dogana"],
-            ["delayed", "Ferme >48h"],
+            ["delayed", "Ferme >48h lav."],
             ["waiting_recipient", "Attesa Cliente"],
             ["instructions_received", "Istruzioni Ricevute"],
           ].map(([k, lbl]) => (
@@ -702,6 +731,12 @@ export default function ControlTower() {
                       {a.estimated_delivery && (
                         <span>
                           Consegna stimata: <b className="text-slate-800">{String(a.estimated_delivery).slice(0, 10)}</b>
+                        </span>
+                      )}
+                      {a.recent_holiday && (
+                        <span className="inline-flex items-center gap-1 bg-sky-50 text-sky-800 border border-sky-200 px-1.5 py-0.5 rounded-sm text-[11px] font-semibold">
+                          <CalendarBlank size={12} weight="fill" />
+                          Festivo dest.: {formatShortDate(a.recent_holiday.date)} {a.recent_holiday.name}
                         </span>
                       )}
                     </div>
