@@ -10,7 +10,6 @@ import {
   Wallet,
   ArrowRight,
   Warning,
-  Archive,
   Lightning,
   Globe,
   ShieldCheck,
@@ -19,6 +18,10 @@ import {
   UploadSimple,
   MagnifyingGlass,
   ShieldWarning,
+  ClipboardText,
+  CurrencyEur,
+  TrendUp,
+  Clock,
 } from "@phosphor-icons/react";
 
 const EXCEPTION_STATUSES = new Set([
@@ -28,26 +31,49 @@ const EXCEPTION_STATUSES = new Set([
   "failed_attempt",
   "address_error",
   "return_to_sender",
+  "in_customs",
+  "ready_for_pickup",
 ]);
 
-const StatCard = ({ icon: Icon, label, value, sub, accent, testid, onClick }) => (
-  <button
-    data-testid={testid}
-    onClick={onClick}
-    className="fade-up text-left bg-white border border-slate-200 rounded-sm p-5 shadow-sm hover:shadow-md hover:-translate-y-[1px] transition-all"
-  >
-    <div className="flex items-center justify-between mb-3">
-      <div className="label-caps">{label}</div>
-      <div className={`w-8 h-8 rounded-sm flex items-center justify-center ${accent}`}>
-        <Icon size={18} weight="fill" />
+function parseDateMs(raw) {
+  if (!raw) return NaN;
+  const s = String(raw).trim();
+  if (!s) return NaN;
+  const iso = s.includes("T") ? s : s.replace(" ", "T");
+  const ms = Date.parse(iso);
+  return Number.isNaN(ms) ? Date.parse(s.slice(0, 10)) : ms;
+}
+
+function formatEur(val) {
+  const n = Number(val || 0);
+  return `€ ${n.toLocaleString("it-IT", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+const StatCard = ({ icon: Icon, label, value, sub, subClass, accent, testid, onClick }) => {
+  const interactive = typeof onClick === "function";
+  const Tag = interactive ? "button" : "div";
+  return (
+    <Tag
+      type={interactive ? "button" : undefined}
+      data-testid={testid}
+      onClick={onClick}
+      className={`fade-up text-left bg-white border border-slate-200 rounded-sm p-4 sm:p-5 shadow-sm transition-all ${
+        interactive ? "hover:shadow-md hover:-translate-y-[1px] cursor-pointer" : ""
+      }`}
+    >
+      <div className="flex items-center justify-between mb-2.5 gap-2">
+        <div className="label-caps leading-tight">{label}</div>
+        <div className={`w-8 h-8 rounded-sm flex items-center justify-center shrink-0 ${accent}`}>
+          <Icon size={17} weight="fill" />
+        </div>
       </div>
-    </div>
-    <div className="text-3xl font-black tracking-tighter text-slate-900" style={{ fontFamily: "Chivo" }}>
-      {value}
-    </div>
-    {sub && <div className="text-xs text-slate-500 mt-1">{sub}</div>}
-  </button>
-);
+      <div className="text-2xl sm:text-3xl font-black tracking-tighter text-slate-900" style={{ fontFamily: "Chivo" }}>
+        {value}
+      </div>
+      {sub && <div className={`text-[11px] mt-1 ${subClass || "text-slate-500"}`}>{sub}</div>}
+    </Tag>
+  );
+};
 
 export default function Dashboard() {
   const { user } = useAuth();
@@ -60,11 +86,14 @@ export default function Dashboard() {
   const hasShipCore = isSuper || (pkgs.ship_core !== false && f.shipment_creation !== false);
   const hasTrackAlert = isSuper || !!pkgs.track_alert || !!f.tracking_control;
   const hasCustomsTools = isSuper || !!pkgs.customs_tools || !!f.customs_tools;
+  const hasAgencyB2B = isSuper || !!pkgs.agency_b2b || !!f.sub_clients;
 
   const [ships, setShips] = useState([]);
   const [ctSummary, setCtSummary] = useState(null);
+  const [pendingManifest, setPendingManifest] = useState(null);
   const [mrnRecords, setMrnRecords] = useState([]);
   const [balance, setBalance] = useState(null);
+  const [timeframe, setTimeframe] = useState("month"); // month | 30d | all
 
   // Mini-barra Preventivo Rapido (solo Ship Core)
   const [quickCountry, setQuickCountry] = useState("IT");
@@ -78,24 +107,120 @@ export default function Dashboard() {
     if (hasTrackAlert) {
       api.get("/control-tower/summary").then((r) => setCtSummary(r.data || null)).catch(() => {});
     }
+    if (hasShipCore && f.manifests !== false) {
+      api.get("/manifests/pending-summary").then((r) => setPendingManifest(r.data || null)).catch(() => {});
+    }
     if (hasCustomsTools) {
       api.get("/customs-tools/mrn/records").then((r) => setMrnRecords(r.data || [])).catch(() => {});
     }
     if (hasShipCore && user?.billing_type === "prepaid") {
       api.get("/wallet/balance").then((r) => setBalance(r.data)).catch(() => {});
     }
-  }, [user, hasShipCore, hasTrackAlert, hasCustomsTools]);
+  }, [user, hasShipCore, hasTrackAlert, hasCustomsTools, f.manifests]);
 
-  const stats = useMemo(() => {
-    const ctKpis = hasTrackAlert ? ctSummary?.kpis : null;
-    return {
-      tot: ships.length,
-      inTransit: ships.filter((s) => ["in_transit", "out_for_delivery", "created"].includes(s.status)).length,
-      delivered: ships.filter((s) => s.status === "delivered").length,
-      customs: ctKpis ? (ctKpis.in_customs ?? 0) : ships.filter((s) => s.status === "in_customs").length,
-      storage: ctKpis ? (ctKpis.open_exceptions ?? 0) : ships.filter((s) => EXCEPTION_STATUSES.has(s.status)).length,
+  const metrics = useMemo(() => {
+    const now = new Date();
+    const curYM = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+    const prevDate = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+    const prevYM = `${prevDate.getFullYear()}-${String(prevDate.getMonth() + 1).padStart(2, "0")}`;
+    const nowMs = now.getTime();
+
+    const validShips = ships.filter((s) => s.status !== "cancelled");
+
+    const inTimeframe = (s) => {
+      if (timeframe === "all") return true;
+      const created = s.created_at || "";
+      if (timeframe === "month") return created.slice(0, 7) === curYM;
+      const ts = parseDateMs(created);
+      return !Number.isNaN(ts) && nowMs - ts <= 30 * 86400000;
     };
-  }, [ships, hasTrackAlert, ctSummary]);
+
+    const periodShips = validShips.filter(inTimeframe);
+    const prevMonthCount = validShips.filter((s) => (s.created_at || "").slice(0, 7) === prevYM).length;
+
+    let volumeSub = timeframe === "all" ? "Storico complessivo" : timeframe === "30d" ? "Ultimi 30 giorni" : "Mese corrente";
+    if (timeframe === "month" && prevMonthCount > 0) {
+      const diffPct = Math.round(((periodShips.length - prevMonthCount) / prevMonthCount) * 100);
+      volumeSub = `${diffPct >= 0 ? "+" : ""}${diffPct}% vs mese prec. (${prevMonthCount})`;
+    }
+
+    // Stato live (indipendente dal periodo)
+    const inTransitNow = validShips.filter((s) =>
+      ["in_transit", "out_for_delivery", "created"].includes(s.status)
+    ).length;
+
+    const ctAlertsTotal = hasTrackAlert
+      ? (ctSummary?.alerts?.length ?? ctSummary?.kpis?.badge_count ?? 0)
+      : validShips.filter((s) => EXCEPTION_STATUSES.has(s.status)).length;
+    const ctWaitingCount = ctSummary?.kpis?.waiting_recipient ?? 0;
+
+    // Economici sul periodo (escluse spedizioni importate per fatturato/margine)
+    const portalPeriod = periodShips.filter((s) => s.source_channel !== "imported");
+    const subclientPeriod = portalPeriod.filter((s) => s.created_by_role === "user");
+    const directPeriod = portalPeriod.filter((s) => s.created_by_role !== "user");
+
+    const clientRevenue = subclientPeriod.reduce((acc, s) => acc + Number(s.price || 0), 0);
+    const clientCost = subclientPeriod.reduce((acc, s) => acc + Number(s.reseller_cost ?? s.cost ?? 0), 0);
+    const netMargin = clientRevenue - clientCost;
+    const marginPct = clientRevenue > 0 ? (netMargin / clientRevenue) * 100 : 0;
+
+    const directSpend = directPeriod.reduce(
+      (acc, s) => acc + Number(s.reseller_cost ?? s.cost ?? s.price ?? 0),
+      0
+    );
+
+    const spendSource = portalPeriod.length > 0 ? portalPeriod : periodShips.filter((s) => Number(s.reseller_cost ?? s.cost ?? 0) > 0);
+    const totalSpend = spendSource.reduce(
+      (acc, s) => acc + Number(s.reseller_cost ?? s.cost ?? s.price ?? 0),
+      0
+    );
+    const avgCost = spendSource.length > 0 ? totalSpend / spendSource.length : 0;
+
+    const userSpend = periodShips.reduce((acc, s) => acc + Number(s.price || 0), 0);
+
+    // Performance consegne (Track & Alert / Sub-clienti)
+    const deliveredPeriod = periodShips.filter((s) => s.status === "delivered");
+    const deliveryRate = periodShips.length > 0 ? (deliveredPeriod.length / periodShips.length) * 100 : null;
+
+    const transitSamples = [];
+    for (const s of deliveredPeriod) {
+      const evs = s.tracking_events || [];
+      const endMs = parseDateMs(s.actual_delivery || evs[0]?.ts);
+      const realScans = evs.filter((e) => e.code !== "imported" && e.ts);
+      const startMs = parseDateMs(
+        realScans.length > 0 ? realScans[realScans.length - 1].ts : s.created_at
+      );
+      if (!Number.isNaN(endMs) && !Number.isNaN(startMs) && endMs >= startMs) {
+        const days = (endMs - startMs) / 86400000;
+        if (days <= 60) transitSamples.push(days);
+      }
+    }
+    const avgTransitDays =
+      transitSamples.length > 0
+        ? transitSamples.reduce((a, b) => a + b, 0) / transitSamples.length
+        : null;
+
+    return {
+      periodCount: periodShips.length,
+      volumeSub,
+      inTransitNow,
+      ctAlertsTotal,
+      ctWaitingCount,
+      clientRevenue,
+      netMargin,
+      marginPct,
+      subclientCount: subclientPeriod.length,
+      directSpend,
+      totalSpend,
+      avgCost,
+      spendCount: spendSource.length,
+      userSpend,
+      deliveredCount: deliveredPeriod.length,
+      deliveryRate,
+      avgTransitDays,
+      transitSamplesCount: transitSamples.length,
+    };
+  }, [ships, ctSummary, hasTrackAlert, timeframe]);
 
   const mrnStats = useMemo(
     () => ({
@@ -246,7 +371,7 @@ export default function Dashboard() {
     );
   }
 
-  const ctBadgeCount = ctSummary?.kpis?.badge_count ?? 0;
+  const periodSuffix = timeframe === "month" ? "Mese" : timeframe === "30d" ? "30 gg" : "Totali";
 
   // --- VISTA OPERATIVA: SHIP CORE e/o TRACK & ALERT ---
   return (
@@ -345,16 +470,17 @@ export default function Dashboard() {
       )}
 
       {/* Banner Alert Control Tower se ci sono segnalazioni aperte */}
-      {hasTrackAlert && ctBadgeCount > 0 && (
+      {hasTrackAlert && metrics.ctAlertsTotal > 0 && (
         <div className="bg-red-50 border-2 border-red-200 rounded-sm p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-start gap-3">
             <ShieldWarning size={22} weight="fill" className="text-red-600 shrink-0 mt-0.5" />
             <div className="text-xs text-red-950 space-y-0.5">
               <div className="font-bold text-sm text-red-900">
-                Control Tower: {ctBadgeCount} {ctBadgeCount === 1 ? "segnalazione da gestire" : "segnalazioni da gestire"}
+                Control Tower: {metrics.ctAlertsTotal}{" "}
+                {metrics.ctAlertsTotal === 1 ? "segnalazione aperta" : "segnalazioni aperte"}
               </div>
               <div>
-                Giacenze, pacchi al Locker/Point non ritirati, ritardi oltre 48h, dogane o istruzioni dei destinatari attendono la tua attenzione.
+                Giacenze, pacchi al Locker/Point non ritirati, ritardi oltre 48h lavorative, dogane o istruzioni dei destinatari attendono la tua attenzione.
               </div>
             </div>
           </div>
@@ -363,6 +489,25 @@ export default function Dashboard() {
             className="inline-flex items-center justify-center gap-1.5 bg-red-600 hover:bg-red-700 text-white px-4 h-9 rounded-sm text-xs font-bold shrink-0"
           >
             Gestisci Ora <ArrowRight size={13} />
+          </Link>
+        </div>
+      )}
+
+      {/* Banner Remind Chiusura Borderò / Manifest */}
+      {hasShipCore && f.manifests !== false && pendingManifest?.total_pending > 0 && (
+        <div className="bg-amber-50 border border-amber-300 rounded-sm p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5 text-xs text-amber-950">
+            <ClipboardText size={19} weight="fill" className="text-amber-600 shrink-0 mt-0.5" />
+            <div>
+              <b>{pendingManifest.total_pending} spedizioni da chiudere nel Manifest</b> (
+              {pendingManifest.carriers.map((c) => `${c.carrier_name}: ${c.count}`).join(" · ")}) prima del ritiro corriere.
+            </div>
+          </div>
+          <Link
+            to="/manifests"
+            className="inline-flex items-center justify-center gap-1.5 bg-slate-900 hover:bg-slate-800 text-white px-3.5 h-8 rounded-sm text-xs font-bold shrink-0"
+          >
+            Vai a Manifest <ArrowRight size={13} />
           </Link>
         </div>
       )}
@@ -381,28 +526,256 @@ export default function Dashboard() {
         </div>
       )}
 
-      <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
-        <StatCard testid="stat-total" icon={Package} label="Spedizioni Totali" value={stats.tot} accent="bg-slate-100 text-slate-700" onClick={go("all")} />
-        <StatCard testid="stat-transit" icon={Truck} label="In Transito" value={stats.inTransit} accent="bg-blue-100 text-blue-700" onClick={go("in_transit")} />
-        <StatCard testid="stat-delivered" icon={CheckCircle} label="Consegnate" value={stats.delivered} accent="bg-green-100 text-green-700" onClick={go("delivered")} />
-        <StatCard
-          testid="stat-customs"
-          icon={Warning}
-          label="In Dogana"
-          value={stats.customs}
-          sub={hasTrackAlert ? "Apri Control Tower →" : undefined}
-          accent="bg-yellow-100 text-yellow-700"
-          onClick={hasTrackAlert ? goControlTower : go("in_customs")}
-        />
-        <StatCard
-          testid="stat-storage"
-          icon={Archive}
-          label="Giacenze / Anomalie"
-          value={stats.storage}
-          sub={hasTrackAlert ? "Apri Control Tower →" : undefined}
-          accent="bg-red-100 text-red-700"
-          onClick={hasTrackAlert ? goControlTower : go("in_storage")}
-        />
+      {/* Selettore periodo KPI + Griglia adattiva per ruolo/pacchetto */}
+      <div className="space-y-3">
+        <div className="flex items-center justify-between flex-wrap gap-2">
+          <div className="label-caps text-slate-500">Indicatori Operativi ed Economici</div>
+          <div className="inline-flex bg-white border border-slate-200 rounded-sm p-0.5">
+            {[
+              ["month", "Mese corrente"],
+              ["30d", "Ultimi 30 gg"],
+              ["all", "Totale"],
+            ].map(([k, lbl]) => (
+              <button
+                key={k}
+                type="button"
+                onClick={() => setTimeframe(k)}
+                className={`px-2.5 py-1 text-[11px] font-semibold rounded-sm transition-colors ${
+                  timeframe === k
+                    ? "bg-slate-900 text-white"
+                    : "text-slate-600 hover:text-slate-900"
+                }`}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Caso 1: Reseller / Admin con Ship Core + Agency B2B2B */}
+        {isResellerOrAdmin && hasShipCore && hasAgencyB2B && (
+          <div className="grid grid-cols-2 lg:grid-cols-5 gap-3 sm:gap-4">
+            <StatCard
+              testid="stat-total"
+              icon={Package}
+              label={`Spedizioni ${periodSuffix}`}
+              value={metrics.periodCount}
+              sub={metrics.volumeSub}
+              accent="bg-slate-100 text-slate-700"
+              onClick={go("all")}
+            />
+            <StatCard
+              testid="stat-transit"
+              icon={Truck}
+              label="In Corso"
+              value={metrics.inTransitNow}
+              sub="In transito / consegna"
+              accent="bg-blue-100 text-blue-700"
+              onClick={go("in_transit")}
+            />
+            <StatCard
+              testid="stat-alerts"
+              icon={ShieldWarning}
+              label="Da Gestire"
+              value={metrics.ctAlertsTotal}
+              sub={
+                hasTrackAlert
+                  ? metrics.ctWaitingCount > 0
+                    ? `${metrics.ctWaitingCount} in attesa cliente · Apri →`
+                    : "Apri Control Tower →"
+                  : "Anomalie / Giacenze"
+              }
+              subClass={metrics.ctAlertsTotal > 0 ? "text-red-600 font-semibold" : "text-slate-500"}
+              accent={metrics.ctAlertsTotal > 0 ? "bg-red-100 text-red-700" : "bg-emerald-100 text-emerald-700"}
+              onClick={hasTrackAlert ? goControlTower : go("in_storage")}
+            />
+            <StatCard
+              testid="stat-revenue"
+              icon={CurrencyEur}
+              label={`Fatturato Clienti`}
+              value={formatEur(metrics.clientRevenue)}
+              sub={
+                metrics.subclientCount > 0
+                  ? `${metrics.subclientCount} sped. sub-clienti · IVA escl.`
+                  : metrics.directSpend > 0
+                  ? `Sped. dirette: ${formatEur(metrics.directSpend)}`
+                  : "Nessuna sped. sub-clienti"
+              }
+              accent="bg-indigo-100 text-indigo-700"
+              onClick={go("all")}
+            />
+            <StatCard
+              testid="stat-margin"
+              icon={TrendUp}
+              label="Margine Netto"
+              value={formatEur(metrics.netMargin)}
+              sub={
+                metrics.clientRevenue > 0
+                  ? `Marginalità ${metrics.marginPct.toFixed(1)}% · netto fee`
+                  : "Su spedizioni sub-clienti"
+              }
+              subClass={metrics.netMargin > 0 ? "text-emerald-700 font-semibold" : "text-slate-500"}
+              accent="bg-emerald-100 text-emerald-700"
+              onClick={go("all")}
+            />
+          </div>
+        )}
+
+        {/* Caso 2: Reseller Ship Core diretto (senza Agency B2B2B) */}
+        {isResellerOrAdmin && hasShipCore && !hasAgencyB2B && (
+          <div className="grid grid-cols-2 lg:grid-cols-5 gap-3 sm:gap-4">
+            <StatCard
+              testid="stat-total"
+              icon={Package}
+              label={`Spedizioni ${periodSuffix}`}
+              value={metrics.periodCount}
+              sub={metrics.volumeSub}
+              accent="bg-slate-100 text-slate-700"
+              onClick={go("all")}
+            />
+            <StatCard
+              testid="stat-transit"
+              icon={Truck}
+              label="In Corso"
+              value={metrics.inTransitNow}
+              sub="In transito / consegna"
+              accent="bg-blue-100 text-blue-700"
+              onClick={go("in_transit")}
+            />
+            <StatCard
+              testid="stat-alerts"
+              icon={ShieldWarning}
+              label="Da Gestire"
+              value={metrics.ctAlertsTotal}
+              sub={hasTrackAlert ? "Apri Control Tower →" : "Anomalie / Giacenze"}
+              subClass={metrics.ctAlertsTotal > 0 ? "text-red-600 font-semibold" : "text-slate-500"}
+              accent={metrics.ctAlertsTotal > 0 ? "bg-red-100 text-red-700" : "bg-emerald-100 text-emerald-700"}
+              onClick={hasTrackAlert ? goControlTower : go("in_storage")}
+            />
+            <StatCard
+              testid="stat-spend"
+              icon={CurrencyEur}
+              label={`Spesa ${periodSuffix}`}
+              value={formatEur(metrics.totalSpend)}
+              sub="Totale spedizioni · IVA escl."
+              accent="bg-orange-100 text-orange-700"
+              onClick={go("all")}
+            />
+            <StatCard
+              testid="stat-avg-cost"
+              icon={TrendUp}
+              label="Costo Medio"
+              value={metrics.spendCount > 0 ? formatEur(metrics.avgCost) : "—"}
+              sub={metrics.spendCount > 0 ? `su ${metrics.spendCount} spedizioni` : "Nessun dato nel periodo"}
+              accent="bg-slate-100 text-slate-700"
+            />
+          </div>
+        )}
+
+        {/* Caso 3: Solo Track & Alert (senza Ship Core) */}
+        {isResellerOrAdmin && !hasShipCore && hasTrackAlert && (
+          <div className="grid grid-cols-2 lg:grid-cols-5 gap-3 sm:gap-4">
+            <StatCard
+              testid="stat-total"
+              icon={Package}
+              label={`Spedizioni ${periodSuffix}`}
+              value={metrics.periodCount}
+              sub={metrics.volumeSub}
+              accent="bg-slate-100 text-slate-700"
+              onClick={go("all")}
+            />
+            <StatCard
+              testid="stat-transit"
+              icon={Truck}
+              label="In Corso"
+              value={metrics.inTransitNow}
+              sub="In transito / consegna"
+              accent="bg-blue-100 text-blue-700"
+              onClick={go("in_transit")}
+            />
+            <StatCard
+              testid="stat-alerts"
+              icon={ShieldWarning}
+              label="Da Gestire"
+              value={metrics.ctAlertsTotal}
+              sub={
+                metrics.ctWaitingCount > 0
+                  ? `${metrics.ctWaitingCount} in attesa cliente · Apri →`
+                  : "Apri Control Tower →"
+              }
+              subClass={metrics.ctAlertsTotal > 0 ? "text-red-600 font-semibold" : "text-slate-500"}
+              accent={metrics.ctAlertsTotal > 0 ? "bg-red-100 text-red-700" : "bg-emerald-100 text-emerald-700"}
+              onClick={goControlTower}
+            />
+            <StatCard
+              testid="stat-delivery-rate"
+              icon={CheckCircle}
+              label="Tasso Consegna"
+              value={metrics.deliveryRate !== null ? `${metrics.deliveryRate.toFixed(0)}%` : "—"}
+              sub={`${metrics.deliveredCount} consegnate su ${metrics.periodCount}`}
+              accent="bg-emerald-100 text-emerald-700"
+              onClick={go("delivered")}
+            />
+            <StatCard
+              testid="stat-avg-transit"
+              icon={Clock}
+              label="Transito Medio"
+              value={metrics.avgTransitDays !== null ? `${metrics.avgTransitDays.toFixed(1)} gg` : "—"}
+              sub={
+                metrics.transitSamplesCount > 0
+                  ? `su ${metrics.transitSamplesCount} consegnate`
+                  : "In attesa prime consegne"
+              }
+              accent="bg-indigo-100 text-indigo-700"
+            />
+          </div>
+        )}
+
+        {/* Caso 4: Sub-Cliente */}
+        {!isResellerOrAdmin && (
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+            <StatCard
+              testid="stat-total"
+              icon={Package}
+              label={`Spedizioni ${periodSuffix}`}
+              value={metrics.periodCount}
+              sub={metrics.volumeSub}
+              accent="bg-slate-100 text-slate-700"
+              onClick={go("all")}
+            />
+            <StatCard
+              testid="stat-transit"
+              icon={Truck}
+              label="In Corso"
+              value={metrics.inTransitNow}
+              sub="In transito / consegna"
+              accent="bg-blue-100 text-blue-700"
+              onClick={go("in_transit")}
+            />
+            <StatCard
+              testid="stat-delivered"
+              icon={CheckCircle}
+              label={`Consegnate ${periodSuffix}`}
+              value={metrics.deliveredCount}
+              sub={
+                metrics.deliveryRate !== null
+                  ? `${metrics.deliveryRate.toFixed(0)}% del periodo`
+                  : "Nessuna nel periodo"
+              }
+              accent="bg-emerald-100 text-emerald-700"
+              onClick={go("delivered")}
+            />
+            <StatCard
+              testid="stat-user-spend"
+              icon={CurrencyEur}
+              label={`Spesa ${periodSuffix}`}
+              value={formatEur(metrics.userSpend)}
+              sub="Imponibile spedizioni · IVA escl."
+              accent="bg-orange-100 text-orange-700"
+              onClick={go("all")}
+            />
+          </div>
+        )}
       </div>
 
       <div className="bg-white border border-slate-200 rounded-sm">
