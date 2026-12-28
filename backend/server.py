@@ -524,6 +524,7 @@ class CreateShipmentInput(BaseModel):
     expect_live: Optional[bool] = None
     origin_url: Optional[str] = ""
     idempotency_key: Optional[str] = None
+    store_order_id: Optional[str] = None
 
 class ValidateAddressInput(BaseModel):
     carrier_id: str
@@ -694,7 +695,7 @@ async def me(user=Depends(get_current_user)):
     if user.get("role") == "super_admin":
         user["packages"] = {k: True for k in MODULAR_PACKAGES}
         user["features"] = {
-            "shipment_creation": True, "tracking_control": True, "customs_tools": True,
+            "shipment_creation": True, "ecommerce_sync": True, "tracking_control": True, "customs_tools": True,
             "invoice_reconciliation": True, "analytics_kpi": True,
             "address_book": True, "manifests": True, "parcels": True,
             "sub_clients": True, "rate_tables": True, "broadcasts": True,
@@ -2152,6 +2153,53 @@ async def _issue_single_shipment_invoice(shipment: dict) -> dict:
     return inv
 
 
+async def _sync_store_order_after_dispatch(shipment: dict):
+    so_id = (shipment.get("store_order_id") or "").strip()
+    if not so_id:
+        return
+    try:
+        from ecommerce_orders import _push_woocommerce_tracking
+
+        cur = await db.store_orders.find_one({"id": so_id, "user_id": shipment["user_id"]}, {"_id": 0})
+        if not cur or cur.get("status") == "shipped":
+            return
+        tn = shipment.get("tracking_number", "")
+        cname = shipment.get("carrier_name", "")
+        wb_status = "pending" if cur.get("source") in ("woocommerce", "amazon") else "not_required"
+        wb_msg = "Pronto per esportazione conferma Amazon" if cur.get("source") == "amazon" else ""
+        if cur.get("source") == "woocommerce":
+            wb = await _push_woocommerce_tracking(cur, tn, cname)
+            wb_status = "synced" if wb.get("ok") else "failed"
+            wb_msg = wb.get("message", "")
+        await db.store_orders.update_one(
+            {"id": so_id},
+            {
+                "$set": {
+                    "status": "shipped",
+                    "shipment_id": shipment["id"],
+                    "tracking_number": tn,
+                    "carrier_id": shipment.get("carrier_id", ""),
+                    "carrier_name": cname,
+                    "shipped_price": shipment.get("price", 0.0),
+                    "shipped_at": now_iso(),
+                    "writeback_status": wb_status,
+                    "writeback_message": wb_msg,
+                }
+            },
+        )
+        await db.shipments.update_one(
+            {"id": shipment["id"]},
+            {
+                "$set": {
+                    "external_order_id": cur.get("external_order_id", ""),
+                    "store_source": cur.get("source", ""),
+                }
+            },
+        )
+    except Exception as e:
+        logger.warning("Sync store_order %s dopo dispatch fallita: %s", so_id, e)
+
+
 async def _reserve_prepaid_funds_atomically(
     shipment: dict,
     user_doc: dict,
@@ -2565,6 +2613,7 @@ async def create_shipment(inp: CreateShipmentInput, user=Depends(require_approve
     shipment = {
         "id": new_id(),
         "source_channel": "portal",
+        "store_order_id": (inp.store_order_id or "").strip() or None,
         "idempotency_key": idem_key or None,
         "user_id": user["id"],
         "user_company_name": creator_name,
@@ -2679,6 +2728,7 @@ async def create_shipment(inp: CreateShipmentInput, user=Depends(require_approve
     reservation = await _reserve_prepaid_funds_atomically(shipment, user, reseller_doc)
     try:
         shipment = await _dispatch_shipment_to_carrier(shipment, already_paid_instant=False)
+        await _sync_store_order_after_dispatch(shipment)
     except HTTPException as exc:
         await _rollback_reserved_prepaid_funds(shipment, reservation, exc.detail)
         await db.shipments.update_one({"id": shipment["id"]}, {"$set": {"status": "failed"}})
@@ -2727,6 +2777,7 @@ async def retry_failed_dispatch(sid: str, user=Depends(require_approved)):
     try:
         ship = await _dispatch_shipment_to_carrier(ship, already_paid_instant=True)
         await _issue_single_shipment_invoice(ship)
+        await _sync_store_order_after_dispatch(ship)
     except HTTPException as exc:
         await _rollback_reserved_prepaid_funds(ship, reservation, exc.detail)
         raise
@@ -3347,6 +3398,9 @@ async def _process_confirmed_stripe_transaction(rec: dict):
             for k in rec.get("requested_packages") or []:
                 if k in MODULAR_PACKAGES and not MODULAR_PACKAGES[k].get("coming_soon"):
                     pkgs[k] = True
+            if not pkgs.get("ship_core"):
+                pkgs["agency_b2b"] = False
+                pkgs["ecommerce_sync"] = False
             new_monthly = _compute_effective_monthly_fee(pkgs, res["package_fees"], res["bundle_discount_percent"])
             new_feats = sync_features_from_packages(pkgs, res.get("features") or {}, billing_type=res.get("billing_type", "prepaid"))
             await db.resellers.update_one(
@@ -3389,6 +3443,7 @@ async def _process_confirmed_stripe_transaction(rec: dict):
             try:
                 ship = await _dispatch_shipment_to_carrier(ship, already_paid_instant=True)
                 await _issue_single_shipment_invoice(ship)
+                await _sync_store_order_after_dispatch(ship)
             except HTTPException as exc:
                 await _rollback_reserved_prepaid_funds(ship, reservation, exc.detail)
                 logger.error("Dispatch fallito dopo pagamento per spedizione %s: %s", ship["id"], exc.detail)
@@ -3765,6 +3820,9 @@ app.include_router(customs_router)
 
 from control_tower import control_tower_router
 app.include_router(control_tower_router)
+
+from ecommerce_orders import ecommerce_router
+app.include_router(ecommerce_router)
 
 app.add_middleware(
     CORSMiddleware, allow_credentials=True,
