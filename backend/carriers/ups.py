@@ -1,5 +1,6 @@
 import os
 import re
+import html
 import time
 import base64
 import logging
@@ -127,6 +128,40 @@ def _fmt_ups_date(d_str: str) -> str:
     if len(digits) == 8:
         return f"{digits[:4]}-{digits[4:6]}-{digits[6:8]}"
     return ""
+
+
+def _fmt_ups_time(t_str: str) -> str:
+    digits = re.sub(r"\D", "", str(t_str or ""))
+    if len(digits) >= 4:
+        return f"{digits[:2]}:{digits[2:4]}"
+    return ""
+
+
+def _decode_ups_pod_content(raw_content: str) -> Tuple[Optional[str], str]:
+    """
+    Decodifica il campo deliveryInformation.pod.content di UPS.
+    Restituisce (pdf_base64_se_pdf, testo_pulito_statement).
+    """
+    raw = (raw_content or "").strip()
+    if not raw:
+        return None, ""
+
+    text_candidate = raw
+    try:
+        decoded = base64.b64decode(raw, validate=False)
+        if decoded.startswith(b"%PDF"):
+            return raw, ""
+        text_candidate = decoded.decode("utf-8", errors="ignore")
+        if not text_candidate.strip():
+            text_candidate = decoded.decode("latin-1", errors="ignore")
+    except Exception:
+        text_candidate = raw
+
+    cleaned = re.sub(r"(?is)<(script|style).*?>.*?</\1>", " ", text_candidate)
+    cleaned = re.sub(r"(?s)<[^>]+>", " ", cleaned)
+    cleaned = html.unescape(cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return None, cleaned[:600]
 
 
 def _extract_ups_return_tracking(events: List[Dict[str, Any]], original_tn: str = "") -> Optional[str]:
@@ -272,7 +307,7 @@ async def _geocode_ups_fallback(address: Dict[str, Any]) -> Tuple[float, float]:
 
 
 class UPSProvider(CarrierProvider):
-    """Connettore ufficiale UPS REST API (OAuth2, Rating, Shipping, Void, Tracking, Address Validation, Locator, Pickup)."""
+    """Connettore ufficiale UPS REST API (OAuth2, Rating, Shipping, Void, Tracking, POD, Address Validation, Locator, Pickup)."""
 
     carrier_id = "ups"
     carrier_name = "UPS"
@@ -742,6 +777,134 @@ class UPSProvider(CarrierProvider):
             "actual_delivery": actual_deliv or None,
             "signed_by": signed_by or None,
             "return_tracking_number": return_trk or None,
+        }
+
+    async def get_pod(
+        self,
+        tracking_number: str,
+        account_number: str = "",
+        carrier_values: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Recupera i dati ufficiali Proof of Delivery e l'eventuale firma tramite UPS Track API v1."""
+        trk = (tracking_number or "").strip()
+        if not trk or not is_ups_configured():
+            return None
+        try:
+            token = await get_ups_token()
+        except Exception:
+            return None
+
+        url = f"{UPS_BASE_URL}/api/track/v1/details/{trk}"
+        data = None
+        param_attempts = [
+            {"locale": "it_IT", "returnSignature": "true", "returnPOD": "true"},
+            {"locale": "it_IT", "returnSignature": "true"},
+        ]
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            for params in param_attempts:
+                try:
+                    resp = await client.get(
+                        url,
+                        params=params,
+                        headers={
+                            "Authorization": f"Bearer {token}",
+                            "transId": f"sp-pod-{int(time.time() * 1000)}",
+                            "transactionSrc": "SpedPortal",
+                        },
+                    )
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        break
+                    logger.info("UPS POD attempt (%s) HTTP %s", params, resp.status_code)
+                except Exception as e:
+                    logger.warning("UPS POD exception (%s): %s", trk, e)
+
+        if not data:
+            return None
+
+        shipments = ((data.get("trackResponse") or {}).get("shipment")) or []
+        if not shipments:
+            return None
+        pkgs = shipments[0].get("package") or []
+        if not pkgs:
+            return None
+        pkg = pkgs[0]
+
+        deliv_info = pkg.get("deliveryInformation") or {}
+        pod_obj = deliv_info.get("pod") or {}
+        sig_obj = deliv_info.get("signature") or {}
+
+        pdf_b64, pod_statement = _decode_ups_pod_content(pod_obj.get("content") or "")
+        if pdf_b64:
+            return {
+                "official": True,
+                "pdf_base64": pdf_b64,
+                "source": "ups_api",
+            }
+
+        sig_img_b64 = (sig_obj.get("image") or "").strip() or None
+        signed_by = (deliv_info.get("receivedBy") or "").strip()
+        deliv_place = (deliv_info.get("location") or "").strip()
+
+        deliv_date = ""
+        deliv_dates = pkg.get("deliveryDate") or []
+        if isinstance(deliv_dates, dict):
+            deliv_dates = [deliv_dates]
+        for dd in deliv_dates:
+            if isinstance(dd, dict) and (dd.get("type") or "").upper() == "DEL":
+                deliv_date = _fmt_ups_date(dd.get("date") or "")
+                break
+
+        deliv_time_obj = pkg.get("deliveryTime") or {}
+        deliv_time = _fmt_ups_time(deliv_time_obj.get("endTime") or deliv_time_obj.get("startTime") or "")
+        deliv_ts = f"{deliv_date} {deliv_time}".strip()
+
+        events = []
+        for act in (pkg.get("activity") or []):
+            loc = (act.get("location") or {}).get("address") or {}
+            loc_str = f"{loc.get('city', '')} {loc.get('countryCode', '')}".strip()
+            st_obj = act.get("status") or {}
+            d_str = act.get("date") or ""
+            t_str = act.get("time") or ""
+            ts_fmt = f"{d_str[:4]}-{d_str[4:6]}-{d_str[6:8]}T{t_str[:2]}:{t_str[2:4]}:00Z" if len(d_str) == 8 and len(t_str) >= 4 else _fmt_ups_date(d_str)
+            events.append({
+                "ts": ts_fmt,
+                "code": (st_obj.get("type") or "I").lower(),
+                "label": st_obj.get("description") or "Aggiornamento UPS",
+                "location": loc_str,
+            })
+        events.sort(key=lambda x: x.get("ts") or "", reverse=True)
+
+        if not deliv_ts and events:
+            deliv_ts = events[0].get("ts") or ""
+        deliv_city = events[0].get("location") if events else ""
+        if deliv_place and deliv_city:
+            deliv_location = f"{deliv_city} ({deliv_place})"
+        else:
+            deliv_location = deliv_city or deliv_place
+
+        if not pod_statement:
+            parts = [f"UPS conferma la consegna della spedizione {trk}"]
+            if deliv_ts:
+                parts.append(f"in data {deliv_ts}")
+            if signed_by:
+                parts.append(f"con firma di {signed_by}")
+            if deliv_place:
+                parts.append(f"(punto di rilascio: {deliv_place})")
+            pod_statement = " ".join(parts) + "."
+
+        return {
+            "official": True,
+            "pdf_base64": None,
+            "official_pod_data": {
+                "signed_by": signed_by,
+                "delivery_date": deliv_ts,
+                "delivery_location": deliv_location,
+                "signature_image_base64": sig_img_b64,
+                "pod_statement": pod_statement,
+            },
+            "events": events,
+            "source": "ups_api",
         }
 
     async def validate_address(self, address: Dict[str, Any]) -> Dict[str, Any]:
