@@ -578,6 +578,8 @@ class DHLProvider(CarrierProvider):
 
                 sh = shipments[0]
                 mapped_status = "created"
+                actual_delivery = None
+                signed_by = None
 
                 events = []
                 for ev in sh.get("events") or []:
@@ -590,6 +592,9 @@ class DHLProvider(CarrierProvider):
 
                     if ev_code == "OK":
                         mapped_status = "delivered"
+                        actual_delivery = f"{ev_date} {ev_time}".strip() or actual_delivery
+                        if ev.get("signedBy"):
+                            signed_by = str(ev["signedBy"]).strip()
                     elif ev_code == "WC":
                         mapped_status = "out_for_delivery"
                     elif ev_code in ("CR", "CD"):
@@ -611,10 +616,58 @@ class DHLProvider(CarrierProvider):
                     "status": mapped_status,
                     "events": events,
                     "estimated_delivery": est_deliv or None,
+                    "actual_delivery": actual_delivery,
+                    "signed_by": signed_by,
                 }
         except Exception as e:
             logger.warning("DHL tracking warning: %s", e)
             return None
+
+    async def get_pod(
+        self,
+        tracking_number: str,
+        account_number: str = "",
+        carrier_values: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Scarica il PDF ufficiale ePOD DHL Express tramite MyDHL API v2."""
+        api_key, api_secret = _dhl_auth(carrier_values)
+        trk = (tracking_number or "").strip()
+        if not (api_key and api_secret and trk):
+            return None
+
+        acct_digits = re.sub(r"\D", "", str(account_number or ""))
+        param_attempts: List[Dict[str, str]] = []
+        if len(acct_digits) >= 6:
+            param_attempts.append({"shipperAccountNumber": acct_digits, "content": "epod-detail"})
+        param_attempts.append({"content": "epod-detail"})
+        param_attempts.append({"content": "epod-summary"})
+
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            for params in param_attempts:
+                try:
+                    resp = await client.get(
+                        f"{DHL_BASE_URL}/shipments/{trk}/proof-of-delivery",
+                        auth=(api_key, api_secret),
+                        params=params,
+                        headers={"Accept": "application/json"},
+                    )
+                    if resp.status_code != 200:
+                        logger.info("DHL ePOD attempt (%s) HTTP %s", params, resp.status_code)
+                        continue
+                    data = resp.json()
+                    docs = data.get("documents") or []
+                    for doc in docs:
+                        content_b64 = (doc.get("content") or "").strip()
+                        if content_b64:
+                            return {
+                                "official": True,
+                                "pdf_base64": content_b64,
+                                "source": "dhl_api",
+                            }
+                except Exception as e:
+                    logger.warning("DHL ePOD exception (%s): %s", trk, e)
+
+        return None
 
     async def _query_servicepoints(
         self,
@@ -688,7 +741,6 @@ class DHLProvider(CarrierProvider):
 
         try:
             async with httpx.AsyncClient(timeout=15.0) as client:
-                # 1) Ricerca per Country + Postal Code / City
                 p1: Dict[str, Any] = {"countryCode": cc, "radius": rad, "limit": 15}
                 if cap:
                     p1["postalCode"] = cap
@@ -698,7 +750,6 @@ class DHLProvider(CarrierProvider):
                 if res:
                     return res
 
-                # 2) Ricerca per coordinate GPS (geocodifica CAP + Città)
                 coords = await _geocode_address(cc, cap, city)
                 if coords:
                     p2 = {
@@ -712,8 +763,6 @@ class DHLProvider(CarrierProvider):
                     if res2:
                         return res2
 
-                # 3) In Sandbox MyDHL (/test) se la località italiana non ha punti censiti,
-                # interroga un hub di test DHL reale (es. Bonn 53113) per permettere il test end-to-end
                 if "test" in DHL_BASE_URL:
                     p_test = {"countryCode": "DE", "postalCode": "53113", "radius": 15, "limit": 8}
                     res_test = await self._query_servicepoints(client, api_key, api_secret, p_test, "DE", "53113", "Bonn")
