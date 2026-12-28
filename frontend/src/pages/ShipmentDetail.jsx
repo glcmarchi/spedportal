@@ -15,6 +15,44 @@ import {
   ArrowSquareOut,
 } from "@phosphor-icons/react";
 
+const OFFICIAL_POD_CARRIERS = new Set(["ups", "dhl", "tnt"]);
+const POD_CARRIER_SHORT = {
+  ups: "UPS",
+  dhl: "DHL",
+  tnt: "FedEx",
+  brt: "BRT",
+  gls: "GLS",
+  poste: "Poste",
+};
+
+function getPodButtonMeta(carrierId, carrierName) {
+  const cid = (carrierId || "").toLowerCase();
+  const shortName = POD_CARRIER_SHORT[cid] || carrierName || "Corriere";
+  const isOfficial = OFFICIAL_POD_CARRIERS.has(cid);
+  return {
+    isOfficial,
+    shortName,
+    label: isOfficial ? `POD ufficiale ${shortName}` : `Attestazione POD ${shortName}`,
+    filePrefix: isOfficial ? `POD-ufficiale-${shortName}` : `Attestazione-POD-${shortName}`,
+  };
+}
+
+async function extractBlobErrorDetail(err, fallback) {
+  try {
+    const data = err?.response?.data;
+    if (data instanceof Blob) {
+      const txt = await data.text();
+      const parsed = JSON.parse(txt);
+      if (parsed?.detail) return parsed.detail;
+    } else if (data?.detail) {
+      return data.detail;
+    }
+  } catch {
+    // fallback
+  }
+  return fallback;
+}
+
 function getCarrierTrackingUrl(carrierId, trackingNumber, carrierShipmentId = null) {
   const tn = (trackingNumber || "").trim();
   const csid = (carrierShipmentId || "").trim();
@@ -56,6 +94,16 @@ export default function ShipmentDetail() {
     user?.role === "super_admin" ||
     !!user?.packages?.track_alert ||
     !!user?.features?.tracking_control;
+  const hasShipCore =
+    user?.role === "super_admin" ||
+    (user?.packages?.ship_core !== false && user?.features?.shipment_creation !== false);
+  const hasAgencyB2B =
+    user?.role === "super_admin" ||
+    !!user?.packages?.agency_b2b ||
+    !!user?.features?.sub_clients;
+  const canDownloadPod = isResellerOrAdmin
+    ? hasTrackAlert
+    : (hasTrackAlert && hasShipCore && hasAgencyB2B);
 
   const [s, setS] = useState(null);
   const [syncing, setSyncing] = useState(false);
@@ -83,6 +131,7 @@ export default function ShipmentDetail() {
   const isImported = s.source_channel === "imported";
   const isReturn = s.direction === "return";
   const carrierTrackUrl = getCarrierTrackingUrl(s.carrier_id, s.tracking_number, s.carrier_shipment_id);
+  const podMeta = getPodButtonMeta(s.carrier_id, s.carrier_name);
 
   const label = async () => {
     const r = await api.get(`/shipments/${id}/label`, { responseType: "blob" });
@@ -101,11 +150,13 @@ export default function ShipmentDetail() {
       const url = URL.createObjectURL(r.data);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `POD-${s.tracking_number}.pdf`;
+      a.download = `${podMeta.filePrefix}-${s.tracking_number}.pdf`;
       a.click();
       URL.revokeObjectURL(url);
+      toast.success(`${podMeta.label} scaricato`);
     } catch (err) {
-      toast.error(err?.response?.data?.detail || "POD non disponibile per questa spedizione");
+      const msg = await extractBlobErrorDetail(err, `${podMeta.label} non disponibile per questa spedizione`);
+      toast.error(msg);
     } finally {
       setDownloadingPod(false);
     }
@@ -122,7 +173,8 @@ export default function ShipmentDetail() {
       a.click();
       URL.revokeObjectURL(url);
     } catch (err) {
-      toast.error(err?.response?.data?.detail || "Documento doganale non disponibile");
+      const msg = await extractBlobErrorDetail(err, "Documento doganale non disponibile");
+      toast.error(msg);
     } finally {
       setDownloadingDoc("");
     }
@@ -260,7 +312,7 @@ export default function ShipmentDetail() {
                     : "Annullata dal Cliente"}
                 </span>
               )}
-              {s.estimated_delivery && s.status !== "delivered" && s.status !== "cancelled" && (
+              {s.estimated_delivery && !["delivered", "cancelled", "return_to_sender"].includes(s.status) && (
                 <span className="text-xs text-slate-600">
                   Consegna prevista: <b className="text-slate-900">{String(s.estimated_delivery).slice(0, 10)}</b>
                 </span>
@@ -306,15 +358,19 @@ export default function ShipmentDetail() {
                 <ArrowsClockwise size={16} className={`mr-2 ${syncing ? "animate-spin" : ""}`} />
                 {syncing ? "Aggiornamento…" : "Aggiorna Tracking"}
               </Button>
-              {s.status === "delivered" && hasTrackAlert && (
+              {s.status === "delivered" && canDownloadPod && (
                 <Button
                   variant="outline"
                   onClick={downloadPod}
                   disabled={downloadingPod}
-                  className="rounded-sm h-11 border-emerald-300 text-emerald-700 hover:bg-emerald-50"
+                  className={
+                    podMeta.isOfficial
+                      ? "rounded-sm h-11 border-emerald-400 bg-emerald-50/50 text-emerald-800 hover:bg-emerald-100 font-semibold"
+                      : "rounded-sm h-11 border-slate-300 text-slate-800 hover:bg-slate-50 font-semibold"
+                  }
                 >
-                  <DownloadSimple size={16} className="mr-2" />
-                  {downloadingPod ? "Download…" : "Scarica POD"}
+                  <FilePdf size={16} className={`mr-2 ${podMeta.isOfficial ? "text-emerald-700" : "text-orange-600"}`} />
+                  {downloadingPod ? "Generazione…" : podMeta.label}
                 </Button>
               )}
               {!isImported && (
