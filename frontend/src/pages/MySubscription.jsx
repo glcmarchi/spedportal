@@ -10,6 +10,7 @@ import {
 
 const PACKAGE_ORDER = [
   "ship_core",
+  "ecommerce_sync",
   "track_alert",
   "customs_tools",
   "agency_b2b",
@@ -84,15 +85,19 @@ export default function MySubscription() {
 
   const toggleUpgradePkg = (k) => {
     if (catalog[k]?.coming_soon) return;
-    if (k === "agency_b2b" && !selectedUpgrade.includes("agency_b2b") && !hasShipCoreAvailable) {
-      toast.error("Attiva o seleziona prima Ship Core per abilitare Agency B2B2B · Rete Clienti.");
+    if ((k === "agency_b2b" || k === "ecommerce_sync") && !selectedUpgrade.includes(k) && !hasShipCoreAvailable) {
+      toast.error(
+        k === "ecommerce_sync"
+          ? "Attiva o seleziona prima Ship Core per abilitare E-commerce & Marketplace."
+          : "Attiva o seleziona prima Ship Core per abilitare Agency B2B2B · Rete Clienti."
+      );
       return;
     }
     setSelectedUpgrade((prev) => {
       if (prev.includes(k)) {
         const next = prev.filter((x) => x !== k);
         if (k === "ship_core" && !hasShipCore) {
-          return next.filter((x) => x !== "agency_b2b");
+          return next.filter((x) => x !== "agency_b2b" && x !== "ecommerce_sync");
         }
         return next;
       }
@@ -107,6 +112,10 @@ export default function MySubscription() {
     }
     if (selectedUpgrade.includes("agency_b2b") && !hasShipCore && !selectedUpgrade.includes("ship_core")) {
       toast.error("Il modulo Agency B2B2B richiede l'attivazione di Ship Core.");
+      return;
+    }
+    if (selectedUpgrade.includes("ecommerce_sync") && !hasShipCore && !selectedUpgrade.includes("ship_core")) {
+      toast.error("Il modulo E-commerce & Marketplace richiede l'attivazione di Ship Core.");
       return;
     }
     setSubmittingUpgrade(true);
@@ -310,7 +319,7 @@ export default function MySubscription() {
             const meta = catalog[k] || {};
             const isComingSoon = !!meta.coming_soon;
             const isActive = !isComingSoon && !!pkgs[k];
-            const lockedByShipCore = k === "agency_b2b" && !isActive && !hasShipCoreAvailable;
+            const lockedByShipCore = (k === "agency_b2b" || k === "ecommerce_sync") && !isActive && !hasShipCoreAvailable;
             const feeVal = Number(pkgFees[k] ?? meta.default_monthly_fee ?? 0);
             const isCheckedForUpgrade = !isComingSoon && !lockedByShipCore && selectedUpgrade.includes(k);
 
