@@ -44,6 +44,13 @@ except ModuleNotFoundError:
         compute_client_pricing,
     )
 
+from routing_engine import (
+    normalize_carrier_routing,
+    default_carrier_routing,
+    resolve_effective_routing,
+    apply_carrier_routing,
+)
+
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
 
@@ -425,6 +432,7 @@ class CreateClientInput(BaseModel):
     allowed_carriers: Optional[List[str]] = None
     carrier_scopes: Optional[Dict[str, str]] = None
     carrier_routes: Optional[Dict[str, Dict[str, bool]]] = None
+    carrier_routing: Optional[Dict[str, Any]] = None
 
 class LoginInput(BaseModel):
     email: EmailStr
@@ -548,6 +556,7 @@ class UpdateUserInput(BaseModel):
     allowed_carriers: Optional[List[str]] = None
     carrier_scopes: Optional[Dict[str, str]] = None
     carrier_routes: Optional[Dict[str, Dict[str, bool]]] = None
+    carrier_routing: Optional[Dict[str, Any]] = None
     status: Optional[str] = None
 
 class ClientTopUpInput(BaseModel):
@@ -623,6 +632,7 @@ async def register(inp: RegisterInput):
         "allowed_carriers": reseller_carriers,
         "carrier_scopes": {"brt": eff_brt_scope},
         "carrier_routes": eff_routes,
+        "carrier_routing": default_carrier_routing(allow_inherit=True),
         "credit_balance": 0.0,
         "created_at": now_iso(),
     }
@@ -701,6 +711,8 @@ async def me(user=Depends(get_current_user)):
         user["default_pickup_close"] = "18:00"
         user["carrier_scopes"] = {"brt": eff_brt_scope}
         user["carrier_routes"] = eff_routes
+        user["carrier_routing"] = default_carrier_routing(allow_inherit=False)
+        user["effective_carrier_routing"] = default_carrier_routing(allow_inherit=False)
     elif rid:
         res = await db.resellers.find_one({"id": rid}, {"_id": 0})
         if res:
@@ -737,6 +749,8 @@ async def me(user=Depends(get_current_user)):
             "country": (res or {}).get("country", "IT"),
         }
 
+        res_routing = normalize_carrier_routing((res or {}).get("carrier_routing"), allow_inherit=False)
+
         if user.get("role") == "user":
             reseller_carriers = await _get_reseller_enabled_carrier_ids(rid)
             raw_allowed = user.get("allowed_carriers")
@@ -757,6 +771,14 @@ async def me(user=Depends(get_current_user)):
             user["carrier_routes"] = u_routes_map
             user["carrier_scopes"] = {"brt": _routes_to_legacy_brt(u_routes_map["brt"])}
 
+            raw_u_routing = user.get("carrier_routing")
+            user["carrier_routing"] = (
+                normalize_carrier_routing(raw_u_routing, allow_inherit=True)
+                if isinstance(raw_u_routing, dict)
+                else default_carrier_routing(allow_inherit=False)
+            )
+            user["effective_carrier_routing"] = resolve_effective_routing(user, res)
+
             user["reseller_address"] = {
                 "company_name": user.get("company_name", ""),
                 "address": user.get("address", ""),
@@ -770,6 +792,8 @@ async def me(user=Depends(get_current_user)):
         else:
             user["carrier_routes"] = eff_routes
             user["carrier_scopes"] = {"brt": eff_brt_scope}
+            user["carrier_routing"] = res_routing
+            user["effective_carrier_routing"] = res_routing
             user["reseller_address"] = {
                 "company_name": (res or {}).get("company_name", ""),
                 "address": (res or {}).get("address", ""),
@@ -853,6 +877,13 @@ async def list_users(user=Depends(require_admin)):
         it["carrier_routes"] = u_routes_map
         it["carrier_scopes"] = {"brt": _routes_to_legacy_brt(u_routes_map["brt"])}
 
+        raw_u_routing = it.get("carrier_routing")
+        it["carrier_routing"] = (
+            normalize_carrier_routing(raw_u_routing, allow_inherit=True)
+            if isinstance(raw_u_routing, dict)
+            else default_carrier_routing(allow_inherit=False)
+        )
+
         if not it.get("rate_table_id") and std_rt:
             it["rate_table_id"] = std_rt["id"]
     return items
@@ -888,6 +919,12 @@ async def create_client_user(inp: CreateClientInput, admin=Depends(require_admin
             child_rt = _default_routes_for("brt", legacy_brt)
         clean_routes[cid] = _intersect_routes(cid, parent_routes[cid], child_rt)
 
+    clean_routing = (
+        normalize_carrier_routing(inp.carrier_routing, allow_inherit=True)
+        if inp.carrier_routing is not None
+        else default_carrier_routing(allow_inherit=True)
+    )
+
     doc = {
         "id": new_id(),
         "email": email_norm,
@@ -907,6 +944,7 @@ async def create_client_user(inp: CreateClientInput, admin=Depends(require_admin
         "allowed_carriers": clean_carriers,
         "carrier_routes": clean_routes,
         "carrier_scopes": {"brt": _routes_to_legacy_brt(clean_routes["brt"])},
+        "carrier_routing": clean_routing,
         "credit_balance": 0.0,
         "created_at": now_iso(),
     }
@@ -948,6 +986,9 @@ async def update_user(user_id: str, inp: UpdateUserInput, admin=Depends(require_
         cur_u_routes["brt"] = brt_rt
         update["carrier_routes"] = cur_u_routes
         update["carrier_scopes"] = {"brt": _routes_to_legacy_brt(brt_rt)}
+
+    if "carrier_routing" in update and update["carrier_routing"] is not None:
+        update["carrier_routing"] = normalize_carrier_routing(update["carrier_routing"], allow_inherit=True)
 
     if "rate_table_id" in update:
         await _validate_rate_table_ownership(
@@ -1736,9 +1777,23 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
 
     quotes.sort(key=lambda x: x["price"])
     alternative_quotes.sort(key=lambda x: x["price"])
+
+    rid = user.get("reseller_id")
+    res_doc_for_routing = await db.resellers.find_one({"id": rid}, {"_id": 0, "carrier_routing": 1}) if rid else None
+    eff_routing = resolve_effective_routing(user, res_doc_for_routing)
+    routed = apply_carrier_routing(
+        quotes=quotes,
+        alternative_quotes=alternative_quotes,
+        routing_config=eff_routing,
+        zone_macro=zone_info["macro"],
+        billed_weight=display_billed_weight,
+        user_role=user.get("role", "user"),
+    )
+
     return {
-        "quotes": quotes,
-        "alternative_quotes": alternative_quotes,
+        "quotes": routed["quotes"],
+        "alternative_quotes": routed["alternative_quotes"],
+        "routing_meta": routed["routing_meta"],
         "missing_surcharge_labels": optional_labels,
         "warnings": warnings,
         "billed_weight": round(display_billed_weight, 2),
@@ -1777,6 +1832,7 @@ async def quote_shipment(q: QuoteRequest, user=Depends(require_approved)):
         return {
             "quotes": _sanitize_quote_list_for_user(full["quotes"]),
             "alternative_quotes": _sanitize_quote_list_for_user(full["alternative_quotes"]),
+            "routing_meta": full.get("routing_meta"),
             "missing_surcharge_labels": full["missing_surcharge_labels"],
             "warnings": [],
             "billed_weight": full["billed_weight"],
@@ -2426,6 +2482,13 @@ async def create_shipment(inp: CreateShipmentInput, user=Depends(require_approve
         effective_quote.services.neutral_delivery = False
 
     full_quotes = await _compute_quotes_internal(effective_quote, user)
+    if (full_quotes.get("routing_meta") or {}).get("blocked_for_rfq"):
+        raise HTTPException(
+            400,
+            full_quotes["routing_meta"].get("block_reason")
+            or "Questa spedizione richiede una quotazione dedicata da parte dell'agenzia.",
+        )
+
     all_candidates = full_quotes["quotes"] + full_quotes["alternative_quotes"]
     matching = [q for q in all_candidates if q["carrier_id"] == inp.carrier_id]
     chosen = None
