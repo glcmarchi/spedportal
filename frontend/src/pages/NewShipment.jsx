@@ -17,7 +17,7 @@ import {
   ArrowLeft, ArrowRight, Package, Plus, X, Printer, CheckCircle,
   User, AddressBook, Question, UploadSimple, Warning, FloppyDisk, Eraser,
   MagnifyingGlass, FileText, Cube, ShieldWarning, CreditCard, MapPin, Truck, Info,
-  Globe, Sparkle, CaretDown, CaretUp, FilePdf,
+  Globe, Sparkle, CaretDown, CaretUp, FilePdf, Storefront,
 } from "@phosphor-icons/react";
 
 export const COUNTRIES = [
@@ -253,6 +253,12 @@ const PROHIBITED_EXTRA_BY_COUNTRY = {
   CH: ["Prodotti animali / carni oltre franchigia senza certificato veterinario", "Orologi contraffatti"],
 };
 
+const STORE_SOURCE_LABELS = {
+  woocommerce: "WooCommerce",
+  amazon: "Amazon (File Sync)",
+  excel: "Excel / CSV",
+};
+
 const emptyAddr = { company_name: "", address: "", postal_code: "", city: "", province: "", country: "IT", reference: "", email: "", phone: "" };
 const emptyParcel = { length: 30, width: 20, height: 15, weight: 1 };
 const STEPS = ["Mittente", "Destinatario", "Cosa Spedisci & Colli", "Servizi & Dogana", "Preventivo", "Conferma"];
@@ -304,6 +310,7 @@ export default function NewShipment() {
   const nav = useNavigate();
   const location = useLocation();
   const quickState = location.state?.fromQuickQuote ? location.state : null;
+  const storeOrder = location.state?.fromStoreOrder || null;
 
   const { user, refresh } = useAuth();
   const features = user?.features || {};
@@ -317,20 +324,87 @@ export default function NewShipment() {
   const isResellerOrAdmin = ["reseller_admin", "super_admin", "admin"].includes(user?.role);
   const isInstantBilling = (user?.billing_type || "instant") === "instant" && user?.role !== "super_admin";
 
-  const [step, setStep] = useState(quickState ? 1 : 0);
-  const [sender, setSender] = useState(quickState?.sender ? { ...emptyAddr, ...quickState.sender } : { ...emptyAddr });
-  const [senderAutoLoaded, setSenderAutoLoaded] = useState(!!quickState?.sender);
-  const [recipient, setRecipient] = useState(quickState?.recipient ? { ...emptyAddr, ...quickState.recipient } : { ...emptyAddr });
+  const initialStoreRecipient = storeOrder?.recipient
+    ? {
+        ...emptyAddr,
+        company_name: storeOrder.recipient.company_name || "",
+        address: storeOrder.recipient.address || "",
+        postal_code: storeOrder.recipient.postal_code || "",
+        city: storeOrder.recipient.city || "",
+        province: (storeOrder.recipient.province || "").toUpperCase().slice(0, 2),
+        country: (storeOrder.recipient.country || "IT").toUpperCase().slice(0, 2),
+        reference: storeOrder.recipient.reference || storeOrder.external_order_id || "",
+        email: storeOrder.recipient.email || "",
+        phone: storeOrder.recipient.phone || "",
+      }
+    : null;
+
+  const initialStoreParcels = storeOrder?.parcels?.length
+    ? storeOrder.parcels.map((p) => ({
+        length: Number(p.length) || 30,
+        width: Number(p.width) || 20,
+        height: Number(p.height) || 15,
+        weight: Number(p.weight) || 1,
+      }))
+    : null;
+
+  const hasInitialSender = !!(
+    user?.reseller_address?.address &&
+    user?.reseller_address?.postal_code &&
+    user?.reseller_address?.city
+  );
+
+  const [step, setStep] = useState(
+    quickState ? 1 : storeOrder ? (hasInitialSender ? 1 : 0) : 0
+  );
+  const [sender, setSender] = useState(() => {
+    if (quickState?.sender) return { ...emptyAddr, ...quickState.sender };
+    const ra = user?.reseller_address;
+    if (storeOrder && ra && (ra.company_name || ra.address || ra.postal_code || ra.city)) {
+      return {
+        ...emptyAddr,
+        company_name: ra.company_name || user?.company_name || "",
+        address: ra.address || "",
+        postal_code: ra.postal_code || "",
+        city: ra.city || "",
+        province: ra.province || "",
+        country: ra.country || "IT",
+        phone: ra.phone || user?.phone || "",
+        email: ra.email || user?.email || "",
+      };
+    }
+    return { ...emptyAddr };
+  });
+  const [senderAutoLoaded, setSenderAutoLoaded] = useState(
+    !!quickState?.sender || !!(storeOrder && hasInitialSender)
+  );
+  const [recipient, setRecipient] = useState(
+    quickState?.recipient
+      ? { ...emptyAddr, ...quickState.recipient }
+      : initialStoreRecipient || { ...emptyAddr }
+  );
 
   const [deliveryMode, setDeliveryMode] = useState("address");
   const [pickupPoint, setPickupPoint] = useState(null);
   const [locatorOpen, setLocatorOpen] = useState(false);
 
-  const [shipmentCategory, setShipmentCategory] = useState(quickState?.shipment_category || "goods");
+  const [shipmentCategory, setShipmentCategory] = useState(
+    quickState?.shipment_category || "goods"
+  );
   const [docSubType, setDocSubType] = useState(DOCUMENT_TYPES[0]);
-  const [parcelType, setParcelType] = useState(quickState?.parcel_type || "pacco");
-  const [parcels, setParcels] = useState(quickState?.parcels?.length ? quickState.parcels : [{ ...emptyParcel }]);
-  const [goods, setGoods] = useState(quickState?.shipment_category === "documents" ? DOCUMENT_TYPES[0] : "");
+  const [parcelType, setParcelType] = useState(
+    quickState?.parcel_type || "pacco"
+  );
+  const [parcels, setParcels] = useState(
+    quickState?.parcels?.length
+      ? quickState.parcels
+      : initialStoreParcels || [{ ...emptyParcel }]
+  );
+  const [goods, setGoods] = useState(
+    quickState?.shipment_category === "documents"
+      ? DOCUMENT_TYPES[0]
+      : storeOrder?.goods_description || ""
+  );
 
   const [helperOpen, setHelperOpen] = useState(false);
   const [prohibitedOpen, setProhibitedOpen] = useState(false);
@@ -352,8 +426,11 @@ export default function NewShipment() {
     recipient_tax_id: "",
     hs_code: "",
     hs_duty_percent: null,
-    customs_value: "",
-    customs_currency: "EUR",
+    customs_value:
+      storeOrder && Number(storeOrder.order_total) > 0
+        ? String(storeOrder.order_total)
+        : "",
+    customs_currency: storeOrder?.currency || "EUR",
   });
 
   // Integrazione Trade & Dogana Tools
@@ -374,12 +451,13 @@ export default function NewShipment() {
     items: [{ description: "", hs_code: "", origin_country: "IT", quantity: 1, unit_weight_kg: 1, unit_value: 0 }],
   });
 
+  const storeCodAmt = Number(storeOrder?.cod_amount || 0);
   const [services, setServices] = useState(() => ({
     insurance: false,
     insurance_value: 0,
     neutral_delivery: false,
-    cod: false,
-    cod_amount: 0,
+    cod: storeCodAmt > 0,
+    cod_amount: storeCodAmt > 0 ? storeCodAmt : 0,
     saturday_delivery: false,
     residential_delivery: false,
     pickup_requested: false,
@@ -476,7 +554,7 @@ export default function NewShipment() {
     api.get("/parcels").then(r => {
       const list = r.data || [];
       setSavedParcels(list);
-      if (!quickState?.parcels?.length) {
+      if (!quickState?.parcels?.length && !initialStoreParcels?.length) {
         const def = list.find(p => p.is_default);
         if (def) {
           setParcelType("pacco");
@@ -605,19 +683,30 @@ export default function NewShipment() {
     const totalWeight = parcels.reduce((acc, p) => acc + (parseFloat(p.weight) || 0), 0) || 1;
     const valNum = parseFloat(customs.customs_value) || 0;
     const invNo = `PRF-${new Date().toISOString().slice(0, 10).replace(/-/g, "")}`;
+    const defaultItems = storeOrder?.items?.length
+      ? storeOrder.items.map((it) => ({
+          description: it.name || "Commercial goods",
+          hs_code: customs.hs_code || "",
+          origin_country: (sender.country || "IT").toUpperCase(),
+          quantity: Number(it.quantity) || 1,
+          unit_weight_kg: Math.round((totalWeight / Math.max(1, storeOrder.items.length)) * 100) / 100,
+          unit_value: Number(it.price) > 0 ? Math.round((Number(it.price) / Math.max(1, Number(it.quantity) || 1)) * 100) / 100 : 0,
+        }))
+      : [{
+          description: goods.trim() || "Commercial goods",
+          hs_code: customs.hs_code || "",
+          origin_country: (sender.country || "IT").toUpperCase(),
+          quantity: 1,
+          unit_weight_kg: Math.round(totalWeight * 100) / 100,
+          unit_value: valNum,
+        }];
+
     setProformaForm({
       doc_type: "PROFORMA INVOICE",
       invoice_number: invNo,
       export_reason: "Commercial Sale",
       notes: "",
-      items: [{
-        description: goods.trim() || "Commercial goods",
-        hs_code: customs.hs_code || "",
-        origin_country: (sender.country || "IT").toUpperCase(),
-        quantity: 1,
-        unit_weight_kg: Math.round(totalWeight * 100) / 100,
-        unit_value: valNum,
-      }],
+      items: defaultItems,
     });
     setIncludeDualUse(true);
     setProformaModalOpen(true);
@@ -832,6 +921,7 @@ export default function NewShipment() {
         expect_live: !!chosen.is_live,
         origin_url: window.location.origin,
         idempotency_key: idempotencyKey,
+        store_order_id: storeOrder?.id || null,
       });
       if (r.data?.requires_payment && r.data?.checkout_url) {
         window.location.href = r.data.checkout_url;
@@ -840,7 +930,11 @@ export default function NewShipment() {
       setCreated(r.data);
       await refresh();
       setStep(5);
-      toast.success("Spedizione creata!");
+      toast.success(
+        storeOrder
+          ? "Spedizione creata e ordine store aggiornato!"
+          : "Spedizione creata!"
+      );
     } catch (err) {
       setIdempotencyKey(createIdempotencyKey());
       toast.error(err?.response?.data?.detail || "Errore creazione");
@@ -1176,6 +1270,36 @@ export default function NewShipment() {
         <div className="label-caps text-orange-600 mb-1">Wizard</div>
         <h1 className="text-4xl font-black tracking-tighter text-slate-900" style={{ fontFamily: "Chivo" }}>Nuova Spedizione</h1>
       </div>
+
+      {storeOrder && step < 5 && (
+        <div className="bg-purple-50 border border-purple-200 rounded-sm px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-purple-950">
+          <div className="flex items-center gap-2 flex-wrap">
+            <Storefront size={16} weight="fill" className="text-purple-700 shrink-0" />
+            <span>
+              Dati precompilati dall&apos;ordine{" "}
+              <b>{STORE_SOURCE_LABELS[storeOrder.source] || storeOrder.source}</b>{" "}
+              <span className="font-mono font-bold">#{storeOrder.external_order_id}</span>
+              {storeOrder.recipient?.city && (
+                <> · Destinazione: <b>{storeOrder.recipient.city} ({storeOrder.recipient.country || "IT"})</b></>
+              )}
+              {Number(storeOrder.cod_amount || 0) > 0 && (
+                <span className="ml-2 px-1.5 py-0.5 rounded-sm bg-orange-100 text-orange-800 font-bold">
+                  COD € {Number(storeOrder.cod_amount).toFixed(2)}
+                </span>
+              )}
+            </span>
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => nav("/store-orders")}
+            className="h-8 rounded-sm bg-white border-purple-300 text-purple-900 hover:bg-purple-100 text-xs"
+          >
+            <ArrowLeft size={13} className="mr-1" /> Torna a Ordini Store
+          </Button>
+        </div>
+      )}
 
       <div className="flex flex-wrap gap-2">
         {STEPS.map((s, i) => (
@@ -2052,6 +2176,24 @@ export default function NewShipment() {
               )}
             </div>
 
+            {storeOrder && (
+              <div className="max-w-xl mx-auto text-left border border-purple-200 bg-purple-50 text-purple-950 rounded-sm p-4 text-xs flex items-start gap-2.5">
+                <Storefront size={18} weight="fill" className="text-purple-700 shrink-0 mt-0.5" />
+                <div>
+                  <b>Ordine {STORE_SOURCE_LABELS[storeOrder.source] || storeOrder.source} #{storeOrder.external_order_id} marcato come spedito.</b>{" "}
+                  {storeOrder.source === "woocommerce" && (
+                    <span>Il codice di tracciamento è stato inviato a WooCommerce (verifica lo stato di sincronizzazione in Ordini Store).</span>
+                  )}
+                  {storeOrder.source === "amazon" && (
+                    <span>È ora pronto per l&apos;esportazione nel file di conferma spedizioni Amazon (VTR) dalla pagina Ordini Store.</span>
+                  )}
+                  {storeOrder.source === "excel" && (
+                    <span>Il tracking è stato associato alla riga importata in Ordini Store.</span>
+                  )}
+                </div>
+              </div>
+            )}
+
             {created.customs?.required && (
               <div className={`max-w-xl mx-auto text-left border rounded-sm p-4 text-xs ${created.customs?.paperless_ok ? "bg-green-50 border-green-200 text-green-900" : "bg-amber-50 border-amber-300 text-amber-900"}`}>
                 {created.customs?.paperless_ok ? (
@@ -2068,6 +2210,11 @@ export default function NewShipment() {
 
             <div className="flex gap-3 justify-center flex-wrap">
               <Button onClick={downloadLabel} className="bg-orange-600 hover:bg-orange-700 rounded-sm h-11"><Printer size={16} className="mr-2" /> Stampa Etichetta</Button>
+              {storeOrder && (
+                <Button variant="outline" onClick={() => nav("/store-orders")} className="rounded-sm h-11 border-purple-300 text-purple-900 hover:bg-purple-50">
+                  <Storefront size={16} className="mr-2" /> Torna a Ordini Store
+                </Button>
+              )}
               <Button variant="outline" onClick={() => nav("/shipments")} className="rounded-sm h-11">Vai a Spedizioni</Button>
             </div>
           </div>
