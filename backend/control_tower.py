@@ -23,6 +23,7 @@ except Exception:
 
 from carriers.base import get_provider
 from mail import send_email, get_reseller_notification_email, FRONTEND_URL
+from pod_generator import generate_pod_pdf_base64
 
 logger = logging.getLogger("spedportal.control_tower")
 
@@ -40,6 +41,16 @@ ALERT_STATUSES = EXCEPTION_STATUSES | {"ready_for_pickup"}
 TERMINAL_STATUSES = {"delivered", "cancelled", "failed", "dispatch_failed", "awaiting_payment"}
 ACTIVE_TRANSIT_STATUSES = {"created", "in_transit", "out_for_delivery"}
 STALL_HOURS_THRESHOLD = 48.0  # ore lavorative (esclusi sabati standard, domeniche e festivi)
+
+OFFICIAL_POD_CARRIERS = {"dhl", "tnt", "ups"}
+POD_CARRIER_SHORT = {
+    "dhl": "DHL",
+    "tnt": "FedEx",
+    "ups": "UPS",
+    "brt": "BRT",
+    "gls": "GLS",
+    "poste": "Poste",
+}
 
 EUROPE_COUNTRIES = {
     "AT", "BE", "BG", "HR", "CY", "CZ", "DK", "EE", "FI", "FR", "DE", "GR",
@@ -287,7 +298,6 @@ def _builtin_country_holidays(cc: str, year: int) -> Dict[date, str]:
             date(year, 7, 4): "Independence Day",
             date(year, 12, 25): "Christmas Day",
         }
-    # Fallback generico internazionale
     return {
         date(year, 1, 1): "Capodanno",
         date(year, 12, 25): "Natale",
@@ -360,9 +370,9 @@ def _is_business_day(
     allow_saturday: bool = False,
 ) -> bool:
     wd = d.weekday()
-    if wd == 6:  # Domenica
+    if wd == 6:
         return False
-    if wd == 5 and not allow_saturday:  # Sabato (escluso salvo consegna al sabato)
+    if wd == 5 and not allow_saturday:
         return False
     if _get_location_holiday(d, dest_country, dest_city):
         return False
@@ -384,7 +394,6 @@ def _compute_business_hours_elapsed(
 ) -> float:
     if end_dt <= start_dt:
         return 0.0
-    # Taglio rapido O(1): oltre 30 giorni solari siamo sempre ben oltre 48h lavorative
     if (end_dt - start_dt).total_seconds() > 30 * 86400:
         return 999.0
 
@@ -422,10 +431,6 @@ def _find_recent_holiday_for_ship(ship: dict, ref_date: date) -> Optional[Dict[s
 
 
 def _build_holiday_notices_for_shipments(ships: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """
-    Raccoglie le festività nazionali e i Santi Patroni italiani (da ieri ai prossimi 4 giorni)
-    che impattano almeno una spedizione attiva (non consegnata/annullata).
-    """
     today_rome = datetime.now(ROME_TZ).date()
     active_ships = [
         s for s in ships
@@ -540,7 +545,6 @@ def _is_shipment_stalled(
     sender_country = (snd.get("country") or "IT").strip().upper()
     allow_sat = bool((services or {}).get("saturday_delivery", False))
 
-    # 1) Superata la data stimata di consegna di almeno 24h lavorative
     if estimated_delivery:
         est_dt = _parse_ts_utc(str(estimated_delivery)[:10])
         if est_dt:
@@ -555,7 +559,6 @@ def _is_shipment_stalled(
             if overdue_bh >= 24.0:
                 return True
 
-    # 2) Nessun nuovo evento reale da oltre 48 ore LAVORATIVE (esclusi weekend e festivi/patroni)
     ref_dt = None
     for ev in (events or []):
         if ev.get("code") == "imported":
@@ -625,6 +628,7 @@ def _extract_cred_values(entry: Optional[dict]) -> Dict[str, Any]:
         "sede", "contract_code",
         "client_id", "secret_key", "cdc",
         "site_id", "api_key", "api_secret",
+        "account_number",
     ):
         if entry.get(k) and not vals.get(k):
             vals[k] = entry[k]
@@ -875,13 +879,6 @@ async def _get_user(creds: HTTPAuthorizationCredentials = Depends(_sec)) -> dict
 
 
 async def _reconcile_alerts_with_shipments(user: dict, ships: List[Dict[str, Any]]) -> None:
-    """
-    Allinea ct_alerts con lo stato reale di shipments:
-    - Chiude ticket aperti su spedizioni ora delivered o cancelled.
-    - Chiude eventuali vecchi alert 'delay' non più in stallo con il calcolo delle 48h lavorative
-      (weekend / festivi / patroni esclusi).
-    - Crea automaticamente ticket 'open' per spedizioni in anomalia/dogana/locker/reso senza ticket.
-    """
     if not ships:
         return
 
@@ -894,7 +891,6 @@ async def _reconcile_alerts_with_shipments(user: dict, ships: List[Dict[str, Any
             {"$set": {"ticket_status": "resolved", "resolved_reason": "terminal_auto", "updated_at": _now_iso()}},
         )
 
-    # Rivaluta gli alert 'delay' aperti con le 48h lavorative (escludendo weekend e festivi)
     open_delay_alerts = await db.ct_alerts.find(
         _tenant_query(user, {"status": "delay", "ticket_status": {"$in": ["open", "in_progress"]}}),
         {"_id": 0, "id": 1, "shipment_id": 1},
@@ -1704,34 +1700,167 @@ async def sync_active_shipments(user: dict = Depends(_get_user)):
 
 
 @control_tower_router.get("/shipments/{sid}/pod")
-async def download_shipment_pod(sid: str, user: dict = Depends(_get_user)):
+async def download_shipment_pod(sid: str, force: bool = False, user: dict = Depends(_get_user)):
     await _require_control_tower_user(user)
-    s = await db.shipments.find_one(_tenant_query(user, {"id": sid}), {"_id": 0, "label_pdf_base64": 0, "customs_docs_files": 0})
+    if user.get("role") == "user":
+        pkgs = user.get("packages") or {}
+        feats = user.get("features") or {}
+        has_ship = pkgs.get("ship_core") is not False and feats.get("shipment_creation") is not False
+        has_b2b = bool(pkgs.get("agency_b2b") or feats.get("sub_clients"))
+        if not (has_ship and has_b2b):
+            raise HTTPException(
+                403,
+                "Il download POD per i sub-clienti richiede Ship Core, Agency B2B2B e Control Tower attivi sull'agenzia.",
+            )
+
+    s = await db.shipments.find_one(
+        _tenant_query(user, {"id": sid}),
+        {"_id": 0, "label_pdf_base64": 0, "customs_docs_files": 0},
+    )
     if not s:
         raise HTTPException(404, "Spedizione non trovata")
     if s.get("status") != "delivered":
         raise HTTPException(400, "La prova di consegna (POD) è disponibile solo per spedizioni consegnate")
 
-    cid = s.get("carrier_id", "")
-    provider = get_provider(cid)
-    if not provider or not hasattr(provider, "get_pod"):
-        raise HTTPException(501, f"Download POD automatico non ancora supportato per {s.get('carrier_name', 'questo corriere')}")
+    cid = (s.get("carrier_id") or "").lower()
+    tn = (s.get("tracking_number") or sid[:8]).strip()
+    is_official_carrier = cid in OFFICIAL_POD_CARRIERS
+    short_name = POD_CARRIER_SHORT.get(cid, (s.get("carrier_name") or cid or "Corriere").strip())
+    filename = (
+        f"POD-ufficiale-{short_name}-{tn}.pdf"
+        if is_official_carrier
+        else f"Attestazione-POD-{short_name}-{tn}.pdf"
+    )
 
-    cvals = await _resolve_tracking_carrier_values(s.get("reseller_id"), cid)
-    sig = inspect.signature(provider.get_pod)
-    if "carrier_values" in sig.parameters:
-        pod_res = await provider.get_pod(s.get("tracking_number", ""), carrier_values=cvals)
+    # 1) Cache su MongoDB (evita di richiamare il corriere a ogni download successivo)
+    if not force:
+        cached = await db.shipment_pods.find_one({"shipment_id": sid}, {"_id": 0})
+        if cached and cached.get("pdf_base64"):
+            pdf_bytes = base64.b64decode(re.sub(r"\s+", "", cached["pdf_base64"]))
+            return StreamingResponse(
+                io.BytesIO(pdf_bytes),
+                media_type="application/pdf",
+                headers={
+                    "Content-Disposition": f'attachment; filename="{filename}"',
+                    "X-POD-Type": "official" if cached.get("is_official") else "attestation",
+                },
+            )
+
+    prefs = await _get_reseller_ct_prefs(s.get("reseller_id"))
+    brand_name = prefs.get("custom_sender_name") or "SpedPortal"
+    demo_mode = os.environ.get("DEMO_MODE", "false").strip().lower() in ("1", "true", "yes")
+
+    pdf_b64: Optional[str] = None
+    pod_source = "attestation_pdf"
+
+    if is_official_carrier:
+        if demo_mode:
+            pdf_b64 = generate_pod_pdf_base64(
+                s,
+                brand_name=brand_name,
+                is_official=True,
+                official_pod_data={
+                    "signed_by": s.get("signed_by") or "Ricevente (Demo)",
+                    "delivery_date": s.get("actual_delivery") or _now_iso(),
+                    "pod_statement": f"Prova di consegna simulata in ambiente DEMO per {short_name} ({tn}).",
+                },
+            )
+            pod_source = "demo_official"
+        else:
+            provider = get_provider(cid)
+            if not provider or not provider.is_configured() or not hasattr(provider, "get_pod"):
+                raise HTTPException(
+                    501,
+                    f"Connettore API POD ufficiale non configurato per {short_name}.",
+                )
+
+            cvals = await _resolve_tracking_carrier_values(s.get("reseller_id"), cid)
+            acct = (
+                s.get("carrier_code_used")
+                or cvals.get("account_number")
+                or cvals.get("customer_code")
+                or ""
+            ).strip()
+            if acct in ("IMPORTED", "RETURN_LINKED"):
+                acct = (cvals.get("account_number") or cvals.get("customer_code") or "").strip()
+
+            sig = inspect.signature(provider.get_pod)
+            pod_kwargs: Dict[str, Any] = {}
+            if "account_number" in sig.parameters:
+                pod_kwargs["account_number"] = acct
+            if "carrier_values" in sig.parameters:
+                pod_kwargs["carrier_values"] = cvals
+
+            pod_res = await provider.get_pod(tn, **pod_kwargs)
+            if not pod_res:
+                raise HTTPException(
+                    404,
+                    f"POD ufficiale {short_name} non ancora disponibile dal corriere. Riprova più tardi o verifica sul sito {short_name}.",
+                )
+
+            pod_source = pod_res.get("source") or f"{cid}_api"
+            if pod_res.get("pdf_base64"):
+                pdf_b64 = pod_res["pdf_base64"]
+            elif pod_res.get("official_pod_data"):
+                ship_for_pdf = dict(s)
+                if pod_res.get("events") and not ship_for_pdf.get("tracking_events"):
+                    ship_for_pdf["tracking_events"] = pod_res["events"]
+                pdf_b64 = generate_pod_pdf_base64(
+                    ship_for_pdf,
+                    brand_name=brand_name,
+                    is_official=True,
+                    official_pod_data=pod_res["official_pod_data"],
+                )
+            else:
+                raise HTTPException(
+                    404,
+                    f"POD ufficiale {short_name} non disponibile per questa spedizione.",
+                )
     else:
-        pod_res = await provider.get_pod(s.get("tracking_number", ""))
+        # Corrieri italiani senza PDF POD firmato via API standard (BRT, GLS, Poste) -> Attestazione POD A4
+        pdf_b64 = generate_pod_pdf_base64(
+            s,
+            brand_name=brand_name,
+            is_official=False,
+        )
+        pod_source = "attestation_pdf"
 
-    if not pod_res or not pod_res.get("pdf_base64"):
-        raise HTTPException(404, "POD non ancora disponibile dal corriere")
+    clean_b64 = re.sub(r"\s+", "", pdf_b64 or "")
+    try:
+        pdf_bytes = base64.b64decode(clean_b64)
+    except Exception:
+        raise HTTPException(502, "Documento POD restituito dal corriere in formato non valido")
 
-    pdf_bytes = base64.b64decode(pod_res["pdf_base64"])
+    now_ts = _now_iso()
+    await db.shipment_pods.update_one(
+        {"shipment_id": sid},
+        {
+            "$set": {
+                "shipment_id": sid,
+                "reseller_id": s.get("reseller_id"),
+                "tracking_number": tn,
+                "carrier_id": cid,
+                "is_official": is_official_carrier,
+                "source": pod_source,
+                "pdf_base64": clean_b64,
+                "updated_at": now_ts,
+            },
+            "$setOnInsert": {"created_at": now_ts},
+        },
+        upsert=True,
+    )
+    await db.shipments.update_one(
+        {"id": sid},
+        {"$set": {"pod_cached": True, "pod_is_official": is_official_carrier, "pod_cached_at": now_ts}},
+    )
+
     return StreamingResponse(
         io.BytesIO(pdf_bytes),
         media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="POD-{s.get("tracking_number", sid[:8])}.pdf"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-POD-Type": "official" if is_official_carrier else "attestation",
+        },
     )
 
 
