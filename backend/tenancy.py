@@ -211,6 +211,13 @@ MODULAR_PACKAGES = {
         "default_monthly_fee": 0.0,
         "coming_soon": False,
     },
+    "ecommerce_sync": {
+        "id": "ecommerce_sync",
+        "name": "E-commerce & Marketplace · Ordini Store",
+        "description": "Coda unica Ordini da Spedire, import Excel/CSV massivo, sincronizzazione WooCommerce e Amazon File Sync (richiede Ship Core).",
+        "default_monthly_fee": 29.0,
+        "coming_soon": False,
+    },
     "track_alert": {
         "id": "track_alert",
         "name": "Track & Alert · Control Tower",
@@ -250,6 +257,7 @@ MODULAR_PACKAGES = {
 
 DEFAULT_PACKAGES = {
     "ship_core": True,
+    "ecommerce_sync": False,
     "track_alert": False,
     "customs_tools": False,
     "agency_b2b": False,
@@ -259,19 +267,21 @@ DEFAULT_PACKAGES = {
 
 PLANS = {
     "ship_core": {"name": "Ship Core", "monthly_fee": 0.0, "default_per_shipment_fee": 0.25, "max_users": 25},
+    "ecommerce_sync": {"name": "E-commerce & Marketplace", "monthly_fee": 29.0, "default_per_shipment_fee": 0.25, "max_users": 25},
     "track_alert": {"name": "Track & Alert", "monthly_fee": 39.0, "default_per_shipment_fee": 0.25, "max_users": 25},
     "customs_tools": {"name": "Trade & Dogana Tools", "monthly_fee": 29.0, "default_per_shipment_fee": 0.25, "max_users": 25},
     "agency_b2b": {"name": "Agency B2B2B", "monthly_fee": 59.0, "default_per_shipment_fee": 0.20, "max_users": 250},
-    "full_suite": {"name": "Suite Completa", "monthly_fee": 109.0, "default_per_shipment_fee": 0.15, "max_users": 10000},
+    "full_suite": {"name": "Suite Completa", "monthly_fee": 132.0, "default_per_shipment_fee": 0.15, "max_users": 10000},
     "basic": {"name": "Ship Core", "monthly_fee": 0.0, "default_per_shipment_fee": 0.25, "max_users": 25},
     "full": {"name": "Ship Core + Parcels", "monthly_fee": 0.0, "default_per_shipment_fee": 0.25, "max_users": 25},
     "pro": {"name": "Agency B2B2B", "monthly_fee": 59.0, "default_per_shipment_fee": 0.20, "max_users": 250},
     "premium": {"name": "Agency B2B2B", "monthly_fee": 59.0, "default_per_shipment_fee": 0.20, "max_users": 250},
-    "enterprise": {"name": "Suite Completa", "monthly_fee": 109.0, "default_per_shipment_fee": 0.15, "max_users": 10000},
+    "enterprise": {"name": "Suite Completa", "monthly_fee": 132.0, "default_per_shipment_fee": 0.15, "max_users": 10000},
 }
 
 DEFAULT_FEATURES = {
     "shipment_creation": True,
+    "ecommerce_sync": False,
     "tracking_control": False,
     "customs_tools": False,
     "invoice_reconciliation": False,
@@ -303,6 +313,7 @@ def sync_features_from_packages(packages: Dict[str, bool], cur_features: Optiona
         f.update(cur_features)
 
     has_ship = bool(packages.get("ship_core", False))
+    has_ecom = has_ship and bool(packages.get("ecommerce_sync", False))
     has_track = bool(packages.get("track_alert", False))
     has_customs = bool(packages.get("customs_tools", False))
     has_audit = bool(packages.get("audit_invoices", False))
@@ -310,6 +321,7 @@ def sync_features_from_packages(packages: Dict[str, bool], cur_features: Optiona
     has_kpi = bool(packages.get("analytics_kpi", False))
 
     f["shipment_creation"] = has_ship
+    f["ecommerce_sync"] = has_ecom
     f["tracking_control"] = has_track
     f["customs_tools"] = has_customs
     f["invoice_reconciliation"] = has_audit
@@ -333,12 +345,14 @@ def infer_packages_from_legacy(r: Dict[str, Any]) -> Dict[str, bool]:
         out = {k: bool(raw_pkg.get(k, False)) for k in MODULAR_PACKAGES}
         if not out.get("ship_core"):
             out["agency_b2b"] = False
+            out["ecommerce_sync"] = False
         return out
     feats = r.get("features") or {}
     has_ship = feats.get("shipment_creation", True) is not False
     has_agency = has_ship and bool(feats.get("sub_clients") or feats.get("rate_tables") or r.get("plan") in ("premium", "pro", "enterprise"))
     return {
         "ship_core": has_ship,
+        "ecommerce_sync": has_ship and bool(feats.get("ecommerce_sync", False)),
         "track_alert": bool(feats.get("tracking_control", False)),
         "customs_tools": bool(feats.get("customs_tools", False)),
         "agency_b2b": has_agency,
@@ -693,6 +707,7 @@ def _enrich_reseller_doc(r: Dict[str, Any]) -> Dict[str, Any]:
     pkgs = infer_packages_from_legacy(r)
     if not pkgs.get("ship_core"):
         pkgs["agency_b2b"] = False
+        pkgs["ecommerce_sync"] = False
     r["packages"] = pkgs
 
     raw_pkg_fees = r.get("package_fees") or {}
@@ -1060,6 +1075,7 @@ async def approve_super_subscription_request(req_id: str, _=Depends(require_supe
             pkgs[k] = True
     if not pkgs.get("ship_core"):
         pkgs["agency_b2b"] = False
+        pkgs["ecommerce_sync"] = False
 
     new_monthly = _compute_effective_monthly_fee(pkgs, res["package_fees"], res["bundle_discount_percent"])
     new_feats = sync_features_from_packages(pkgs, res.get("features") or {}, billing_type=res.get("billing_type", "prepaid"))
@@ -1103,6 +1119,7 @@ async def create_reseller(inp: CreateResellerInput, _=Depends(require_super)):
         pkgs["ship_core"] = True
     if not pkgs.get("ship_core"):
         pkgs["agency_b2b"] = False
+        pkgs["ecommerce_sync"] = False
 
     pkg_fees = {
         k: round(float((inp.package_fees or {}).get(k, meta["default_monthly_fee"]) or 0.0), 2)
@@ -1225,6 +1242,7 @@ async def update_reseller(rid: str, inp: UpdateResellerInput, _=Depends(require_
                 pkgs[k] = bool(upd["packages"][k]) and not meta.get("coming_soon")
         if not pkgs.get("ship_core"):
             pkgs["agency_b2b"] = False
+            pkgs["ecommerce_sync"] = False
         upd["packages"] = pkgs
 
     pkg_fees = dict(enriched_cur["package_fees"])
@@ -1753,6 +1771,8 @@ async def checkout_subscription_upgrade(inp: UpgradeRequestInput, user=Depends(r
 
     if "agency_b2b" in valid_reqs and not res["packages"].get("ship_core") and "ship_core" not in valid_reqs:
         raise HTTPException(400, "Il modulo Agency B2B2B richiede l'attivazione del modulo Ship Core.")
+    if "ecommerce_sync" in valid_reqs and not res["packages"].get("ship_core") and "ship_core" not in valid_reqs:
+        raise HTTPException(400, "Il modulo E-commerce & Marketplace richiede l'attivazione del modulo Ship Core.")
 
     disc = float(res.get("bundle_discount_percent") or 0.0)
     added_gross = sum(float(res["package_fees"].get(k, MODULAR_PACKAGES[k]["default_monthly_fee"]) or 0.0) for k in valid_reqs)
@@ -1839,6 +1859,8 @@ async def request_subscription_upgrade(inp: UpgradeRequestInput, user=Depends(re
 
     if "agency_b2b" in valid_reqs and not res["packages"].get("ship_core") and "ship_core" not in valid_reqs:
         raise HTTPException(400, "Il modulo Agency B2B2B richiede l'attivazione del modulo Ship Core.")
+    if "ecommerce_sync" in valid_reqs and not res["packages"].get("ship_core") and "ship_core" not in valid_reqs:
+        raise HTTPException(400, "Il modulo E-commerce & Marketplace richiede l'attivazione del modulo Ship Core.")
 
     clean_notes = (inp.notes or "").strip()
     doc = {
