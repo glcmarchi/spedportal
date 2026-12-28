@@ -799,8 +799,16 @@ export default function NewShipment() {
     try {
       const r = await api.post("/shipments/quote", buildBody());
       setQuotes(r.data);
-      const allOpts = [...(r.data?.quotes || []), ...(r.data?.alternative_quotes || [])];
-      if (prevKey && allOpts.length) {
+      const primaryOpts = r.data?.quotes || [];
+      const altOpts = r.data?.alternative_quotes || [];
+      const allOpts = [...primaryOpts, ...altOpts];
+      const routingMeta = r.data?.routing_meta || {};
+
+      if (routingMeta.blocked_for_rfq) {
+        setChosen(null);
+      } else if (routingMeta.auto_select_single && allOpts.length === 1) {
+        handleSelectCarrier(allOpts[0]);
+      } else if (prevKey && allOpts.length) {
         const matched = allOpts.find((item) => getOptKey(item) === prevKey);
         setChosen(matched || null);
         if (matched) handleSelectCarrier(matched);
@@ -1021,7 +1029,7 @@ export default function NewShipment() {
           </div>
         </div>
 
-        {/* Riga Stima Dazi / Oneri Doganali (Punto 3 — solo Extra-UE con Trade & Dogana attivo) */}
+        {/* Riga Stima Dazi / Oneri Doganali (solo Extra-UE con Trade & Dogana attivo) */}
         {isExtraEu && hasCustomsTools && de && (
           <div
             onClick={(e) => e.stopPropagation()}
@@ -1159,6 +1167,8 @@ export default function NewShipment() {
       </div>
     );
   };
+
+  const isBlockedForRfq = !!quotes?.routing_meta?.blocked_for_rfq;
 
   return (
     <div className="space-y-6">
@@ -1732,7 +1742,7 @@ export default function NewShipment() {
                   </Popover>
                 </div>
 
-                {/* Punto 1: Striscia compatta Controllore Tratte / Info Paese (Trade & Dogana) */}
+                {/* Striscia compatta Controllore Tratte / Info Paese (Trade & Dogana) */}
                 {hasCustomsTools && countryRule && (
                   <div className="bg-white border border-amber-300 rounded-sm overflow-hidden">
                     <div className="px-3.5 py-2.5 flex items-center justify-between gap-2 flex-wrap bg-amber-100/50">
@@ -1806,7 +1816,7 @@ export default function NewShipment() {
                     )}
                   </div>
 
-                  {/* Punto 2: Fattura Proforma + Generatore SpedPortal */}
+                  {/* Fattura Proforma + Generatore SpedPortal */}
                   <div>
                     <div className="flex items-center justify-between gap-2">
                       <Label className="label-caps">Fattura Proforma / Commerciale (PDF)*</Label>
@@ -1935,8 +1945,17 @@ export default function NewShipment() {
                   {services.pickup_requested && <span className="text-orange-700 font-semibold"> · Ritiro incluso ({services.pickup_date})</span>}
                 </div>
               </div>
-              <div className="text-xs text-slate-500">Clicca sul servizio desiderato per selezionarlo</div>
+              {!isBlockedForRfq && (
+                <div className="text-xs text-slate-500">Clicca sul servizio desiderato per selezionarlo</div>
+              )}
             </div>
+
+            {quotes.routing_meta?.summary && !isBlockedForRfq && (
+              <div className="bg-orange-50/70 border border-orange-200 text-orange-950 rounded-sm px-3.5 py-2.5 text-xs flex items-center gap-2">
+                <Sparkle size={15} weight="fill" className="text-orange-600 shrink-0" />
+                <span>{quotes.routing_meta.summary}</span>
+              </div>
+            )}
 
             {quotes.warnings?.length > 0 && (
               <div className="bg-amber-50 border border-amber-300 text-amber-900 rounded-sm p-3 text-xs space-y-1">
@@ -1944,42 +1963,77 @@ export default function NewShipment() {
               </div>
             )}
 
-            {quotes.quotes.length === 0 && (quotes.alternative_quotes || []).length === 0 && (
-              <div className="text-sm text-slate-500 bg-slate-50 border border-slate-200 rounded-sm p-6 text-center">
-                Nessun servizio disponibile per questa tratta o per le dimensioni/peso inseriti.
-              </div>
-            )}
-
-            {quotes.quotes.length > 0 && (
-              <div className="space-y-3">
-                {quotes.quotes.map((q, i) => renderQuoteCard(q, i, false))}
-              </div>
-            )}
-
-            {quotes.quotes.length === 0 && (quotes.alternative_quotes || []).length > 0 && (
-              <div className="bg-amber-50 border border-amber-200 text-amber-900 rounded-sm p-3.5 text-xs">
-                Nessun corriere supporta tutti i supplementi selezionati su questa tratta. Puoi comunque scegliere una delle alternative standard qui sotto.
-              </div>
-            )}
-
-            {(quotes.alternative_quotes || []).length > 0 && (
-              <div className="space-y-3 pt-4 border-t border-slate-200">
-                <div>
-                  <div className="label-caps text-slate-700">
-                    Altre opzioni disponibili (senza {quotes.missing_surcharge_labels?.join(", ") || "supplemento opzionale"})
+            {isBlockedForRfq ? (
+              <div className="bg-rose-50/80 border-2 border-rose-300 rounded-sm p-6 text-center space-y-4">
+                <div className="w-12 h-12 mx-auto rounded-sm bg-rose-100 flex items-center justify-center">
+                  <ShieldWarning size={26} weight="fill" className="text-rose-700" />
+                </div>
+                <div className="space-y-1.5 max-w-lg mx-auto">
+                  <div className="text-lg font-black text-rose-950" style={{ fontFamily: "Chivo" }}>
+                    Quotazione dedicata richiesta
                   </div>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    Questi servizi coprono la tratta ma non includono il supplemento richiesto. Selezionandone uno, la spedizione verrà emessa senza quel servizio accessorio.
+                  <p className="text-xs text-rose-900 leading-relaxed">
+                    {quotes.routing_meta?.block_reason || "Questa spedizione non rientra nelle regole di instradamento automatico e richiede una valutazione da parte della tua agenzia."}
                   </p>
                 </div>
-                {quotes.alternative_quotes.map((q, i) => renderQuoteCard(q, i, true))}
+                <div className="flex items-center justify-center gap-2.5 flex-wrap pt-1">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={() => setStep(2)}
+                    className="rounded-sm bg-white"
+                  >
+                    <ArrowLeft size={15} className="mr-1.5" /> Modifica Colli / Servizi
+                  </Button>
+                  <Button
+                    type="button"
+                    onClick={() => nav("/support")}
+                    className="bg-orange-600 hover:bg-orange-700 rounded-sm font-bold"
+                  >
+                    Richiedi Quotazione all&apos;Agenzia <ArrowRight size={15} className="ml-1.5" />
+                  </Button>
+                </div>
               </div>
-            )}
+            ) : (
+              <>
+                {quotes.quotes.length === 0 && (quotes.alternative_quotes || []).length === 0 && (
+                  <div className="text-sm text-slate-500 bg-slate-50 border border-slate-200 rounded-sm p-6 text-center">
+                    Nessun servizio disponibile per questa tratta o per le dimensioni/peso inseriti.
+                  </div>
+                )}
 
-            {isInstantBilling && chosen && (
-              <div className="bg-blue-50 border border-blue-200 rounded-sm p-3.5 text-xs text-blue-900">
-                <b>Modalità Pagamento Istantaneo:</b> cliccando su <b>Procedi al Pagamento</b> verrai reindirizzato al checkout sicuro (Carta / PayPal). La lettera di vettura e la fattura saranno emesse immediatamente alla conferma del pagamento.
-              </div>
+                {quotes.quotes.length > 0 && (
+                  <div className="space-y-3">
+                    {quotes.quotes.map((q, i) => renderQuoteCard(q, i, false))}
+                  </div>
+                )}
+
+                {quotes.quotes.length === 0 && (quotes.alternative_quotes || []).length > 0 && (
+                  <div className="bg-amber-50 border border-amber-200 text-amber-900 rounded-sm p-3.5 text-xs">
+                    Nessun corriere supporta tutti i supplementi selezionati su questa tratta. Puoi comunque scegliere una delle alternative standard qui sotto.
+                  </div>
+                )}
+
+                {(quotes.alternative_quotes || []).length > 0 && (
+                  <div className="space-y-3 pt-4 border-t border-slate-200">
+                    <div>
+                      <div className="label-caps text-slate-700">
+                        Altre opzioni disponibili (senza {quotes.missing_surcharge_labels?.join(", ") || "supplemento opzionale"})
+                      </div>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        Questi servizi coprono la tratta ma non includono il supplemento richiesto. Selezionandone uno, la spedizione verrà emessa senza quel servizio accessorio.
+                      </p>
+                    </div>
+                    {quotes.alternative_quotes.map((q, i) => renderQuoteCard(q, i, true))}
+                  </div>
+                )}
+
+                {isInstantBilling && chosen && (
+                  <div className="bg-blue-50 border border-blue-200 rounded-sm p-3.5 text-xs text-blue-900">
+                    <b>Modalità Pagamento Istantaneo:</b> cliccando su <b>Procedi al Pagamento</b> verrai reindirizzato al checkout sicuro (Carta / PayPal). La lettera di vettura e la fattura saranno emesse immediatamente alla conferma del pagamento.
+                  </div>
+                )}
+              </>
             )}
           </div>
         )}
@@ -2029,7 +2083,7 @@ export default function NewShipment() {
             </Button>
           )}
           {step === 3 && <Button disabled={loading} onClick={fetchQuotes} className="bg-orange-600 hover:bg-orange-700 rounded-sm">{loading ? "Calcolo…" : "Calcola tariffe"} <ArrowRight size={16} className="ml-2" /></Button>}
-          {step === 4 && (
+          {step === 4 && !isBlockedForRfq && (
             <Button disabled={!chosen || loading} onClick={confirm} className="bg-orange-600 hover:bg-orange-700 rounded-sm">
               {isInstantBilling ? (
                 <>
