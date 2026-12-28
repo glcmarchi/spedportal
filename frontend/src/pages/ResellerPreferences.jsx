@@ -1,19 +1,31 @@
 import React, { useState, useEffect } from "react";
 import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import CarrierRoutingEditor, { normalizeRoutingForUi } from "@/components/CarrierRoutingEditor";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { toast } from "sonner";
-import { Sliders, Truck, Buildings, FloppyDisk, Signature, Trash } from "@phosphor-icons/react";
+import { Sliders, Truck, Buildings, FloppyDisk, Signature, Trash, Sparkle } from "@phosphor-icons/react";
+
+const FALLBACK_CARRIERS = [
+  { id: "brt", name: "BRT / DPD" },
+  { id: "gls", name: "GLS Italy" },
+  { id: "dhl", name: "DHL Express" },
+  { id: "ups", name: "UPS" },
+  { id: "tnt", name: "FedEx" },
+  { id: "poste", name: "Poste Italiane" },
+];
 
 export default function ResellerPreferences() {
   const { user, refresh } = useAuth();
   const [saving, setSaving] = useState(false);
+  const [availableCarriers, setAvailableCarriers] = useState(FALLBACK_CARRIERS);
 
   const isSuper = user?.role === "super_admin";
   const hasCustomsTools = isSuper || !!user?.packages?.customs_tools || !!user?.features?.customs_tools;
+  const hasAgencyB2B = isSuper || !!user?.packages?.agency_b2b || !!user?.features?.sub_clients;
 
   const [form, setForm] = useState({
     company_name: "",
@@ -28,6 +40,7 @@ export default function ResellerPreferences() {
     default_pickup_ready: "10:00",
     default_pickup_close: "18:00",
     customs_signature_base64: "",
+    carrier_routing: normalizeRoutingForUi(null, false),
   });
 
   useEffect(() => {
@@ -46,6 +59,7 @@ export default function ResellerPreferences() {
       default_pickup_ready: user.default_pickup_ready || "10:00",
       default_pickup_close: user.default_pickup_close || "18:00",
       customs_signature_base64: user.customs_signature_base64 || "",
+      carrier_routing: normalizeRoutingForUi(user.carrier_routing, false),
     }));
 
     api.get("/reseller/profile")
@@ -64,7 +78,21 @@ export default function ResellerPreferences() {
           default_pickup_ready: d.default_pickup_ready || "10:00",
           default_pickup_close: d.default_pickup_close || "18:00",
           customs_signature_base64: d.customs_signature_base64 || "",
+          carrier_routing: normalizeRoutingForUi(d.carrier_routing, false),
         });
+      })
+      .catch(() => {});
+
+    api.get("/reseller/carriers")
+      .then((r) => {
+        const catalog = r.data?.catalog || [];
+        const policies = r.data?.policies || {};
+        const enabled = catalog
+          .filter((c) => (policies[c.id] || "admin_only") !== "disabled")
+          .map((c) => ({ id: c.id, name: c.name }));
+        if (enabled.length > 0) {
+          setAvailableCarriers(enabled);
+        }
       })
       .catch(() => {});
   }, [user]);
@@ -109,12 +137,36 @@ export default function ResellerPreferences() {
           Le Mie Preferenze
         </h1>
         <p className="text-sm text-slate-500 mt-1">
-          Personalizza le regole operative della tua agenzia, l&apos;indirizzo sede predefinito, la firma per i documenti doganali e le automazioni sui ritiri corriere.
+          Personalizza le regole operative della tua agenzia: autoscelta corrieri, automazioni ritiri, firma documenti doganali e indirizzo sede predefinito.
         </p>
       </div>
 
       <form onSubmit={handleSave} className="space-y-6">
-        {/* Preferenza 1: Automazione Ritiri Corriere */}
+        {/* Preferenza 1: Autoscelta & Workflow Corriere */}
+        <div className="bg-white border-2 border-slate-200 rounded-sm p-6 space-y-5">
+          <div className="flex items-center gap-2.5 border-b border-slate-100 pb-3">
+            <Sparkle size={22} weight="fill" className="text-orange-600 shrink-0" />
+            <div>
+              <h2 className="text-lg font-bold text-slate-900" style={{ fontFamily: "Chivo" }}>
+                Autoscelta &amp; Regole di Routing Corriere
+              </h2>
+              <p className="text-xs text-slate-500">
+                Decidi quali corrieri mostrare nel preventivatore per le tue spedizioni
+                {hasAgencyB2B ? " (e come regola predefinita per i sub-clienti impostati su 'Eredita da Agenzia')" : ""}.
+              </p>
+            </div>
+          </div>
+
+          <CarrierRoutingEditor
+            value={form.carrier_routing}
+            onChange={(next) => setForm((prev) => ({ ...prev, carrier_routing: next }))}
+            availableCarriers={availableCarriers}
+            allowInherit={false}
+            isSubclient={false}
+          />
+        </div>
+
+        {/* Preferenza 2: Automazione Ritiri Corriere */}
         <div className="bg-white border-2 border-slate-200 rounded-sm p-6 space-y-5">
           <div className="flex items-center gap-2.5 border-b border-slate-100 pb-3">
             <Truck size={22} weight="fill" className="text-orange-600 shrink-0" />
@@ -174,7 +226,7 @@ export default function ResellerPreferences() {
           )}
         </div>
 
-        {/* Preferenza 2: Timbro & Firma per Documenti Doganali (Trade & Dogana) */}
+        {/* Preferenza 3: Timbro & Firma per Documenti Doganali (Trade & Dogana) */}
         {hasCustomsTools && (
           <div className="bg-white border-2 border-slate-200 rounded-sm p-6 space-y-4">
             <div className="flex items-center gap-2.5 border-b border-slate-100 pb-3">
@@ -217,7 +269,7 @@ export default function ResellerPreferences() {
           </div>
         )}
 
-        {/* Preferenza 3: Dati Sede Agenzia */}
+        {/* Preferenza 4: Dati Sede Agenzia */}
         <div className="bg-white border border-slate-200 rounded-sm p-6 space-y-5">
           <div className="flex items-center gap-2.5 border-b border-slate-100 pb-3">
             <Buildings size={22} weight="fill" className="text-orange-600 shrink-0" />
