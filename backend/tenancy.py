@@ -29,6 +29,7 @@ from carriers.poste import (
     normalize_poste_rate_card,
     parse_poste_excel_rate_card,
 )
+from routing_engine import normalize_carrier_routing, default_carrier_routing
 
 mongo_url = os.environ.get('MONGO_URL', 'mongodb://localhost:27017')
 client = AsyncIOMotorClient(mongo_url)
@@ -621,6 +622,7 @@ class ResellerProfileInput(BaseModel):
     default_pickup_ready: Optional[str] = None
     default_pickup_close: Optional[str] = None
     customs_signature_base64: Optional[str] = None
+    carrier_routing: Optional[Dict[str, Any]] = None
 
 
 class UpgradeRequestInput(BaseModel):
@@ -686,6 +688,7 @@ def _enrich_reseller_doc(r: Dict[str, Any]) -> Dict[str, Any]:
     r["auto_pickup_mode"] = r.get("auto_pickup_mode") if r.get("auto_pickup_mode") in VALID_AUTO_PICKUP_MODES else "manual"
     r["default_pickup_ready"] = r.get("default_pickup_ready") or "10:00"
     r["default_pickup_close"] = r.get("default_pickup_close") or "18:00"
+    r["carrier_routing"] = normalize_carrier_routing(r.get("carrier_routing"), allow_inherit=False)
 
     pkgs = infer_packages_from_legacy(r)
     if not pkgs.get("ship_core"):
@@ -1165,6 +1168,7 @@ async def create_reseller(inp: CreateResellerInput, _=Depends(require_super)):
         "carrier_routes": routes_map,
         "admin_carrier_markups": clean_admin_mk,
         "carrier_credentials": {},
+        "carrier_routing": default_carrier_routing(allow_inherit=False),
         "features": features,
         "enabled_surcharges": surcharges,
         "allow_ddp": bool(inp.allow_ddp),
@@ -1902,6 +1906,8 @@ async def update_reseller_profile(inp: ResellerProfileInput, user=Depends(requir
         upd["country"] = (upd["country"] or "IT").strip().upper()[:2]
     if "auto_pickup_mode" in upd and upd["auto_pickup_mode"] not in VALID_AUTO_PICKUP_MODES:
         raise HTTPException(400, "Modalità ritiro automatico non valida")
+    if "carrier_routing" in upd:
+        upd["carrier_routing"] = normalize_carrier_routing(upd["carrier_routing"], allow_inherit=False)
     await db.resellers.update_one({"id": rid}, {"$set": upd})
     u_sync = {}
     if "company_name" in upd:
@@ -2190,6 +2196,7 @@ async def bootstrap_multitenant():
             "carrier_routes": demo_routes,
             "admin_carrier_markups": {},
             "carrier_credentials": {},
+            "carrier_routing": default_carrier_routing(allow_inherit=False),
             "features": demo_features,
             "enabled_surcharges": demo_surcharges,
             "allow_ddp": True,
