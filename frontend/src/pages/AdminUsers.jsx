@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import CarrierRoutingEditor, { normalizeRoutingForUi } from "@/components/CarrierRoutingEditor";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -11,7 +12,7 @@ import { toast } from "sonner";
 import {
   CheckCircle, Prohibit, FileText, Plus, Copy, Wallet,
   PencilSimple, EnvelopeSimple, FloppyDisk, ClockCounterClockwise,
-  Users, Receipt,
+  Users, Receipt, Sparkle,
 } from "@phosphor-icons/react";
 
 const ALL_CARRIERS = [
@@ -47,7 +48,35 @@ const emptyClientForm = {
   rate_table_id: "",
   allowed_carriers: [],
   carrier_routes: {},
+  carrier_routing: normalizeRoutingForUi(null, true),
 };
+
+function routingModeBadge(routing) {
+  const m = routing?.mode;
+  if (m === "cheapest") {
+    return (
+      <span className="inline-flex items-center gap-1 text-[10px] font-bold px-1.5 py-0.5 rounded-sm bg-emerald-50 text-emerald-800 border border-emerald-200 mt-0.5">
+        <Sparkle size={10} weight="fill" /> Routing: Più economico
+      </span>
+    );
+  }
+  if (m === "workflow") {
+    const cnt = Array.isArray(routing?.rules) ? routing.rules.length : 0;
+    return (
+      <span className="inline-flex items-center gap-1 text-[10px] font-bold px-1.5 py-0.5 rounded-sm bg-orange-50 text-orange-800 border border-orange-200 mt-0.5">
+        <Sparkle size={10} weight="fill" /> Workflow ({cnt} {cnt === 1 ? "regola" : "regole"})
+      </span>
+    );
+  }
+  if (m === "inherit") {
+    return (
+      <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded-sm bg-slate-100 text-slate-600 mt-0.5">
+        Routing: Eredita Agenzia
+      </span>
+    );
+  }
+  return null;
+}
 
 export default function AdminUsers() {
   const { user } = useAuth();
@@ -218,6 +247,7 @@ export default function AdminUsers() {
       rate_table_id: defaultRateId,
       allowed_carriers: availableCarriers.map((c) => c.id),
       carrier_routes: cloneParentRoutes(),
+      carrier_routing: normalizeRoutingForUi(null, true),
     });
     setOpenModal(true);
   };
@@ -256,6 +286,7 @@ export default function AdminUsers() {
       rate_table_id: u.rate_table_id || defaultRateId,
       allowed_carriers: userCarriers,
       carrier_routes: mergedRoutes,
+      carrier_routing: normalizeRoutingForUi(u.carrier_routing, true),
     });
     setOpenModal(true);
   };
@@ -303,6 +334,7 @@ export default function AdminUsers() {
           ROUTE_DEFS.map((r) => [r.key, !!pRt[r.key] && !!cRt[r.key]])
         );
       });
+      const cleanRouting = normalizeRoutingForUi(form.carrier_routing, true);
 
       if (editingUser) {
         await api.patch(`/admin/users/${editingUser.id}`, {
@@ -317,6 +349,7 @@ export default function AdminUsers() {
           rate_table_id: chosenRt,
           allowed_carriers: cleanCarriers,
           carrier_routes: cleanRoutes,
+          carrier_routing: cleanRouting,
         });
         toast.success("Sub-cliente aggiornato!");
       } else {
@@ -334,6 +367,7 @@ export default function AdminUsers() {
           rate_table_id: chosenRt,
           allowed_carriers: cleanCarriers,
           carrier_routes: cleanRoutes,
+          carrier_routing: cleanRouting,
         });
         toast.success("Sub-cliente creato e attivo!");
       }
@@ -413,6 +447,10 @@ export default function AdminUsers() {
     if (bt === "postpaid") return <span className="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded-sm bg-amber-100 text-amber-800">Fine Mese</span>;
     return <span className="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded-sm bg-blue-100 text-blue-800">Istantaneo</span>;
   };
+
+  const clientEnabledCarrierList = availableCarriers.filter((c) =>
+    (form.allowed_carriers || []).includes(c.id)
+  );
 
   return (
     <div className="space-y-6">
@@ -683,7 +721,7 @@ export default function AdminUsers() {
                     <th className="px-4 py-3">Email & Sede</th>
                     <th className="px-4 py-3">Stato</th>
                     <th className="px-4 py-3">Modalità</th>
-                    <th className="px-4 py-3">Profilo Margini</th>
+                    <th className="px-4 py-3">Listino Assegnato</th>
                     <th className="px-4 py-3 text-right">Saldo</th>
                     <th className="px-4 py-3">Azioni</th>
                   </tr>
@@ -695,7 +733,10 @@ export default function AdminUsers() {
                     const isApproved = u.status === "approved";
                     return (
                       <tr key={u.id} className={`border-b border-slate-100 ${isSuspended ? "bg-slate-50/80 opacity-75" : ""}`}>
-                        <td className="px-4 py-3 font-semibold">{u.company_name}</td>
+                        <td className="px-4 py-3">
+                          <div className="font-semibold">{u.company_name}</div>
+                          {routingModeBadge(u.carrier_routing)}
+                        </td>
                         <td className="px-4 py-3">
                           <div>{u.email}</div>
                           {u.city && (
@@ -744,7 +785,7 @@ export default function AdminUsers() {
                         </td>
                         <td className="px-4 py-3">
                           <div className="flex items-center gap-1.5 flex-wrap">
-                            <Button size="sm" variant="outline" onClick={() => openEditModal(u)} className="rounded-sm h-8" title="Modifica Anagrafica, Sede e Corrieri">
+                            <Button size="sm" variant="outline" onClick={() => openEditModal(u)} className="rounded-sm h-8" title="Modifica Anagrafica, Sede, Corrieri e Routing">
                               <PencilSimple size={14} />
                             </Button>
                             {u.billing_type === "prepaid" && canGrantPrepaid && (
@@ -852,7 +893,7 @@ export default function AdminUsers() {
 
       {/* Dialog Crea / Modifica Sub-Cliente */}
       <Dialog open={openModal} onOpenChange={setOpenModal}>
-        <DialogContent className="max-w-2xl max-h-[90vh] overflow-y-auto rounded-sm">
+        <DialogContent className="max-w-3xl max-h-[90vh] overflow-y-auto rounded-sm">
           <DialogHeader>
             <DialogTitle style={{ fontFamily: "Chivo" }}>
               {editingUser ? `Modifica Sub-Cliente · ${editingUser.company_name}` : "Crea Nuovo Sub-Cliente"}
@@ -939,7 +980,7 @@ export default function AdminUsers() {
                 </Select>
               </div>
               <div>
-                <Label className="label-caps">Profilo Margini Assegnato</Label>
+                <Label className="label-caps">Listino Assegnato</Label>
                 {rates.length > 0 ? (
                   <Select value={(form.rate_table_id || defaultRateId) || undefined} onValueChange={(v) => setForm({ ...form, rate_table_id: v })}>
                     <SelectTrigger className="mt-1 rounded-sm h-10"><SelectValue placeholder="Seleziona listino" /></SelectTrigger>
@@ -996,9 +1037,25 @@ export default function AdminUsers() {
                 </div>
               ) : (
                 <div className="text-xs text-amber-800 bg-amber-50 border border-amber-200 p-2.5 rounded-sm">
-                  Nessun corriere attualmente abilitato sulla tua agenzia. Contatta l'amministratore della piattaforma.
+                  Nessun corriere attualmente abilitato sulla tua agenzia. Contatta l&apos;amministratore della piattaforma.
                 </div>
               )}
+            </div>
+
+            <div className="border-t border-slate-200 pt-3 space-y-2.5">
+              <div className="label-caps text-orange-600 flex items-center gap-1.5">
+                <Sparkle size={14} weight="fill" /> Autoscelta &amp; Regole di Routing Corriere
+              </div>
+              <p className="text-xs text-slate-500">
+                Configura come il preventivatore seleziona i corrieri per questo sub-cliente (tutti, solo il più economico oppure workflow per area/peso con fallback).
+              </p>
+              <CarrierRoutingEditor
+                value={form.carrier_routing}
+                onChange={(next) => setForm((f) => ({ ...f, carrier_routing: next }))}
+                availableCarriers={clientEnabledCarrierList.length > 0 ? clientEnabledCarrierList : availableCarriers}
+                allowInherit={true}
+                isSubclient={true}
+              />
             </div>
 
             <div className="flex justify-end gap-2 pt-3 border-t border-slate-200">
