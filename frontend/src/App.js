@@ -15,6 +15,7 @@ import NewShipment from "@/pages/NewShipment";
 import Shipments from "@/pages/Shipments";
 import ImportShipments from "@/pages/ImportShipments";
 import ShipmentDetail from "@/pages/ShipmentDetail";
+import StoreOrders from "@/pages/StoreOrders";
 import AddressBook from "@/pages/AddressBook";
 import MyParcels from "@/pages/MyParcels";
 import Manifests from "@/pages/Manifests";
@@ -86,6 +87,7 @@ export default function App() {
           <Route path="/dashboard" element={<Protected><ApprovedRoute><Dashboard /></ApprovedRoute></Protected>} />
           <Route path="/quote" element={<Protected><ApprovedRoute><QuickQuote /></ApprovedRoute></Protected>} />
           <Route path="/shipments/new" element={<Protected><ApprovedRoute><NewShipment /></ApprovedRoute></Protected>} />
+          <Route path="/store-orders" element={<Protected><ApprovedRoute><StoreOrders /></ApprovedRoute></Protected>} />
           <Route path="/shipments/import" element={<Protected><AdminRoute><ImportShipments /></AdminRoute></Protected>} />
           <Route path="/shipments" element={<Protected><ApprovedRoute><Shipments /></ApprovedRoute></Protected>} />
           <Route path="/shipments/:id" element={<Protected><ApprovedRoute><ShipmentDetail /></ApprovedRoute></Protected>} />
