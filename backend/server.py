@@ -29,6 +29,21 @@ import carriers.brt    # noqa: F401 - registra BRTProvider nel registry
 import carriers.poste  # noqa: F401 - registra PosteProvider nel registry
 from carriers.fedex import is_fedex_configured, get_fedex_transit_times
 
+try:
+    from pricing_engine import (
+        normalize_rate_table_doc,
+        build_rate_table_doc_fields,
+        compute_billed_weight_for_divisor,
+        compute_client_pricing,
+    )
+except ModuleNotFoundError:
+    from price_engine import (
+        normalize_rate_table_doc,
+        build_rate_table_doc_fields,
+        compute_billed_weight_for_divisor,
+        compute_client_pricing,
+    )
+
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
 
@@ -296,6 +311,9 @@ async def ensure_reseller_standard_rate_table(reseller_id: Optional[str]) -> Opt
         "reseller_id": reseller_id,
         "name": "Listino Standard",
         "is_default": True,
+        "pricing_mode": "markup",
+        "carrier_scope": "unified",
+        "volumetric_divisor": 5000,
         "carrier_markups": {cid: _normalize_rule(20.0, 20.0, 0.0) for cid in ALL_CARRIER_IDS},
         "created_at": now_iso(),
     }
@@ -538,7 +556,16 @@ class ClientTopUpInput(BaseModel):
 
 class RateTableInput(BaseModel):
     name: str
+    pricing_mode: str = "markup"
+    carrier_scope: str = "unified"
+    volumetric_divisor: int = 5000
     carrier_markups: Dict[str, Any] = {}
+    weight_bands_unified: Optional[Dict[str, Any]] = None
+    weight_bands_by_carrier: Optional[Dict[str, Dict[str, Any]]] = None
+    parcel_bands_unified: Optional[Dict[str, Any]] = None
+    parcel_bands_by_carrier: Optional[Dict[str, Dict[str, Any]]] = None
+    fuel_policy: Optional[Dict[str, Any]] = None
+    other_surcharges_policy: Optional[Dict[str, Any]] = None
     default_rule: Optional[Dict[str, Any]] = None
 
 class TopUpRequest(BaseModel):
@@ -992,26 +1019,7 @@ async def admin_users_ledger(user_id: Optional[str] = None, admin=Depends(requir
 
 
 def _normalize_rate_table_doc(doc: Dict[str, Any]) -> Dict[str, Any]:
-    raw_cm = doc.get("carrier_markups") or {}
-    norm_cm = {}
-    for cid in ALL_CARRIER_IDS:
-        if cid in raw_cm and raw_cm[cid] is not None:
-            norm_cm[cid] = _normalize_rule(raw_cm[cid], 20.0, 0.0)
-        else:
-            bands = doc.get("bands") or []
-            if bands:
-                by_z = {b.get("zone"): float(b.get("markup_percent", 20.0)) for b in bands}
-                dom = by_z.get("NAZ", 20.0)
-                eur = by_z.get("UE", dom)
-                wld = by_z.get("WORLD", eur)
-                if dom == eur == wld:
-                    norm_cm[cid] = {"mode": "flat", "flat": dom, "domestic": dom, "europe": eur, "world": wld, "surcharge_percent": 0.0}
-                else:
-                    norm_cm[cid] = {"mode": "area", "flat": dom, "domestic": dom, "europe": eur, "world": wld, "surcharge_percent": 0.0}
-            else:
-                norm_cm[cid] = _normalize_rule(20.0, 20.0, 0.0)
-    doc["carrier_markups"] = norm_cm
-    return doc
+    return normalize_rate_table_doc(doc)
 
 
 @api_router.get("/admin/rate-tables")
@@ -1025,12 +1033,11 @@ async def list_rate_tables(user=Depends(require_admin)):
 
 @api_router.post("/admin/rate-tables")
 async def create_rate_table(inp: RateTableInput, user=Depends(require_admin)):
-    clean_cm = {cid: _normalize_rule(inp.carrier_markups.get(cid, 20.0), 20.0, 0.0) for cid in ALL_CARRIER_IDS}
+    fields = build_rate_table_doc_fields(inp.model_dump())
     doc = {
         "id": new_id(),
         "reseller_id": user.get("reseller_id"),
-        "name": inp.name,
-        "carrier_markups": clean_cm,
+        **fields,
         "created_at": now_iso(),
     }
     await db.rate_tables.insert_one(doc)
@@ -1039,9 +1046,9 @@ async def create_rate_table(inp: RateTableInput, user=Depends(require_admin)):
 
 @api_router.put("/admin/rate-tables/{tid}")
 async def update_rate_table(tid: str, inp: RateTableInput, user=Depends(require_admin)):
-    clean_cm = {cid: _normalize_rule(inp.carrier_markups.get(cid, 20.0), 20.0, 0.0) for cid in ALL_CARRIER_IDS}
+    fields = build_rate_table_doc_fields(inp.model_dump())
     q = {"id": tid} if user.get("role") == "super_admin" else {"id": tid, "reseller_id": user.get("reseller_id")}
-    r = await db.rate_tables.update_one(q, {"$set": {"name": inp.name, "carrier_markups": clean_cm}})
+    r = await db.rate_tables.update_one(q, {"$set": {**fields, "updated_at": now_iso()}})
     if r.matched_count == 0:
         raise HTTPException(404, "Profilo margini non trovato")
     return {"ok": True}
@@ -1193,10 +1200,9 @@ def _compute_duty_estimate_for_option(
     }
 
 
-async def _reseller_markup_for_carrier(user: dict, carrier_id: str, zone_macro: str) -> Dict[str, float]:
+async def _get_user_rate_table(user: dict) -> Optional[Dict[str, Any]]:
     if user.get("role") in ("reseller_admin", "super_admin", "admin"):
-        return {"freight_pct": 0.0, "surcharge_pct": 0.0}
-
+        return None
     rid = user.get("reseller_id")
     rate_table_id = user.get("rate_table_id")
     table = None
@@ -1204,9 +1210,16 @@ async def _reseller_markup_for_carrier(user: dict, carrier_id: str, zone_macro: 
         table = await db.rate_tables.find_one({"id": rate_table_id}, {"_id": 0})
     if not table and rid:
         table = await ensure_reseller_standard_rate_table(rid)
+    return _normalize_rate_table_doc(table) if table else None
+
+
+async def _reseller_markup_for_carrier(user: dict, carrier_id: str, zone_macro: str) -> Dict[str, float]:
+    if user.get("role") in ("reseller_admin", "super_admin", "admin"):
+        return {"freight_pct": 0.0, "surcharge_pct": 0.0}
+
+    table = await _get_user_rate_table(user)
     if table:
-        norm = _normalize_rate_table_doc(table)
-        rule = (norm.get("carrier_markups") or {}).get(carrier_id)
+        rule = (table.get("carrier_markups") or {}).get(carrier_id)
         if rule:
             return _eval_markup_pair(rule, zone_macro, 0.0)
     return {"freight_pct": 20.0, "surcharge_pct": 0.0}
@@ -1368,11 +1381,13 @@ def _build_quote_option(
     billed_weight: float,
     zone_macro: str,
     opt: dict,
-    reseller_mk_pair: Dict[str, float],
+    reseller_mk_pair: Optional[Dict[str, float]] = None,
     missing_surcharges: Optional[List[str]] = None,
     rate_source: str = "api",
     surcharge_notes: Optional[List[Dict[str, str]]] = None,
     duty_estimate: Optional[Dict[str, Any]] = None,
+    rate_table: Optional[Dict[str, Any]] = None,
+    parcels: Optional[List[Dict[str, Any]]] = None,
 ) -> dict:
     admin_freight_pct = opt["admin_markup_percent"] if opt["owner"] == "admin" else 0.0
     admin_surch_pct = opt.get("admin_surcharge_markup_percent", 0.0) if opt["owner"] == "admin" else 0.0
@@ -1390,11 +1405,18 @@ def _build_quote_option(
     reseller_transport_cost = round(reseller_base_freight + reseller_surcharges_total, 2)
     reseller_cost = round(reseller_transport_cost + platform_fee, 2)
 
-    res_freight_pct = reseller_mk_pair.get("freight_pct", 0.0)
-    res_surch_pct = reseller_mk_pair.get("surcharge_pct", 0.0)
-    client_freight = reseller_base_freight * (1 + res_freight_pct / 100.0)
-    client_surcharges = reseller_surcharges_total * (1 + res_surch_pct / 100.0)
-    client_price = round(client_freight + client_surcharges + platform_fee, 2)
+    pricing = compute_client_pricing(
+        rate_table=rate_table,
+        carrier_id=cid,
+        zone_macro=zone_macro,
+        parcels=parcels,
+        default_billed_weight=billed_weight,
+        reseller_base_freight=reseller_base_freight,
+        reseller_surcharge_items=reseller_surcharge_items,
+        reseller_surcharges_total=reseller_surcharges_total,
+        platform_fee=platform_fee,
+        reseller_cost=reseller_cost,
+    )
 
     return {
         "option_key": f"{cid}:{service_type}{':alt' if missing_surcharges else ''}",
@@ -1416,13 +1438,16 @@ def _build_quote_option(
         "reseller_transport_cost": reseller_transport_cost,
         "platform_fee": platform_fee,
         "reseller_cost": reseller_cost,
-        "reseller_markup_percent": res_freight_pct,
-        "reseller_surcharge_markup_percent": res_surch_pct,
+        "reseller_markup_percent": pricing["reseller_markup_percent"],
+        "reseller_surcharge_markup_percent": pricing["reseller_surcharge_markup_percent"],
+        "pricing_mode": pricing["pricing_mode"],
+        "pricing_source": pricing["pricing_source"],
+        "volumetric_divisor": pricing["volumetric_divisor"],
         "cost": reseller_cost,
-        "price": client_price,
+        "price": pricing["client_price"],
         "transit_days": transit,
         "commit_hint": commit_hint,
-        "billed_weight": round(billed_weight, 2),
+        "billed_weight": pricing["client_billed_weight"],
         "zone": zone_macro,
         "contract_owner": opt["owner"],
         "duty_estimate": duty_estimate,
@@ -1474,6 +1499,14 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
     customs_needed = zone_info["is_extra_eu"] and not is_docs
     options = await _resolve_tenant_carrier_options(user, zone_info["macro"], route_key)
 
+    parcels_dicts = [p.model_dump() for p in q.parcels]
+    user_rate_table = await _get_user_rate_table(user)
+    display_billed_weight = (
+        compute_billed_weight_for_divisor(parcels_dicts, int(user_rate_table.get("volumetric_divisor", 5000)))
+        if user_rate_table and user_rate_table.get("pricing_mode") in ("weight_bands", "parcel_bands")
+        else billed_weight
+    )
+
     effective_recipient = q.recipient.model_dump()
     if q.pickup_point:
         effective_recipient["address"] = q.pickup_point.address
@@ -1509,7 +1542,6 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
         if not opt:
             continue
 
-        reseller_mk_pair = await _reseller_markup_for_carrier(user, cid, zone_info["macro"])
         provider = get_provider(cid)
 
         if provider and provider.is_configured() and (not DEMO_MODE or cid in ("gls", "brt", "poste")):
@@ -1522,7 +1554,7 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
                         account_number=opt["code"],
                         sender=q.sender.model_dump(),
                         recipient=effective_recipient,
-                        parcels=[p.model_dump() for p in q.parcels],
+                        parcels=parcels_dicts,
                         parcel_type=q.parcel_type,
                         insured_value=q.services.insurance_value if q.services.insurance else 0.0,
                         saturday_delivery=q.services.saturday_delivery,
@@ -1550,10 +1582,11 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
                                 billed_weight=billed_weight,
                                 zone_macro=zone_info["macro"],
                                 opt=opt,
-                                reseller_mk_pair=reseller_mk_pair,
                                 missing_surcharges=None,
                                 rate_source=r_src,
                                 surcharge_notes=lr.get("surcharge_notes") or _default_live_surcharge_notes(cid, q.services),
+                                rate_table=user_rate_table,
+                                parcels=parcels_dicts,
                             )
                         ))
                 except Exception as e:
@@ -1612,7 +1645,7 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
                         account_number=opt["code"],
                         sender=q.sender.model_dump(),
                         recipient=effective_recipient,
-                        parcels=[p.model_dump() for p in q.parcels],
+                        parcels=parcels_dicts,
                         parcel_type=cfg["parcel_type"],
                         customs_required=customs_needed,
                         incoterms=q.customs.incoterms,
@@ -1665,10 +1698,11 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
                             billed_weight=billed_weight,
                             zone_macro=zone_info["macro"],
                             opt=opt,
-                            reseller_mk_pair=reseller_mk_pair,
                             missing_surcharges=matched_cfg["missing"] if is_alt else None,
                             rate_source="api",
                             surcharge_notes=_default_live_surcharge_notes(cid, q.services) if not is_alt else [],
+                            rate_table=user_rate_table,
+                            parcels=parcels_dicts,
                         )
                     ))
             elif last_err:
@@ -1692,10 +1726,11 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
                     billed_weight=billed_weight,
                     zone_macro=zone_info["macro"],
                     opt=opt,
-                    reseller_mk_pair=reseller_mk_pair,
                     missing_surcharges=None,
                     rate_source="demo" if DEMO_MODE else "rate_card",
                     surcharge_notes=_default_live_surcharge_notes(cid, q.services),
+                    rate_table=user_rate_table,
+                    parcels=parcels_dicts,
                 )
             ))
 
@@ -1706,7 +1741,7 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
         "alternative_quotes": alternative_quotes,
         "missing_surcharge_labels": optional_labels,
         "warnings": warnings,
-        "billed_weight": round(billed_weight, 2),
+        "billed_weight": round(display_billed_weight, 2),
         "zone": zone_info["macro"],
         "route_key": route_key,
         "is_extra_eu": customs_needed,
@@ -2493,6 +2528,9 @@ async def create_shipment(inp: CreateShipmentInput, user=Depends(require_approve
         "customs_docs_files": customs_docs_files,
         "services": effective_quote.services.model_dump(),
         "billed_weight": chosen["billed_weight"],
+        "volumetric_divisor": chosen.get("volumetric_divisor", 5000),
+        "pricing_mode": chosen.get("pricing_mode", "markup"),
+        "pricing_source": chosen.get("pricing_source", "markup"),
         "zone": chosen["zone"],
         "carrier_cost": carrier_cost,
         "admin_markup_percent": chosen["admin_markup_percent"],
