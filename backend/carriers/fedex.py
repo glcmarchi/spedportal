@@ -437,7 +437,7 @@ async def get_fedex_transit_times(
 
 
 class FedExProvider(CarrierProvider):
-    """Connettore ufficiale FedEx REST API v1 (OAuth2, Rate, Ship, Label, Cancel, Track, Validate, Locations, Pickup)."""
+    """Connettore ufficiale FedEx REST API v1 (OAuth2, Rate, Ship, Label, Cancel, Track, POD, Validate, Locations, Pickup)."""
 
     carrier_id = "tnt"
     carrier_name = "FedEx"
@@ -949,6 +949,88 @@ class FedExProvider(CarrierProvider):
             "actual_delivery": actual_del,
             "signed_by": signed_by,
         }
+
+    async def get_pod(
+        self,
+        tracking_number: str,
+        account_number: str = "",
+        carrier_values: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Scarica il PDF ufficiale SPOD (Signature Proof of Delivery) tramite FedEx Track Document API v1."""
+        trk = (tracking_number or "").strip()
+        if not trk or not is_fedex_configured():
+            return None
+        try:
+            token = await get_fedex_token()
+        except Exception:
+            return None
+
+        acct_digits = re.sub(r"\D", "", str(account_number or ""))
+        spec_attempts: List[Dict[str, Any]] = []
+        if len(acct_digits) >= 8:
+            spec_attempts.append({
+                "trackingNumberInfo": {"trackingNumber": trk},
+                "accountNumber": acct_digits,
+            })
+        spec_attempts.append({
+            "trackingNumberInfo": {"trackingNumber": trk},
+        })
+
+        url = f"{FEDEX_BASE_URL}/track/v1/trackingdocuments"
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            for spec in spec_attempts:
+                payload = {
+                    "trackDocumentDetail": {
+                        "documentType": "SIGNATURE_PROOF_OF_DELIVERY",
+                        "documentFormat": "PDF",
+                    },
+                    "trackDocumentSpecification": [spec],
+                }
+                try:
+                    resp = await client.post(
+                        url,
+                        json=payload,
+                        headers={
+                            "Authorization": f"Bearer {token}",
+                            "Content-Type": "application/json",
+                            "X-locale": "it_IT",
+                        },
+                    )
+                    if resp.status_code != 200:
+                        logger.info(
+                            "FedEx SPOD attempt (with_acct=%s) HTTP %s: %s",
+                            bool(spec.get("accountNumber")),
+                            resp.status_code,
+                            resp.text[:200],
+                        )
+                        continue
+                    data = resp.json()
+                    out = data.get("output") or {}
+                    docs = out.get("documents") or []
+                    for doc in docs:
+                        if isinstance(doc, str) and doc.strip():
+                            return {
+                                "official": True,
+                                "pdf_base64": doc.strip(),
+                                "source": "fedex_api",
+                            }
+                        if isinstance(doc, dict):
+                            b64 = (
+                                doc.get("encodedDocument")
+                                or doc.get("content")
+                                or doc.get("document")
+                                or ""
+                            ).strip()
+                            if b64:
+                                return {
+                                    "official": True,
+                                    "pdf_base64": b64,
+                                    "source": "fedex_api",
+                                }
+                except Exception as e:
+                    logger.warning("FedEx SPOD exception (%s): %s", trk, e)
+
+        return None
 
     async def validate_address(self, address: Dict[str, Any]) -> Dict[str, Any]:
         if not is_fedex_configured():
