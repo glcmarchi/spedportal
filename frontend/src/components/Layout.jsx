@@ -10,7 +10,7 @@ import { toast } from "sonner";
 import {
   Package, Truck, AddressBook, Cube, ClipboardText, Receipt,
   Lifebuoy, Users, CurrencyEur, Megaphone, SignOut, List, X, House, Key, Lightning, LockKey, Sliders,
-  UploadSimple, Crown, Globe, Warning,
+  UploadSimple, Crown, Globe, Warning, Storefront,
 } from "@phosphor-icons/react";
 
 const NavItem = ({ to, icon: Icon, label, end, onClick }) => (
@@ -66,6 +66,7 @@ export default function Layout({ children }) {
   const pkgs = user?.packages || { ship_core: true };
 
   const hasShipCore = isSuper || (pkgs.ship_core !== false && f.shipment_creation !== false);
+  const hasEcommerceSync = isSuper || (hasShipCore && (!!pkgs.ecommerce_sync || !!f.ecommerce_sync));
   const hasTrackAlert = isSuper || !!pkgs.track_alert || !!f.tracking_control;
   const hasImportAccess = isSuper || ((isReseller || user?.role === "admin") && (pkgs.track_alert || pkgs.audit_invoices || f.tracking_control || f.invoice_reconciliation));
   const hasCustomsTools = isSuper || !!pkgs.customs_tools || !!f.customs_tools;
@@ -89,6 +90,7 @@ export default function Layout({ children }) {
     { to: "/dashboard", icon: House, label: "Dashboard", ok: true },
     { to: "/shipments/new", icon: Package, label: "Nuova Spedizione", ok: hasShipCore },
     { to: "/quote", icon: Lightning, label: "Preventivo Rapido", ok: hasShipCore },
+    { to: "/store-orders", icon: Storefront, label: "Ordini Store", ok: hasEcommerceSync },
     { to: "/shipments", icon: Truck, label: "Spedizioni", end: true, ok: hasShipCore || hasImportAccess },
     { to: "/control-tower", icon: Warning, label: "Control Tower", ok: hasTrackAlert },
     { to: "/shipments/import", icon: UploadSimple, label: "Importa Spedizioni", ok: hasImportAccess },
@@ -103,7 +105,7 @@ export default function Layout({ children }) {
   const adminNav = [
     { to: "/admin/subscription", icon: Crown, label: "Il Mio Abbonamento", ok: isReseller },
     { to: "/admin/users", icon: Users, label: "Sub-Clienti & Contabilità", ok: show("sub_clients") },
-    { to: "/admin/rates", icon: CurrencyEur, label: "Margini Clienti", ok: show("rate_tables") },
+    { to: "/admin/rates", icon: CurrencyEur, label: "Listini Clienti", ok: show("rate_tables") },
     { to: "/admin/carriers", icon: Key, label: "I Miei Corrieri", ok: hasShipCore && (isReseller || !!user?.can_manage_own_carriers) },
     { to: "/admin/preferences", icon: Sliders, label: "Le Mie Preferenze", ok: isReseller },
     { to: "/admin/broadcasts", icon: Megaphone, label: "Comunicazioni", ok: show("broadcasts") },
