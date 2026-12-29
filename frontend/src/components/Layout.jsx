@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { NavLink, useNavigate } from "react-router-dom";
+import { NavLink, useNavigate, useLocation } from "react-router-dom";
 import { useAuth } from "@/lib/auth";
 import { api } from "@/lib/api";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -10,30 +10,48 @@ import { toast } from "sonner";
 import {
   Package, Truck, AddressBook, Cube, ClipboardText, Receipt,
   Lifebuoy, Users, CurrencyEur, Megaphone, SignOut, List, X, House, Key, Lightning, LockKey, Sliders,
-  UploadSimple, Crown, Globe, Warning, Storefront,
+  UploadSimple, Crown, Globe, Warning, Storefront, FileText,
 } from "@phosphor-icons/react";
 
-const NavItem = ({ to, icon: Icon, label, end, onClick }) => (
+const NavItem = ({ to, icon: Icon, label, end, badge, onClick }) => (
   <NavLink
     to={to}
     end={end}
     onClick={onClick}
     className={({ isActive }) =>
-      `flex items-center gap-3 px-4 py-2.5 text-sm font-medium rounded-sm transition-colors ${
+      `flex items-center justify-between gap-2 px-4 py-2.5 text-sm font-medium rounded-sm transition-colors ${
         isActive
           ? "bg-orange-600 text-white"
           : "text-slate-300 hover:bg-slate-800 hover:text-white"
       }`
     }
   >
-    <Icon size={18} weight="fill" />
-    <span>{label}</span>
+    {({ isActive }) => (
+      <>
+        <span className="flex items-center gap-3 min-w-0">
+          <Icon size={18} weight="fill" className="shrink-0" />
+          <span className="truncate">{label}</span>
+        </span>
+        {Number(badge) > 0 && (
+          <span
+            className={`px-1.5 py-0.5 text-[10px] font-black font-mono rounded-sm leading-none shrink-0 ${
+              isActive
+                ? "bg-white text-orange-700"
+                : "bg-orange-600 text-white"
+            }`}
+          >
+            {badge}
+          </span>
+        )}
+      </>
+    )}
   </NavLink>
 );
 
 export default function Layout({ children }) {
   const { user, logout } = useAuth();
   const nav = useNavigate();
+  const location = useLocation();
   const [open, setOpen] = useState(false);
 
   const [pwOpen, setPwOpen] = useState(false);
@@ -41,6 +59,9 @@ export default function Layout({ children }) {
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [savingPw, setSavingPw] = useState(false);
+
+  // Contatore live Quotazioni (RFQ)
+  const [rfqBadge, setRfqBadge] = useState(0);
 
   // Ticker Avvisi Operativi Corrieri
   const [carrierAlerts, setCarrierAlerts] = useState([]);
@@ -66,18 +87,36 @@ export default function Layout({ children }) {
   const pkgs = user?.packages || { ship_core: true };
 
   const hasShipCore = isSuper || (pkgs.ship_core !== false && f.shipment_creation !== false);
+  const hasAgencyB2B = isSuper || !!pkgs.agency_b2b || !!f.sub_clients;
   const hasEcommerceSync = isSuper || (hasShipCore && (!!pkgs.ecommerce_sync || !!f.ecommerce_sync));
   const hasTrackAlert = isSuper || !!pkgs.track_alert || !!f.tracking_control;
   const hasImportAccess = isSuper || ((isReseller || user?.role === "admin") && (pkgs.track_alert || pkgs.audit_invoices || f.tracking_control || f.invoice_reconciliation));
   const hasCustomsTools = isSuper || !!pkgs.customs_tools || !!f.customs_tools;
   const show = (k) => isSuper || f[k] !== false;
 
+  const showRfqInUserNav = !isReseller && !isSuper && hasShipCore;
+  const showRfqInAdminNav = isSuper || (isReseller && hasShipCore && hasAgencyB2B);
+  const canUseRfq = showRfqInUserNav || showRfqInAdminNav;
+
   useEffect(() => {
-    if (!user || (!hasCustomsTools && !hasShipCore)) return;
+    if (!user || !hasCustomsTools) {
+      setCarrierAlerts([]);
+      return;
+    }
     api.get("/customs-tools/alerts")
       .then((r) => setCarrierAlerts(Array.isArray(r.data) ? r.data : []))
       .catch(() => {});
-  }, [user, hasCustomsTools, hasShipCore]);
+  }, [user, hasCustomsTools]);
+
+  useEffect(() => {
+    if (!user || !canUseRfq) {
+      setRfqBadge(0);
+      return;
+    }
+    api.get("/rfq/badge")
+      .then((r) => setRfqBadge(Number(r.data?.count || 0)))
+      .catch(() => {});
+  }, [user, canUseRfq, location.pathname]);
 
   const toggleTicker = (next) => {
     setTickerOpen(next);
@@ -90,6 +129,7 @@ export default function Layout({ children }) {
     { to: "/dashboard", icon: House, label: "Dashboard", ok: true },
     { to: "/shipments/new", icon: Package, label: "Nuova Spedizione", ok: hasShipCore },
     { to: "/quote", icon: Lightning, label: "Preventivo Rapido", ok: hasShipCore },
+    { to: "/quotes-requests", icon: FileText, label: "Quotazioni", badge: rfqBadge, ok: showRfqInUserNav },
     { to: "/store-orders", icon: Storefront, label: "Ordini Store", ok: hasEcommerceSync },
     { to: "/shipments", icon: Truck, label: "Spedizioni", end: true, ok: hasShipCore || hasImportAccess },
     { to: "/control-tower", icon: Warning, label: "Control Tower", ok: hasTrackAlert },
@@ -105,6 +145,7 @@ export default function Layout({ children }) {
   const adminNav = [
     { to: "/admin/subscription", icon: Crown, label: "Il Mio Abbonamento", ok: isReseller },
     { to: "/admin/users", icon: Users, label: "Sub-Clienti & Contabilità", ok: show("sub_clients") },
+    { to: "/quotes-requests", icon: FileText, label: "Quotazioni Clienti", badge: rfqBadge, ok: showRfqInAdminNav },
     { to: "/admin/rates", icon: CurrencyEur, label: "Listini Clienti", ok: show("rate_tables") },
     { to: "/admin/carriers", icon: Key, label: "I Miei Corrieri", ok: hasShipCore && (isReseller || !!user?.can_manage_own_carriers) },
     { to: "/admin/preferences", icon: Sliders, label: "Le Mie Preferenze", ok: isReseller },
