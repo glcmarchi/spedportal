@@ -24,11 +24,16 @@ export default function ResellerPreferences() {
   const [availableCarriers, setAvailableCarriers] = useState(FALLBACK_CARRIERS);
 
   const isSuper = user?.role === "super_admin";
-  const hasCustomsTools = isSuper || !!user?.packages?.customs_tools || !!user?.features?.customs_tools;
-  const hasAgencyB2B = isSuper || !!user?.packages?.agency_b2b || !!user?.features?.sub_clients;
+  const pkgs = user?.packages || { ship_core: true };
+  const feats = user?.features || {};
+
+  const hasShipCore = isSuper || (pkgs.ship_core !== false && feats.shipment_creation !== false);
+  const hasCustomsTools = isSuper || !!pkgs.customs_tools || !!feats.customs_tools;
+  const hasAgencyB2B = isSuper || !!pkgs.agency_b2b || !!feats.sub_clients;
 
   const [form, setForm] = useState({
     company_name: "",
+    notification_email: "",
     vat_number: "",
     phone: "",
     address: "",
@@ -49,6 +54,7 @@ export default function ResellerPreferences() {
     setForm((prev) => ({
       ...prev,
       company_name: ag.company_name || user.reseller_name || user.company_name || "",
+      notification_email: prev.notification_email || user.email || "",
       phone: ag.phone || user.phone || "",
       address: ag.address || "",
       postal_code: ag.postal_code || "",
@@ -67,6 +73,7 @@ export default function ResellerPreferences() {
         const d = r.data || {};
         setForm({
           company_name: d.company_name || "",
+          notification_email: d.notification_email || d.admin_email || "",
           vat_number: d.vat_number || "",
           phone: d.phone || "",
           address: d.address || "",
@@ -83,19 +90,21 @@ export default function ResellerPreferences() {
       })
       .catch(() => {});
 
-    api.get("/reseller/carriers")
-      .then((r) => {
-        const catalog = r.data?.catalog || [];
-        const policies = r.data?.policies || {};
-        const enabled = catalog
-          .filter((c) => (policies[c.id] || "admin_only") !== "disabled")
-          .map((c) => ({ id: c.id, name: c.name }));
-        if (enabled.length > 0) {
-          setAvailableCarriers(enabled);
-        }
-      })
-      .catch(() => {});
-  }, [user]);
+    if (hasShipCore) {
+      api.get("/reseller/carriers")
+        .then((r) => {
+          const catalog = r.data?.catalog || [];
+          const policies = r.data?.policies || {};
+          const enabled = catalog
+            .filter((c) => (policies[c.id] || "admin_only") !== "disabled")
+            .map((c) => ({ id: c.id, name: c.name }));
+          if (enabled.length > 0) {
+            setAvailableCarriers(enabled);
+          }
+        })
+        .catch(() => {});
+    }
+  }, [user, hasShipCore]);
 
   const setField = (k) => (e) => setForm((prev) => ({ ...prev, [k]: e.target.value }));
 
@@ -127,6 +136,14 @@ export default function ResellerPreferences() {
     }
   };
 
+  const pageSubtitle = [
+    hasShipCore && "autoscelta corrieri e automazioni ritiri",
+    hasCustomsTools && "firma documenti doganali",
+    "anagrafica, email notifiche e sede agenzia",
+  ]
+    .filter(Boolean)
+    .join(", ");
+
   return (
     <div className="space-y-6">
       <div>
@@ -137,94 +154,98 @@ export default function ResellerPreferences() {
           Le Mie Preferenze
         </h1>
         <p className="text-sm text-slate-500 mt-1">
-          Personalizza le regole operative della tua agenzia: autoscelta corrieri, automazioni ritiri, firma documenti doganali e indirizzo sede predefinito.
+          Personalizza le impostazioni della tua agenzia: {pageSubtitle}.
         </p>
       </div>
 
       <form onSubmit={handleSave} className="space-y-6">
-        {/* Preferenza 1: Autoscelta & Workflow Corriere */}
-        <div className="bg-white border-2 border-slate-200 rounded-sm p-6 space-y-5">
-          <div className="flex items-center gap-2.5 border-b border-slate-100 pb-3">
-            <Sparkle size={22} weight="fill" className="text-orange-600 shrink-0" />
-            <div>
-              <h2 className="text-lg font-bold text-slate-900" style={{ fontFamily: "Chivo" }}>
-                Autoscelta &amp; Regole di Routing Corriere
-              </h2>
-              <p className="text-xs text-slate-500">
-                Decidi quali corrieri mostrare nel preventivatore per le tue spedizioni
-                {hasAgencyB2B ? " (e come regola predefinita per i sub-clienti impostati su 'Eredita da Agenzia')" : ""}.
-              </p>
+        {/* Preferenza 1: Autoscelta & Workflow Corriere (solo se Ship Core attivo) */}
+        {hasShipCore && (
+          <div className="bg-white border-2 border-slate-200 rounded-sm p-6 space-y-5">
+            <div className="flex items-center gap-2.5 border-b border-slate-100 pb-3">
+              <Sparkle size={22} weight="fill" className="text-orange-600 shrink-0" />
+              <div>
+                <h2 className="text-lg font-bold text-slate-900" style={{ fontFamily: "Chivo" }}>
+                  Autoscelta &amp; Regole di Routing Corriere
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Decidi quali corrieri mostrare nel preventivatore per le tue spedizioni
+                  {hasAgencyB2B ? " (e come regola predefinita per i sub-clienti impostati su 'Eredita da Agenzia')" : ""}.
+                </p>
+              </div>
             </div>
+
+            <CarrierRoutingEditor
+              value={form.carrier_routing}
+              onChange={(next) => setForm((prev) => ({ ...prev, carrier_routing: next }))}
+              availableCarriers={availableCarriers}
+              allowInherit={false}
+              isSubclient={false}
+            />
           </div>
+        )}
 
-          <CarrierRoutingEditor
-            value={form.carrier_routing}
-            onChange={(next) => setForm((prev) => ({ ...prev, carrier_routing: next }))}
-            availableCarriers={availableCarriers}
-            allowInherit={false}
-            isSubclient={false}
-          />
-        </div>
-
-        {/* Preferenza 2: Automazione Ritiri Corriere */}
-        <div className="bg-white border-2 border-slate-200 rounded-sm p-6 space-y-5">
-          <div className="flex items-center gap-2.5 border-b border-slate-100 pb-3">
-            <Truck size={22} weight="fill" className="text-orange-600 shrink-0" />
-            <div>
-              <h2 className="text-lg font-bold text-slate-900" style={{ fontFamily: "Chivo" }}>
-                Prenotazione Ritiro Corriere (Pickup) in Preventivo
-              </h2>
-              <p className="text-xs text-slate-500">
-                Stabilisci se pre-selezionare automaticamente la richiesta di ritiro già nel preventivatore per includerne l&apos;eventuale costo e prenotarlo alla creazione dell&apos;etichetta.
-              </p>
+        {/* Preferenza 2: Automazione Ritiri Corriere (solo se Ship Core attivo) */}
+        {hasShipCore && (
+          <div className="bg-white border-2 border-slate-200 rounded-sm p-6 space-y-5">
+            <div className="flex items-center gap-2.5 border-b border-slate-100 pb-3">
+              <Truck size={22} weight="fill" className="text-orange-600 shrink-0" />
+              <div>
+                <h2 className="text-lg font-bold text-slate-900" style={{ fontFamily: "Chivo" }}>
+                  Prenotazione Ritiro Corriere (Pickup) in Preventivo
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Stabilisci se pre-selezionare automaticamente la richiesta di ritiro già nel preventivatore per includerne l&apos;eventuale costo e prenotarlo alla creazione dell&apos;etichetta.
+                </p>
+              </div>
             </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-12 gap-4">
+              <div className="md:col-span-6">
+                <Label className="label-caps">Regola Ritiro Automatico</Label>
+                <Select
+                  value={form.auto_pickup_mode}
+                  onValueChange={(v) => setForm((p) => ({ ...p, auto_pickup_mode: v }))}
+                >
+                  <SelectTrigger className="mt-1.5 rounded-sm h-10 bg-white">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="manual">Manuale (prenota solo dopo aver creato l&apos;etichetta)</SelectItem>
+                    <SelectItem value="external_sender">Solo triangolazioni / mittente diverso dalla sede agenzia</SelectItem>
+                    <SelectItem value="always">Automatico per tutte le spedizioni</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+
+              <div className="md:col-span-3">
+                <Label className="label-caps">Fascia Ritiro Dalle</Label>
+                <Input
+                  type="time"
+                  value={form.default_pickup_ready}
+                  onChange={setField("default_pickup_ready")}
+                  className="mt-1.5 rounded-sm h-10"
+                />
+              </div>
+
+              <div className="md:col-span-3">
+                <Label className="label-caps">Fascia Ritiro Alle</Label>
+                <Input
+                  type="time"
+                  value={form.default_pickup_close}
+                  onChange={setField("default_pickup_close")}
+                  className="mt-1.5 rounded-sm h-10"
+                />
+              </div>
+            </div>
+
+            {form.auto_pickup_mode === "external_sender" && (
+              <div className="bg-amber-50 border border-amber-200 rounded-sm p-3 text-xs text-amber-950">
+                <b>Come funziona:</b> quando il mittente della spedizione coincide con l&apos;indirizzo della tua sede agenzia impostato qui sotto, il ritiro resta disattivato (ideale se hai già il passaggio giornaliero fisso del corriere); quando invece il mittente è diverso (ritiro presso cliente o fornitore), il ritiro viene attivato automaticamente nel preventivo.
+              </div>
+            )}
           </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-12 gap-4">
-            <div className="md:col-span-6">
-              <Label className="label-caps">Regola Ritiro Automatico</Label>
-              <Select
-                value={form.auto_pickup_mode}
-                onValueChange={(v) => setForm((p) => ({ ...p, auto_pickup_mode: v }))}
-              >
-                <SelectTrigger className="mt-1.5 rounded-sm h-10 bg-white">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="manual">Manuale (prenota solo dopo aver creato l&apos;etichetta)</SelectItem>
-                  <SelectItem value="external_sender">Solo triangolazioni / mittente diverso dalla sede agenzia</SelectItem>
-                  <SelectItem value="always">Automatico per tutte le spedizioni</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-
-            <div className="md:col-span-3">
-              <Label className="label-caps">Fascia Ritiro Dalle</Label>
-              <Input
-                type="time"
-                value={form.default_pickup_ready}
-                onChange={setField("default_pickup_ready")}
-                className="mt-1.5 rounded-sm h-10"
-              />
-            </div>
-
-            <div className="md:col-span-3">
-              <Label className="label-caps">Fascia Ritiro Alle</Label>
-              <Input
-                type="time"
-                value={form.default_pickup_close}
-                onChange={setField("default_pickup_close")}
-                className="mt-1.5 rounded-sm h-10"
-              />
-            </div>
-          </div>
-
-          {form.auto_pickup_mode === "external_sender" && (
-            <div className="bg-amber-50 border border-amber-200 rounded-sm p-3 text-xs text-amber-950">
-              <b>Come funziona:</b> quando il mittente della spedizione coincide con l&apos;indirizzo della tua sede agenzia impostato qui sotto, il ritiro resta disattivato (ideale se hai già il passaggio giornaliero fisso del corriere); quando invece il mittente è diverso (ritiro presso cliente o fornitore), il ritiro viene attivato automaticamente nel preventivo.
-            </div>
-          )}
-        </div>
+        )}
 
         {/* Preferenza 3: Timbro & Firma per Documenti Doganali (Trade & Dogana) */}
         {hasCustomsTools && (
@@ -269,16 +290,18 @@ export default function ResellerPreferences() {
           </div>
         )}
 
-        {/* Preferenza 4: Dati Sede Agenzia */}
+        {/* Preferenza 4: Dati & Sede Agenzia */}
         <div className="bg-white border border-slate-200 rounded-sm p-6 space-y-5">
           <div className="flex items-center gap-2.5 border-b border-slate-100 pb-3">
             <Buildings size={22} weight="fill" className="text-orange-600 shrink-0" />
             <div>
               <h2 className="text-lg font-bold text-slate-900" style={{ fontFamily: "Chivo" }}>
-                Indirizzo Sede Agenzia (Mittente Predefinito)
+                {hasShipCore ? "Indirizzo Sede Agenzia (Mittente Predefinito)" : "Anagrafica & Sede Agenzia"}
               </h2>
               <p className="text-xs text-slate-500">
-                Utilizzato come indirizzo mittente predefinito nelle tue spedizioni e come indirizzo di riferimento per la regola ritiri.
+                {hasShipCore
+                  ? "Utilizzato come indirizzo mittente predefinito nelle tue spedizioni, per la regola ritiri e per ricevere gli avvisi operativi."
+                  : "Dati anagrafici della tua agenzia e indirizzo email utilizzato per ricevere notifiche e avvisi operativi."}
               </p>
             </div>
           </div>
@@ -289,6 +312,16 @@ export default function ResellerPreferences() {
               <Input value={form.company_name} onChange={setField("company_name")} className="mt-1.5 rounded-sm h-10" required />
             </div>
             <div>
+              <Label className="label-caps">Email Ricezione Notifiche &amp; Alert</Label>
+              <Input
+                type="email"
+                value={form.notification_email}
+                onChange={setField("notification_email")}
+                placeholder="notifiche@tuaagenzia.it"
+                className="mt-1.5 rounded-sm h-10"
+              />
+            </div>
+            <div>
               <Label className="label-caps">Partita IVA</Label>
               <Input value={form.vat_number} onChange={setField("vat_number")} className="mt-1.5 rounded-sm h-10" />
             </div>
@@ -296,16 +329,16 @@ export default function ResellerPreferences() {
               <Label className="label-caps">Telefono Sede</Label>
               <Input value={form.phone} onChange={setField("phone")} className="mt-1.5 rounded-sm h-10" />
             </div>
-            <div>
-              <Label className="label-caps">Indirizzo Sede (Via e Civico)*</Label>
+            <div className="sm:col-span-2">
+              <Label className="label-caps">Indirizzo Sede (Via e Civico){hasShipCore ? "*" : ""}</Label>
               <Input value={form.address} onChange={setField("address")} placeholder="es. Via Dante 10" className="mt-1.5 rounded-sm h-10" />
             </div>
             <div>
-              <Label className="label-caps">CAP*</Label>
+              <Label className="label-caps">CAP{hasShipCore ? "*" : ""}</Label>
               <Input value={form.postal_code} onChange={setField("postal_code")} placeholder="20121" className="mt-1.5 rounded-sm h-10" />
             </div>
             <div>
-              <Label className="label-caps">Città*</Label>
+              <Label className="label-caps">Città{hasShipCore ? "*" : ""}</Label>
               <Input value={form.city} onChange={setField("city")} placeholder="Milano" className="mt-1.5 rounded-sm h-10" />
             </div>
             <div>
