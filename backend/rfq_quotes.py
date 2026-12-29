@@ -83,12 +83,51 @@ def _sanitize_rfq_for_role(doc: Dict[str, Any], role: str) -> Dict[str, Any]:
     out.pop("_id", None)
     out.pop("customs_docs_files", None)
     if role == "user":
+        out.pop("block_reason", None)
         offer = out.get("offer")
         if isinstance(offer, dict):
             offer_clean = dict(offer)
             offer_clean.pop("estimated_agency_cost", None)
             out["offer"] = offer_clean
     return out
+
+
+async def _compute_agency_block_reason(
+    user: dict,
+    zone_macro: str,
+    billed_w: float,
+) -> str:
+    from routing_engine import (
+        resolve_effective_routing,
+        zone_macro_to_area,
+        _match_workflow_rule,
+        AREA_LABELS,
+        CARRIER_LABELS,
+    )
+
+    rid = user.get("reseller_id")
+    res_doc = await db.resellers.find_one({"id": rid}, {"_id": 0, "carrier_routing": 1}) if rid else None
+    cfg = resolve_effective_routing(user, res_doc)
+    area = zone_macro_to_area(zone_macro)
+    area_lbl = AREA_LABELS.get(area, area)
+
+    if cfg.get("mode") == "workflow":
+        matched = _match_workflow_rule(cfg.get("rules") or [], area, float(billed_w or 0.0))
+        if matched:
+            cid = matched.get("carrier_id", "")
+            cname = CARRIER_LABELS.get(cid, cid.upper())
+            fb_mode = cfg.get("fallback_mode", "show_all")
+            if fb_mode == "fallback_carrier":
+                fb_cid = matched.get("fallback_carrier_id") or cfg.get("fallback_carrier_id") or ""
+                fb_name = CARRIER_LABELS.get(fb_cid, fb_cid.upper()) if fb_cid else ""
+                return (
+                    f"Corriere da regola ({cname}) non disponibile per {area_lbl} ({billed_w:g} kg)"
+                    + (f" e neppure il corriere di riserva ({fb_name})." if fb_name else " e nessun corriere di riserva disponibile.")
+                )
+            return f"Corriere da regola ({cname}) non disponibile per {area_lbl} ({billed_w:g} kg) — blocco RFQ attivo."
+        return f"Nessuna regola automatica configurata per {area_lbl} ({billed_w:g} kg) — blocco RFQ attivo."
+
+    return f"Nessuna tariffa automatica disponibile per {area_lbl} ({billed_w:g} kg)."
 
 
 def _is_offer_expired(rfq: Dict[str, Any]) -> bool:
@@ -122,7 +161,7 @@ def _tpl_rfq_new_for_agency(rfq: Dict[str, Any], url: str) -> str:
         <div style="background:#f8fafc;border:1px solid #e2e8f0;padding:12px 14px;border-radius:4px;margin:14px 0;font-size:13px">
           <div><b>Tratta:</b> {escape(snd.get('city', ''))} ({escape(snd.get('country', 'IT'))}) → {escape(rec.get('city', ''))} ({escape(rec.get('country', 'IT'))})</div>
           <div><b>Colli / Peso tassato:</b> {len(parcels)} collo/i · {rfq.get('billed_weight', 0)} kg (Zona: {escape(rfq.get('zone', ''))})</div>
-          <div><b>Motivo richiesta:</b> {escape(rfq.get('block_reason') or 'Richiesta quotazione dedicata')}</div>
+          <div><b>Dettaglio routing (uso interno):</b> {escape(rfq.get('block_reason') or 'Richiesta quotazione dedicata')}</div>
         </div>
         {notes_html}
         <div style="margin:20px 0">
@@ -200,6 +239,9 @@ async def create_rfq_request(inp: CreateRfqInput, user=Depends(require_approved)
     total_w = sum(float(p.weight or 0) for p in qr.parcels)
     vol_w = sum((float(p.length or 0) * float(p.width or 0) * float(p.height or 0)) / 5000.0 for p in qr.parcels)
     billed_w = round(float(inp.billed_weight or max(total_w, vol_w)), 2)
+    zone_macro = (inp.zone or zone_info["macro"]).upper()
+
+    agency_block_reason = await _compute_agency_block_reason(user, zone_macro, billed_w)
 
     customs_docs_files: Dict[str, Any] = {}
     if qr.customs.proforma_base64:
@@ -240,9 +282,9 @@ async def create_rfq_request(inp: CreateRfqInput, user=Depends(require_approved)
         "quote_payload": clean_quote_dict,
         "customs_docs_files": customs_docs_files,
         "billed_weight": billed_w,
-        "zone": (inp.zone or zone_info["macro"]).upper(),
+        "zone": zone_macro,
         "is_extra_eu": bool(zone_info["is_extra_eu"] and qr.shipment_category != "documents"),
-        "block_reason": (inp.block_reason or "").strip(),
+        "block_reason": agency_block_reason,
         "client_notes": (inp.client_notes or "").strip(),
         "offer": None,
         "shipment_id": None,
