@@ -59,6 +59,13 @@ async def _ensure_ecommerce_enabled(user: dict):
             403,
             "Il pacchetto 'E-commerce & Marketplace (Ordini Store)' non è attivo su questo account (richiede anche Ship Core).",
         )
+    if user.get("role") == "user":
+        cmods = user.get("client_modules") or {}
+        if not bool(cmods.get("ecommerce_sync", False)):
+            raise HTTPException(
+                403,
+                "Il modulo 'Ordini Store (E-commerce)' non è abilitato per questo sub-cliente. Richiedi l'attivazione alla tua agenzia.",
+            )
 
 
 def _owner_filter(user: dict, extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
