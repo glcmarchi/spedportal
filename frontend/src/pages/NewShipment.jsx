@@ -922,9 +922,6 @@ export default function NewShipment() {
     try {
       const r = await api.post("/rfq", {
         quote: buildBody(),
-        block_reason:
-          quotes?.routing_meta?.block_reason ||
-          "Nessuna tariffa automatica disponibile per questa tratta / colli",
         client_notes: rfqNotes.trim(),
         billed_weight: quotes?.billed_weight || null,
         zone: quotes?.zone || "",
@@ -2109,7 +2106,7 @@ export default function NewShipment() {
               )}
             </div>
 
-            {quotes.routing_meta?.summary && !showRfqPanel && !submittedRfq && (
+            {isResellerOrAdmin && quotes.routing_meta?.summary && !showRfqPanel && !submittedRfq && (
               <div className="bg-orange-50/70 border border-orange-200 text-orange-950 rounded-sm px-3.5 py-2.5 text-xs flex items-center gap-2">
                 <Sparkle size={15} weight="fill" className="text-orange-600 shrink-0" />
                 <span>{quotes.routing_meta.summary}</span>
@@ -2157,21 +2154,21 @@ export default function NewShipment() {
                 </div>
               </div>
             ) : showRfqPanel ? (
-              <div className="bg-rose-50/80 border-2 border-rose-300 rounded-sm p-6 space-y-4">
+              <div className="bg-orange-50/60 border-2 border-orange-200 rounded-sm p-6 space-y-4">
                 <div className="flex flex-col items-center text-center space-y-2 max-w-xl mx-auto">
-                  <div className="w-12 h-12 rounded-sm bg-rose-100 flex items-center justify-center">
-                    <ShieldWarning size={26} weight="fill" className="text-rose-700" />
+                  <div className="w-12 h-12 rounded-sm bg-orange-100 flex items-center justify-center">
+                    <Sparkle size={26} weight="fill" className="text-orange-600" />
                   </div>
-                  <div className="text-lg font-black text-rose-950" style={{ fontFamily: "Chivo" }}>
-                    Quotazione dedicata richiesta
+                  <div className="text-lg font-black text-slate-900" style={{ fontFamily: "Chivo" }}>
+                    Richiedi una Quotazione Dedicata
                   </div>
-                  <p className="text-xs text-rose-900 leading-relaxed">
+                  <p className="text-xs text-slate-700 leading-relaxed">
                     {quotes.routing_meta?.block_reason ||
-                      "Nessun servizio automatico disponibile per il peso, le dimensioni o la tratta selezionati. Invia subito i dati già compilati alla tua agenzia per ricevere un'offerta dedicata."}
+                      "Per questa spedizione possiamo prepararti un'offerta personalizzata. Invia subito la richiesta con i dati già compilati: la tua agenzia ti risponderà al più presto con la migliore soluzione disponibile."}
                   </p>
                 </div>
 
-                <div className="max-w-xl mx-auto bg-white border border-rose-200 rounded-sm p-4 space-y-2 text-left">
+                <div className="max-w-xl mx-auto bg-white border border-orange-200 rounded-sm p-4 space-y-2 text-left">
                   <Label className="label-caps text-slate-700">
                     Note aggiuntive per l&apos;agenzia (opzionale)
                   </Label>
