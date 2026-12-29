@@ -75,10 +75,16 @@ def normalize_routing_rule(raw: Any) -> Optional[Dict[str, Any]]:
     }
 
 
-def normalize_carrier_routing(raw: Any, *, allow_inherit: bool = False) -> Dict[str, Any]:
+def normalize_carrier_routing(
+    raw: Any,
+    *,
+    allow_inherit: bool = False,
+    allow_block_rfq: Optional[bool] = None,
+) -> Dict[str, Any]:
     if not isinstance(raw, dict):
         return default_carrier_routing(allow_inherit=allow_inherit)
 
+    can_block = allow_inherit if allow_block_rfq is None else bool(allow_block_rfq)
     valid_modes = ("inherit", "all", "cheapest", "workflow") if allow_inherit else ("all", "cheapest", "workflow")
     mode = str(raw.get("mode") or ("inherit" if allow_inherit else "all")).strip().lower()
     if mode not in valid_modes:
@@ -89,7 +95,7 @@ def normalize_carrier_routing(raw: Any, *, allow_inherit: bool = False) -> Dict[
         opt_by = "price"
 
     fb_mode = str(raw.get("fallback_mode") or "show_all").strip().lower()
-    if fb_mode not in VALID_FALLBACK_MODES:
+    if fb_mode not in VALID_FALLBACK_MODES or (fb_mode == "block_rfq" and not can_block):
         fb_mode = "show_all"
 
     fb_cid = str(raw.get("fallback_carrier_id") or "").strip().lower()
@@ -122,6 +128,7 @@ def resolve_effective_routing(
     reseller_cfg = normalize_carrier_routing(
         (reseller_doc or {}).get("carrier_routing"),
         allow_inherit=False,
+        allow_block_rfq=False,
     )
     if role in ("reseller_admin", "admin"):
         return reseller_cfg
@@ -130,7 +137,11 @@ def resolve_effective_routing(
     if not isinstance(raw_user_cfg, dict):
         return default_carrier_routing(allow_inherit=False)
 
-    user_cfg = normalize_carrier_routing(raw_user_cfg, allow_inherit=True)
+    user_cfg = normalize_carrier_routing(
+        raw_user_cfg,
+        allow_inherit=True,
+        allow_block_rfq=True,
+    )
     if user_cfg["mode"] == "inherit":
         return reseller_cfg
     return user_cfg
@@ -184,9 +195,13 @@ def apply_carrier_routing(
     billed_weight: float,
     user_role: str = "user",
 ) -> Dict[str, Any]:
-    cfg = normalize_carrier_routing(routing_config, allow_inherit=False)
-    mode = cfg["mode"]
     is_subclient = user_role == "user"
+    cfg = normalize_carrier_routing(
+        routing_config,
+        allow_inherit=False,
+        allow_block_rfq=is_subclient,
+    )
+    mode = cfg["mode"]
     area = zone_macro_to_area(zone_macro)
     opt_by = cfg["cheapest_optimize_by"]
 
@@ -306,6 +321,27 @@ def apply_carrier_routing(
                         "auto_select_single": (len(q_fb) == 1) or (not q_fb and len(alt_fb) == 1),
                     },
                 }
+
+        # Reseller/Admin non si auto-bloccano mai: mostrano tutti i corrieri disponibili
+        if not is_subclient:
+            return {
+                "quotes": quotes,
+                "alternative_quotes": alternative_quotes,
+                "routing_meta": {
+                    "applied_mode": "workflow",
+                    "matched_rule": matched,
+                    "fallback_used": "show_all",
+                    "blocked_for_rfq": False,
+                    "block_reason": "",
+                    "summary": (
+                        f"{miss_prefix} e neppure il corriere di riserva"
+                        + (f" ({fb_name})" if fb_name else "")
+                        + " è disponibile: mostrati tutti i corrieri quotabili."
+                    ) if (quotes or alternative_quotes) else "",
+                    "auto_select_single": False,
+                },
+            }
+
         return {
             "quotes": [],
             "alternative_quotes": [],
@@ -356,7 +392,7 @@ def apply_carrier_routing(
                 },
             }
 
-    if fb_mode == "show_all":
+    if fb_mode == "show_all" or not is_subclient:
         return {
             "quotes": quotes,
             "alternative_quotes": alternative_quotes,
@@ -371,7 +407,7 @@ def apply_carrier_routing(
             },
         }
 
-    # Fallback 4: block_rfq -> blocca emissione automatica e invita alla richiesta quotazione
+    # Fallback 4 (solo Sub-Clienti): block_rfq -> blocca emissione automatica e invita alla richiesta quotazione
     return {
         "quotes": [],
         "alternative_quotes": [],
