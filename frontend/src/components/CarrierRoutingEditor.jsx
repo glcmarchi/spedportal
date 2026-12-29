@@ -64,10 +64,13 @@ const FALLBACK_OPTIONS = [
 
 const NONE_VAL = "__none__";
 
-export function normalizeRoutingForUi(raw, allowInherit = false) {
+export function normalizeRoutingForUi(raw, allowInherit = false, allowBlockRfq = allowInherit) {
   const validModes = allowInherit
     ? ["inherit", "all", "cheapest", "workflow"]
     : ["all", "cheapest", "workflow"];
+  const validFallbacks = allowBlockRfq
+    ? ["fallback_carrier", "cheapest", "show_all", "block_rfq"]
+    : ["fallback_carrier", "cheapest", "show_all"];
   const fallbackMode = allowInherit ? "inherit" : "all";
   const src = raw && typeof raw === "object" ? raw : {};
 
@@ -83,9 +86,7 @@ export function normalizeRoutingForUi(raw, allowInherit = false) {
           fallback_carrier_id: r?.fallback_carrier_id || "",
         }))
       : [],
-    fallback_mode: ["fallback_carrier", "cheapest", "show_all", "block_rfq"].includes(src.fallback_mode)
-      ? src.fallback_mode
-      : "show_all",
+    fallback_mode: validFallbacks.includes(src.fallback_mode) ? src.fallback_mode : "show_all",
     fallback_carrier_id: src.fallback_carrier_id || "",
   };
 }
@@ -97,9 +98,13 @@ export default function CarrierRoutingEditor({
   allowInherit = false,
   isSubclient = false,
 }) {
-  const cfg = normalizeRoutingForUi(value, allowInherit);
+  const canBlockRfq = !!isSubclient;
+  const cfg = normalizeRoutingForUi(value, allowInherit, canBlockRfq);
   const carriers = availableCarriers.length > 0 ? availableCarriers : DEFAULT_CARRIERS;
   const firstCarrierId = carriers[0]?.id || "brt";
+  const visibleFallbackOptions = canBlockRfq
+    ? FALLBACK_OPTIONS
+    : FALLBACK_OPTIONS.filter((o) => o.value !== "block_rfq");
 
   const emit = (patch) => {
     onChange({ ...cfg, ...patch });
@@ -435,7 +440,7 @@ export default function CarrierRoutingEditor({
             </div>
           )}
 
-          {/* Gestione Fallback (4 opzioni) */}
+          {/* Gestione Fallback */}
           <div className="pt-3 border-t border-slate-200 space-y-2.5">
             <div className="flex items-center gap-1.5 text-xs font-bold text-slate-900">
               <Warning size={15} weight="fill" className="text-amber-600" />
@@ -453,7 +458,7 @@ export default function CarrierRoutingEditor({
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    {FALLBACK_OPTIONS.map((fb) => (
+                    {visibleFallbackOptions.map((fb) => (
                       <SelectItem key={fb.value} value={fb.value}>
                         {fb.label}
                       </SelectItem>
@@ -461,7 +466,7 @@ export default function CarrierRoutingEditor({
                   </SelectContent>
                 </Select>
                 <div className="text-[11px] text-slate-500 mt-1">
-                  {FALLBACK_OPTIONS.find((x) => x.value === cfg.fallback_mode)?.desc}
+                  {visibleFallbackOptions.find((x) => x.value === cfg.fallback_mode)?.desc}
                 </div>
               </div>
 
@@ -492,7 +497,7 @@ export default function CarrierRoutingEditor({
                 </div>
               )}
 
-              {cfg.fallback_mode === "block_rfq" && (
+              {canBlockRfq && cfg.fallback_mode === "block_rfq" && (
                 <div className="bg-rose-50 border border-rose-200 rounded-sm p-2.5 text-[11px] text-rose-900 flex items-start gap-2">
                   <ShieldWarning size={16} weight="fill" className="text-rose-600 shrink-0 mt-0.5" />
                   <span>
@@ -505,7 +510,9 @@ export default function CarrierRoutingEditor({
                 <div className="bg-green-50/70 border border-green-200 rounded-sm p-2.5 text-[11px] text-green-900 flex items-start gap-2">
                   <CheckCircle size={16} weight="fill" className="text-green-600 shrink-0 mt-0.5" />
                   <span>
-                    Nessun blocco operativo: in caso di eccezione il cliente potrà comunque scegliere liberamente tra gli altri corrieri disponibili.
+                    {isSubclient
+                      ? "Nessun blocco operativo: in caso di eccezione il cliente potrà comunque scegliere liberamente tra gli altri corrieri disponibili."
+                      : "Nessun blocco operativo: in caso di eccezione verranno mostrati tutti i corrieri disponibili sulla tratta."}
                   </span>
                 </div>
               )}
