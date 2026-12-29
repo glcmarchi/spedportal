@@ -586,7 +586,13 @@ def _has_track_alert(user: dict) -> bool:
         return True
     pkgs = user.get("packages") or {}
     feats = user.get("features") or {}
-    return bool(pkgs.get("track_alert") or feats.get("tracking_control"))
+    reseller_has = bool(pkgs.get("track_alert") or feats.get("tracking_control"))
+    if not reseller_has:
+        return False
+    if user.get("role") == "user":
+        cmods = user.get("client_modules") or {}
+        return bool(cmods.get("track_alert", False))
+    return True
 
 
 def _has_agency_b2b(res_doc: Optional[dict]) -> bool:
@@ -601,10 +607,29 @@ def _has_agency_b2b(res_doc: Optional[dict]) -> bool:
 
 async def _require_control_tower_user(user: dict):
     if not _has_track_alert(user):
+        if user.get("role") == "user":
+            raise HTTPException(
+                403,
+                "Il modulo 'Control Tower' non è abilitato per questo sub-cliente. Richiedi l'attivazione alla tua agenzia.",
+            )
         raise HTTPException(
             403,
             "Il pacchetto 'Track & Alert · Control Tower' non è attivo su questo account.",
         )
+
+
+def _require_agency_role(user: dict):
+    if user.get("role") not in ("reseller_admin", "super_admin", "admin"):
+        raise HTTPException(403, "Operazione riservata all'agenzia")
+
+
+def _sanitize_alert_for_role(alert: Dict[str, Any], role: str) -> Dict[str, Any]:
+    if role == "user":
+        out = dict(alert)
+        out["internal_note"] = ""
+        out.pop("carrier_notified_to", None)
+        return out
+    return alert
 
 
 def _tenant_query(user: dict, extra: Optional[dict] = None) -> dict:
@@ -869,7 +894,7 @@ async def _get_user(creds: HTTPAuthorizationCredentials = Depends(_sec)) -> dict
         raise HTTPException(401, "Utente non trovato")
     rid = user.get("reseller_id")
     if user.get("role") == "super_admin":
-        user["packages"] = {"ship_core": True, "track_alert": True, "customs_tools": True, "agency_b2b": True}
+        user["packages"] = {"ship_core": True, "ecommerce_sync": True, "track_alert": True, "customs_tools": True, "agency_b2b": True}
     elif rid:
         res = await db.resellers.find_one({"id": rid}, {"_id": 0, "packages": 1, "features": 1})
         if res:
@@ -993,19 +1018,25 @@ async def _reconcile_alerts_with_shipments(user: dict, ships: List[Dict[str, Any
         await db.ct_alerts.insert_many(to_insert)
 
 
-# --- Endpoints Protetti (Reseller / Admin) ---
+# --- Endpoints Protetti (Reseller / Admin / Sub-Clienti abilitati) ---
 
 @control_tower_router.get("/preferences")
 async def get_ct_preferences(user: dict = Depends(_get_user)):
     await _require_control_tower_user(user)
-    return await _get_reseller_ct_prefs(user.get("reseller_id"))
+    prefs = await _get_reseller_ct_prefs(user.get("reseller_id"))
+    if user.get("role") == "user":
+        return {
+            "rules": prefs["rules"],
+            "custom_sender_name": prefs["custom_sender_name"],
+            "carrier_support_emails": {},
+        }
+    return prefs
 
 
 @control_tower_router.put("/preferences")
 async def update_ct_preferences(inp: ControlTowerPrefsInput, user: dict = Depends(_get_user)):
     await _require_control_tower_user(user)
-    if user.get("role") not in ("reseller_admin", "super_admin", "admin"):
-        raise HTTPException(403, "Solo l'agenzia può modificare le regole di notifica")
+    _require_agency_role(user)
     rid = user.get("reseller_id")
     if not rid:
         raise HTTPException(400, "Nessun reseller associato")
@@ -1030,7 +1061,10 @@ async def update_ct_preferences(inp: ControlTowerPrefsInput, user: dict = Depend
 @control_tower_router.get("/summary")
 async def ct_summary(user: dict = Depends(_get_user)):
     await _require_control_tower_user(user)
-    q_ship = _tenant_query(user, {"status": {"$nin": ["awaiting_payment", "failed", "dispatch_failed"]}})
+    extra_ship: Dict[str, Any] = {"status": {"$nin": ["awaiting_payment", "failed", "dispatch_failed"]}}
+    if user.get("role") == "user":
+        extra_ship["source_channel"] = {"$ne": "imported"}
+    q_ship = _tenant_query(user, extra_ship)
     ships = await db.shipments.find(
         q_ship,
         {
@@ -1054,7 +1088,7 @@ async def ct_summary(user: dict = Depends(_get_user)):
 
     sync_times = [s.get("tracking_last_sync") for s in ships if s.get("tracking_last_sync")]
     last_sync_at = max(sync_times) if sync_times else None
-    if user.get("reseller_id"):
+    if user.get("reseller_id") and user.get("role") != "user":
         res_sync = await db.resellers.find_one(
             {"id": user["reseller_id"]}, {"_id": 0, "control_tower_last_sync_at": 1}
         )
@@ -1068,8 +1102,12 @@ async def ct_summary(user: dict = Depends(_get_user)):
     now_utc = datetime.now(timezone.utc)
     today_rome = now_utc.astimezone(ROME_TZ).date()
 
+    role = user.get("role", "user")
+    visible_alerts: List[Dict[str, Any]] = []
     for a in alerts:
         sm = ship_meta.get(a.get("shipment_id"))
+        if role == "user" and not sm:
+            continue
         if sm:
             a["estimated_delivery"] = sm.get("estimated_delivery")
             a["carrier_shipment_id"] = sm.get("carrier_shipment_id")
@@ -1105,25 +1143,27 @@ async def ct_summary(user: dict = Depends(_get_user)):
             a["macro_area"] = "IT"
             a["recent_holiday"] = None
 
+        visible_alerts.append(_sanitize_alert_for_role(a, role))
+
     open_states = ("open", "in_progress")
     open_exceptions = sum(
-        1 for a in alerts
+        1 for a in visible_alerts
         if a.get("ticket_status") in open_states and a.get("status") not in ("in_customs", "delay", "ready_for_pickup")
     )
     in_customs_count = sum(
-        1 for a in alerts
+        1 for a in visible_alerts
         if a.get("ticket_status") in open_states and a.get("status") == "in_customs"
     )
     ready_pickup_count = sum(
-        1 for a in alerts
+        1 for a in visible_alerts
         if a.get("status") == "ready_for_pickup"
     )
     delayed_count = sum(
-        1 for a in alerts
+        1 for a in visible_alerts
         if a.get("ticket_status") in open_states and a.get("status") == "delay"
     )
-    waiting_count = sum(1 for a in alerts if a.get("ticket_status") == "waiting_recipient")
-    received_count = sum(1 for a in alerts if a.get("ticket_status") == "instructions_received")
+    waiting_count = sum(1 for a in visible_alerts if a.get("ticket_status") == "waiting_recipient")
+    received_count = sum(1 for a in visible_alerts if a.get("ticket_status") == "instructions_received")
 
     holiday_notices = _build_holiday_notices_for_shipments(ships)
 
@@ -1139,7 +1179,7 @@ async def ct_summary(user: dict = Depends(_get_user)):
             "instructions_received": received_count,
             "badge_count": open_exceptions + in_customs_count + ready_pickup_count + delayed_count + received_count,
         },
-        "alerts": alerts,
+        "alerts": visible_alerts,
     }
 
 
@@ -1149,7 +1189,9 @@ async def list_ct_alerts(status: Optional[str] = None, user: dict = Depends(_get
     extra: Dict[str, Any] = {}
     if status and status != "all":
         extra["ticket_status"] = status
-    return await db.ct_alerts.find(_tenant_query(user, extra), {"_id": 0}).sort("updated_at", -1).to_list(500)
+    rows = await db.ct_alerts.find(_tenant_query(user, extra), {"_id": 0}).sort("updated_at", -1).to_list(500)
+    role = user.get("role", "user")
+    return [_sanitize_alert_for_role(a, role) for a in rows]
 
 
 @control_tower_router.patch("/alerts/{aid}")
@@ -1165,11 +1207,12 @@ async def update_ct_alert(aid: str, inp: AlertUpdateInput, user: dict = Depends(
         if inp.ticket_status not in ("open", "in_progress", "waiting_recipient", "instructions_received", "resolved"):
             raise HTTPException(400, "Stato ticket non valido")
         updates["ticket_status"] = inp.ticket_status
-    if inp.internal_note is not None:
+    if inp.internal_note is not None and user.get("role") != "user":
         updates["internal_note"] = inp.internal_note.strip()
 
     await db.ct_alerts.update_one({"id": aid}, {"$set": updates})
-    return await db.ct_alerts.find_one({"id": aid}, {"_id": 0})
+    doc = await db.ct_alerts.find_one({"id": aid}, {"_id": 0})
+    return _sanitize_alert_for_role(doc, user.get("role", "user"))
 
 
 @control_tower_router.post("/alerts/{aid}/notify-recipient")
@@ -1263,6 +1306,7 @@ async def remind_recipient_pickup(aid: str, user: dict = Depends(_get_user)):
 @control_tower_router.post("/alerts/{aid}/monitor-return")
 async def monitor_return_shipment(aid: str, user: dict = Depends(_get_user)):
     await _require_control_tower_user(user)
+    _require_agency_role(user)
     alert = await db.ct_alerts.find_one(_tenant_query(user, {"id": aid}))
     if not alert:
         raise HTTPException(404, "Anomalia non trovata")
@@ -1388,6 +1432,7 @@ async def monitor_return_shipment(aid: str, user: dict = Depends(_get_user)):
 @control_tower_router.get("/alerts/{aid}/carrier-instructions")
 async def get_carrier_instructions_text(aid: str, user: dict = Depends(_get_user)):
     await _require_control_tower_user(user)
+    _require_agency_role(user)
     alert = await db.ct_alerts.find_one(_tenant_query(user, {"id": aid}), {"_id": 0})
     if not alert:
         raise HTTPException(404, "Anomalia non trovata")
@@ -1442,6 +1487,7 @@ async def get_carrier_instructions_text(aid: str, user: dict = Depends(_get_user
 @control_tower_router.post("/alerts/{aid}/send-carrier-instructions")
 async def send_carrier_instructions_email(aid: str, inp: SendCarrierInstructionsInput, user: dict = Depends(_get_user)):
     await _require_control_tower_user(user)
+    _require_agency_role(user)
     alert = await db.ct_alerts.find_one(_tenant_query(user, {"id": aid}))
     if not alert:
         raise HTTPException(404, "Anomalia non trovata")
@@ -1597,7 +1643,10 @@ async def sync_active_shipments(user: dict = Depends(_get_user)):
     if demo_mode:
         return {"ok": True, "synced": 0, "new_alerts": 0, "last_sync_at": _now_iso(), "note": "DEMO_MODE attivo"}
 
-    q = _tenant_query(user, {"status": {"$nin": list(TERMINAL_STATUSES)}})
+    extra_q: Dict[str, Any] = {"status": {"$nin": list(TERMINAL_STATUSES)}}
+    if user.get("role") == "user":
+        extra_q["source_channel"] = {"$ne": "imported"}
+    q = _tenant_query(user, extra_q)
     ships = await db.shipments.find(q, {"_id": 0, "label_pdf_base64": 0, "customs_docs_files": 0}).to_list(300)
 
     master_doc = await db.system_settings.find_one({"id": "master_carriers"}, {"_id": 0}) or {}
@@ -1690,7 +1739,7 @@ async def sync_active_shipments(user: dict = Depends(_get_user)):
     new_alerts = sum(r["new_alerts"] for r in results)
 
     sync_ts = _now_iso()
-    if user.get("reseller_id"):
+    if user.get("reseller_id") and user.get("role") != "user":
         await db.resellers.update_one(
             {"id": user["reseller_id"]},
             {"$set": {"control_tower_last_sync_at": sync_ts}},
@@ -2016,6 +2065,7 @@ async def public_register_occasional_subclient(token: str, inp: OccasionalRegist
         "billing_type": "instant",
         "rate_table_id": std_rt["id"] if std_rt else None,
         "allowed_carriers": enabled_carriers,
+        "client_modules": {"ecommerce_sync": False, "customs_tools": False, "track_alert": False},
         "credit_balance": 0.0,
         "created_at": _now_iso(),
     }
