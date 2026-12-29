@@ -17,7 +17,7 @@ import {
   ArrowLeft, ArrowRight, Package, Plus, X, Printer, CheckCircle,
   User, AddressBook, Question, UploadSimple, Warning, FloppyDisk, Eraser,
   MagnifyingGlass, FileText, Cube, ShieldWarning, CreditCard, MapPin, Truck, Info,
-  Globe, Sparkle, CaretDown, CaretUp, FilePdf, Storefront,
+  Globe, Sparkle, CaretDown, CaretUp, FilePdf, Storefront, PaperPlaneTilt,
 } from "@phosphor-icons/react";
 
 export const COUNTRIES = [
@@ -481,6 +481,11 @@ export default function NewShipment() {
   const [addressbook, setAddressbook] = useState([]);
   const [savedParcels, setSavedParcels] = useState([]);
 
+  // Stato Richiesta Quotazione in-app (RFQ)
+  const [rfqNotes, setRfqNotes] = useState("");
+  const [submittingRfq, setSubmittingRfq] = useState(false);
+  const [submittedRfq, setSubmittedRfq] = useState(null);
+
   const destCountry = (recipient.country || "IT").toUpperCase();
   const isDocs = shipmentCategory === "documents";
   const isExtraEu = !isDocs && destCountry.length === 2 && !EU_COUNTRIES.has(destCountry);
@@ -883,7 +888,9 @@ export default function NewShipment() {
       return;
     }
     const prevKey = chosen ? getOptKey(chosen) : null;
-    setLoading(true); setAddrCheck(null);
+    setLoading(true);
+    setAddrCheck(null);
+    setSubmittedRfq(null);
     setIdempotencyKey(createIdempotencyKey());
     try {
       const r = await api.post("/shipments/quote", buildBody());
@@ -907,6 +914,28 @@ export default function NewShipment() {
       setStep(4);
     } catch (err) { toast.error(err?.response?.data?.detail || "Errore preventivo"); }
     finally { setLoading(false); }
+  };
+
+  const submitRfqRequest = async () => {
+    if (submittingRfq) return;
+    setSubmittingRfq(true);
+    try {
+      const r = await api.post("/rfq", {
+        quote: buildBody(),
+        block_reason:
+          quotes?.routing_meta?.block_reason ||
+          "Nessuna tariffa automatica disponibile per questa tratta / colli",
+        client_notes: rfqNotes.trim(),
+        billed_weight: quotes?.billed_weight || null,
+        zone: quotes?.zone || "",
+      });
+      setSubmittedRfq(r.data);
+      toast.success(`Richiesta di quotazione ${r.data?.code || ""} inviata all'agenzia!`);
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || "Errore durante l'invio della richiesta di quotazione");
+    } finally {
+      setSubmittingRfq(false);
+    }
   };
 
   const confirm = async () => {
@@ -1263,6 +1292,12 @@ export default function NewShipment() {
   };
 
   const isBlockedForRfq = !!quotes?.routing_meta?.blocked_for_rfq;
+  const noQuotesForSubclient =
+    !isResellerOrAdmin &&
+    !!quotes &&
+    (quotes.quotes || []).length === 0 &&
+    (quotes.alternative_quotes || []).length === 0;
+  const showRfqPanel = isBlockedForRfq || noQuotesForSubclient;
 
   return (
     <div className="space-y-6">
@@ -2069,12 +2104,12 @@ export default function NewShipment() {
                   {services.pickup_requested && <span className="text-orange-700 font-semibold"> · Ritiro incluso ({services.pickup_date})</span>}
                 </div>
               </div>
-              {!isBlockedForRfq && (
+              {!showRfqPanel && !submittedRfq && (
                 <div className="text-xs text-slate-500">Clicca sul servizio desiderato per selezionarlo</div>
               )}
             </div>
 
-            {quotes.routing_meta?.summary && !isBlockedForRfq && (
+            {quotes.routing_meta?.summary && !showRfqPanel && !submittedRfq && (
               <div className="bg-orange-50/70 border border-orange-200 text-orange-950 rounded-sm px-3.5 py-2.5 text-xs flex items-center gap-2">
                 <Sparkle size={15} weight="fill" className="text-orange-600 shrink-0" />
                 <span>{quotes.routing_meta.summary}</span>
@@ -2087,19 +2122,71 @@ export default function NewShipment() {
               </div>
             )}
 
-            {isBlockedForRfq ? (
-              <div className="bg-rose-50/80 border-2 border-rose-300 rounded-sm p-6 text-center space-y-4">
-                <div className="w-12 h-12 mx-auto rounded-sm bg-rose-100 flex items-center justify-center">
-                  <ShieldWarning size={26} weight="fill" className="text-rose-700" />
+            {submittedRfq ? (
+              <div className="bg-emerald-50 border-2 border-emerald-300 rounded-sm p-6 text-center space-y-4">
+                <div className="w-14 h-14 mx-auto rounded-sm bg-emerald-100 flex items-center justify-center">
+                  <CheckCircle size={30} weight="fill" className="text-emerald-600" />
                 </div>
                 <div className="space-y-1.5 max-w-lg mx-auto">
+                  <div className="text-xl font-black text-emerald-950" style={{ fontFamily: "Chivo" }}>
+                    Richiesta di Quotazione Inviata!
+                  </div>
+                  <div className="text-sm font-mono font-bold text-emerald-800">
+                    Codice richiesta: {submittedRfq.code}
+                  </div>
+                  <p className="text-xs text-emerald-900 leading-relaxed">
+                    La tua agenzia ha ricevuto tutti i dati della spedizione (indirizzi, colli, servizi{isExtraEu ? " e documenti doganali" : ""}). Appena l&apos;offerta sarà pronta riceverai un&apos;email e potrai accettarla con 1 clic dalla sezione <b>Quotazioni</b>.
+                  </p>
+                </div>
+                <div className="flex items-center justify-center gap-2.5 flex-wrap pt-1">
+                  <Button
+                    type="button"
+                    onClick={() => nav("/quotes-requests")}
+                    className="bg-orange-600 hover:bg-orange-700 rounded-sm font-bold"
+                  >
+                    <FileText size={16} className="mr-1.5" /> Vai alle mie Quotazioni
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={() => nav("/dashboard")}
+                    className="rounded-sm bg-white"
+                  >
+                    Torna alla Dashboard
+                  </Button>
+                </div>
+              </div>
+            ) : showRfqPanel ? (
+              <div className="bg-rose-50/80 border-2 border-rose-300 rounded-sm p-6 space-y-4">
+                <div className="flex flex-col items-center text-center space-y-2 max-w-xl mx-auto">
+                  <div className="w-12 h-12 rounded-sm bg-rose-100 flex items-center justify-center">
+                    <ShieldWarning size={26} weight="fill" className="text-rose-700" />
+                  </div>
                   <div className="text-lg font-black text-rose-950" style={{ fontFamily: "Chivo" }}>
                     Quotazione dedicata richiesta
                   </div>
                   <p className="text-xs text-rose-900 leading-relaxed">
-                    {quotes.routing_meta?.block_reason || "Questa spedizione non rientra nelle regole di instradamento automatico e richiede una valutazione da parte della tua agenzia."}
+                    {quotes.routing_meta?.block_reason ||
+                      "Nessun servizio automatico disponibile per il peso, le dimensioni o la tratta selezionati. Invia subito i dati già compilati alla tua agenzia per ricevere un'offerta dedicata."}
                   </p>
                 </div>
+
+                <div className="max-w-xl mx-auto bg-white border border-rose-200 rounded-sm p-4 space-y-2 text-left">
+                  <Label className="label-caps text-slate-700">
+                    Note aggiuntive per l&apos;agenzia (opzionale)
+                  </Label>
+                  <Textarea
+                    rows={3}
+                    value={rfqNotes}
+                    onChange={(e) => setRfqNotes(e.target.value)}
+                    placeholder="es. Merce su bancale 80x120, serve sponda idraulica, consegna tassativa entro venerdì…"
+                    className="rounded-sm text-xs bg-white"
+                  />
+                  <div className="text-[11px] text-slate-500">
+                    Tutti gli indirizzi, le misure dei colli, i servizi accessori{isExtraEu ? " e gli allegati doganali" : ""} verranno inclusi automaticamente nella richiesta.
+                  </div>
+                </div>
+
                 <div className="flex items-center justify-center gap-2.5 flex-wrap pt-1">
                   <Button
                     type="button"
@@ -2111,10 +2198,12 @@ export default function NewShipment() {
                   </Button>
                   <Button
                     type="button"
-                    onClick={() => nav("/support")}
+                    disabled={submittingRfq}
+                    onClick={submitRfqRequest}
                     className="bg-orange-600 hover:bg-orange-700 rounded-sm font-bold"
                   >
-                    Richiedi Quotazione all&apos;Agenzia <ArrowRight size={15} className="ml-1.5" />
+                    <PaperPlaneTilt size={15} weight="fill" className="mr-1.5" />
+                    {submittingRfq ? "Invio richiesta…" : "Invia Richiesta Quotazione all'Agenzia"}
                   </Button>
                 </div>
               </div>
@@ -2221,7 +2310,7 @@ export default function NewShipment() {
         )}
       </div>
 
-      {step < 5 && (
+      {step < 5 && !submittedRfq && (
         <div className="flex justify-between">
           <Button variant="outline" onClick={() => setStep(Math.max(0, step - 1))} disabled={step === 0} className="rounded-sm"><ArrowLeft size={16} className="mr-2" /> Indietro</Button>
           {step < 3 && (
@@ -2230,7 +2319,7 @@ export default function NewShipment() {
             </Button>
           )}
           {step === 3 && <Button disabled={loading} onClick={fetchQuotes} className="bg-orange-600 hover:bg-orange-700 rounded-sm">{loading ? "Calcolo…" : "Calcola tariffe"} <ArrowRight size={16} className="ml-2" /></Button>}
-          {step === 4 && !isBlockedForRfq && (
+          {step === 4 && !showRfqPanel && (
             <Button disabled={!chosen || loading} onClick={confirm} className="bg-orange-600 hover:bg-orange-700 rounded-sm">
               {isInstantBilling ? (
                 <>
