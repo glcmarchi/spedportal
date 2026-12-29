@@ -1602,7 +1602,7 @@ def _default_live_surcharge_notes(cid: str, svc: OptionalServices) -> List[Dict[
     return notes
 
 
-async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
+async def _compute_quotes_internal(q: QuoteRequest, user: dict, bypass_routing: bool = False) -> dict:
     await _ensure_ship_core_enabled(user)
     await _ensure_ddp_allowed(q, user)
     total_weight = sum(p.weight for p in q.parcels)
@@ -1852,17 +1852,32 @@ async def _compute_quotes_internal(q: QuoteRequest, user: dict) -> dict:
     quotes.sort(key=lambda x: x["price"])
     alternative_quotes.sort(key=lambda x: x["price"])
 
-    rid = user.get("reseller_id")
-    res_doc_for_routing = await db.resellers.find_one({"id": rid}, {"_id": 0, "carrier_routing": 1}) if rid else None
-    eff_routing = resolve_effective_routing(user, res_doc_for_routing)
-    routed = apply_carrier_routing(
-        quotes=quotes,
-        alternative_quotes=alternative_quotes,
-        routing_config=eff_routing,
-        zone_macro=zone_info["macro"],
-        billed_weight=display_billed_weight,
-        user_role=user.get("role", "user"),
-    )
+    if bypass_routing:
+        routed = {
+            "quotes": quotes,
+            "alternative_quotes": alternative_quotes,
+            "routing_meta": {
+                "applied_mode": "all",
+                "matched_rule": None,
+                "fallback_used": None,
+                "blocked_for_rfq": False,
+                "block_reason": "",
+                "summary": "",
+                "auto_select_single": False,
+            },
+        }
+    else:
+        rid = user.get("reseller_id")
+        res_doc_for_routing = await db.resellers.find_one({"id": rid}, {"_id": 0, "carrier_routing": 1}) if rid else None
+        eff_routing = resolve_effective_routing(user, res_doc_for_routing)
+        routed = apply_carrier_routing(
+            quotes=quotes,
+            alternative_quotes=alternative_quotes,
+            routing_config=eff_routing,
+            zone_macro=zone_info["macro"],
+            billed_weight=display_billed_weight,
+            user_role=user.get("role", "user"),
+        )
 
     return {
         "quotes": routed["quotes"],
@@ -2271,6 +2286,59 @@ async def _sync_store_order_after_dispatch(shipment: dict):
         )
     except Exception as e:
         logger.warning("Sync store_order %s dopo dispatch fallita: %s", so_id, e)
+
+
+async def _sync_rfq_after_dispatch(shipment: dict):
+    rfq_id = (shipment.get("rfq_id") or "").strip()
+    if not rfq_id:
+        return
+    try:
+        from html import escape
+        from rfq_quotes import _tpl_rfq_status_update
+
+        cur = await db.quote_requests.find_one({"id": rfq_id}, {"_id": 0})
+        if not cur or cur.get("status") == "converted":
+            return
+        tn = shipment.get("tracking_number", "")
+        cname = shipment.get("carrier_name", "")
+        offered_price = float(shipment.get("price") or 0.0)
+        await db.quote_requests.update_one(
+            {"id": rfq_id},
+            {
+                "$set": {
+                    "status": "converted",
+                    "shipment_id": shipment["id"],
+                    "tracking_number": tn,
+                    "converted_at": now_iso(),
+                    "updated_at": now_iso(),
+                }
+            },
+        )
+        rid = cur.get("reseller_id")
+        if rid:
+            try:
+                agency_to = await get_reseller_notification_email(rid)
+                if agency_to:
+                    url = f"{FRONTEND_URL.rstrip('/')}/shipments/{shipment['id']}"
+                    await send_email(
+                        to=agency_to,
+                        subject=f"SpedPortal · Offerta {cur.get('code', '')} pagata e convertita ({tn})",
+                        html=_tpl_rfq_status_update(
+                            "Offerta Pagata & Etichetta Emessa",
+                            cur.get("code", ""),
+                            (
+                                f"<p>Il cliente <b>{escape(cur.get('client_company_name', ''))}</b> ha pagato l&apos;offerta "
+                                f"e generato automaticamente la spedizione <b>{escape(tn)}</b> "
+                                f"({escape(cname)}) a <b>€ {offered_price:.2f}</b>.</p>"
+                            ),
+                            url,
+                            cta="Apri Dettaglio Spedizione →",
+                        ),
+                    )
+            except Exception:
+                pass
+    except Exception as e:
+        logger.warning("Sync RFQ %s dopo dispatch fallita: %s", rfq_id, e)
 
 
 async def _reserve_prepaid_funds_atomically(
@@ -2851,6 +2919,7 @@ async def retry_failed_dispatch(sid: str, user=Depends(require_approved)):
         ship = await _dispatch_shipment_to_carrier(ship, already_paid_instant=True)
         await _issue_single_shipment_invoice(ship)
         await _sync_store_order_after_dispatch(ship)
+        await _sync_rfq_after_dispatch(ship)
     except HTTPException as exc:
         await _rollback_reserved_prepaid_funds(ship, reservation, exc.detail)
         raise
@@ -3517,6 +3586,7 @@ async def _process_confirmed_stripe_transaction(rec: dict):
                 ship = await _dispatch_shipment_to_carrier(ship, already_paid_instant=True)
                 await _issue_single_shipment_invoice(ship)
                 await _sync_store_order_after_dispatch(ship)
+                await _sync_rfq_after_dispatch(ship)
             except HTTPException as exc:
                 await _rollback_reserved_prepaid_funds(ship, reservation, exc.detail)
                 logger.error("Dispatch fallito dopo pagamento per spedizione %s: %s", ship["id"], exc.detail)
@@ -3896,6 +3966,9 @@ app.include_router(control_tower_router)
 
 from ecommerce_orders import ecommerce_router
 app.include_router(ecommerce_router)
+
+from rfq_quotes import rfq_router
+app.include_router(rfq_router)
 
 app.add_middleware(
     CORSMiddleware, allow_credentials=True,
