@@ -15,6 +15,7 @@ import {
   ShieldCheck,
   Calculator,
   FilePdf,
+  FileText,
   UploadSimple,
   MagnifyingGlass,
   ShieldWarning,
@@ -87,10 +88,12 @@ export default function Dashboard() {
   const hasTrackAlert = isSuper || !!pkgs.track_alert || !!f.tracking_control;
   const hasCustomsTools = isSuper || !!pkgs.customs_tools || !!f.customs_tools;
   const hasAgencyB2B = isSuper || !!pkgs.agency_b2b || !!f.sub_clients;
+  const canUseRfq = isSuper || (hasShipCore && (!isResellerOrAdmin || hasAgencyB2B));
 
   const [ships, setShips] = useState([]);
   const [ctSummary, setCtSummary] = useState(null);
   const [pendingManifest, setPendingManifest] = useState(null);
+  const [rfqBadge, setRfqBadge] = useState(0);
   const [mrnRecords, setMrnRecords] = useState([]);
   const [balance, setBalance] = useState(null);
   const [timeframe, setTimeframe] = useState("month"); // month | 30d | all
@@ -110,13 +113,16 @@ export default function Dashboard() {
     if (hasShipCore && f.manifests !== false) {
       api.get("/manifests/pending-summary").then((r) => setPendingManifest(r.data || null)).catch(() => {});
     }
+    if (canUseRfq) {
+      api.get("/rfq/badge").then((r) => setRfqBadge(Number(r.data?.count || 0))).catch(() => {});
+    }
     if (hasCustomsTools) {
       api.get("/customs-tools/mrn/records").then((r) => setMrnRecords(r.data || [])).catch(() => {});
     }
     if (hasShipCore && user?.billing_type === "prepaid") {
       api.get("/wallet/balance").then((r) => setBalance(r.data)).catch(() => {});
     }
-  }, [user, hasShipCore, hasTrackAlert, hasCustomsTools, f.manifests]);
+  }, [user, hasShipCore, hasTrackAlert, hasCustomsTools, canUseRfq, f.manifests]);
 
   const metrics = useMemo(() => {
     const now = new Date();
@@ -422,7 +428,7 @@ export default function Dashboard() {
         <form onSubmit={handleQuickQuoteSubmit} className="bg-white border-2 border-orange-200 rounded-sm p-4 shadow-sm flex flex-col lg:flex-row lg:items-center gap-3">
           <div className="flex items-center gap-2 text-orange-700 font-black text-xs uppercase tracking-wider shrink-0">
             <Lightning size={18} weight="fill" className="text-orange-600" />
-            Preventivo al Volo
+            Preventivo Rapido
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 flex-1">
             <div className="sm:col-span-5 flex items-center gap-2 border border-slate-200 rounded-sm px-2.5 h-10 bg-slate-50">
@@ -489,6 +495,54 @@ export default function Dashboard() {
             className="inline-flex items-center justify-center gap-1.5 bg-red-600 hover:bg-red-700 text-white px-4 h-9 rounded-sm text-xs font-bold shrink-0"
           >
             Gestisci Ora <ArrowRight size={13} />
+          </Link>
+        </div>
+      )}
+
+      {/* Banner Quotazioni (RFQ) da gestire / offerte pronte */}
+      {canUseRfq && rfqBadge > 0 && (
+        <div
+          className={`rounded-sm p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 border ${
+            isResellerOrAdmin
+              ? "bg-orange-50 border-orange-300 text-orange-950"
+              : "bg-emerald-50 border-emerald-300 text-emerald-950"
+          }`}
+        >
+          <div className="flex items-start gap-2.5 text-xs">
+            <FileText
+              size={19}
+              weight="fill"
+              className={`shrink-0 mt-0.5 ${isResellerOrAdmin ? "text-orange-600" : "text-emerald-600"}`}
+            />
+            <div>
+              {isResellerOrAdmin ? (
+                <>
+                  <b>
+                    {rfqBadge}{" "}
+                    {rfqBadge === 1 ? "richiesta di quotazione" : "richieste di quotazione"} da gestire
+                  </b>{" "}
+                  (nuove richieste dei sub-clienti o trasporti dedicati accettati in attesa di affidamento).
+                </>
+              ) : (
+                <>
+                  <b>
+                    {rfqBadge}{" "}
+                    {rfqBadge === 1 ? "offerta di quotazione pronta" : "offerte di quotazione pronte"} da valutare
+                  </b>{" "}
+                  — apri la sezione Quotazioni per accettare ed emettere la spedizione in 1 clic.
+                </>
+              )}
+            </div>
+          </div>
+          <Link
+            to="/quotes-requests"
+            className={`inline-flex items-center justify-center gap-1.5 text-white px-3.5 h-8 rounded-sm text-xs font-bold shrink-0 ${
+              isResellerOrAdmin
+                ? "bg-orange-600 hover:bg-orange-700"
+                : "bg-emerald-600 hover:bg-emerald-700"
+            }`}
+          >
+            {isResellerOrAdmin ? "Gestisci Quotazioni" : "Vedi Offerte"} <ArrowRight size={13} />
           </Link>
         </div>
       )}
@@ -592,7 +646,7 @@ export default function Dashboard() {
             <StatCard
               testid="stat-revenue"
               icon={CurrencyEur}
-              label={`Fatturato Clienti`}
+              label="Fatturato Clienti"
               value={formatEur(metrics.clientRevenue)}
               sub={
                 metrics.subclientCount > 0
