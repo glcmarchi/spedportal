@@ -12,7 +12,6 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { toast } from "sonner";
 import {
   FileText,
-  Clock,
   CheckCircle,
   Prohibit,
   PaperPlaneTilt,
@@ -23,7 +22,6 @@ import {
   Printer,
   ArrowRight,
   CreditCard,
-  Warning,
   CurrencyEur,
   Buildings,
   MapPin,
@@ -31,16 +29,8 @@ import {
   Info,
   MagnifyingGlass,
   Lightning,
+  LockKey,
 } from "@phosphor-icons/react";
-
-const PORTAL_CARRIERS = [
-  { id: "brt", name: "BRT / DPD" },
-  { id: "gls", name: "GLS Italy" },
-  { id: "dhl", name: "DHL Express" },
-  { id: "ups", name: "UPS" },
-  { id: "tnt", name: "FedEx" },
-  { id: "poste", name: "Poste Italiane" },
-];
 
 const STATUS_BADGES = {
   pending: { label: "In attesa di offerta", cls: "bg-amber-100 text-amber-900 border-amber-300" },
@@ -59,6 +49,10 @@ function triggerBlobDownload(blob, filename) {
   a.download = filename;
   a.click();
   URL.revokeObjectURL(url);
+}
+
+function getRateKey(q) {
+  return `${q.carrier_id}:${q.service_type || ""}:${q.is_alternative ? "alt" : "std"}`;
 }
 
 export default function QuoteRequests() {
@@ -87,8 +81,8 @@ export default function QuoteRequests() {
   const [offerTarget, setOfferTarget] = useState(null);
   const [offerForm, setOfferForm] = useState({
     offer_mode: "portal_carrier",
-    carrier_id: "dhl",
-    carrier_name: "DHL Express",
+    carrier_id: "",
+    carrier_name: "",
     service_type: "",
     quoted_price: "",
     estimated_agency_cost: "",
@@ -96,6 +90,7 @@ export default function QuoteRequests() {
     valid_days: 7,
     agency_notes: "",
   });
+  const [selectedRateKey, setSelectedRateKey] = useState("");
   const [agencyRates, setAgencyRates] = useState(null);
   const [calcLoading, setCalcLoading] = useState(false);
   const [sendingOffer, setSendingOffer] = useState(false);
@@ -161,15 +156,69 @@ export default function QuoteRequests() {
     });
   }, [items, search]);
 
-  // --- Agenzia: Apertura modale offerta + Calcolo tariffe reali ---
+  const allAgencyRateOptions = useMemo(() => {
+    if (!agencyRates) return [];
+    return [...(agencyRates.quotes || []), ...(agencyRates.alternative_quotes || [])];
+  }, [agencyRates]);
+
+  const calculateAgencyRates = async (rfqId, existingOffer = null) => {
+    if (!rfqId) return;
+    setCalcLoading(true);
+    try {
+      const r = await api.post(`/rfq/${rfqId}/calculate-agency-rates`);
+      setAgencyRates(r.data);
+      const list = [...(r.data?.quotes || []), ...(r.data?.alternative_quotes || [])];
+
+      if (list.length === 0) {
+        if (!existingOffer || existingOffer.offer_mode !== "portal_carrier") {
+          setOfferForm((f) => ({
+            ...f,
+            offer_mode: "manual_custom",
+            carrier_id: "custom",
+            carrier_name: f.carrier_name || "Trasporto Dedicato / Pallet",
+          }));
+        }
+        return;
+      }
+
+      if (existingOffer && existingOffer.offer_mode === "portal_carrier" && existingOffer.carrier_id) {
+        const matched =
+          list.find(
+            (q) =>
+              q.carrier_id === existingOffer.carrier_id &&
+              (q.service_type || "") === (existingOffer.service_type || "")
+          ) || list.find((q) => q.carrier_id === existingOffer.carrier_id);
+        if (matched) {
+          const cost = Number(matched.reseller_cost ?? matched.cost ?? matched.price ?? 0);
+          setSelectedRateKey(getRateKey(matched));
+          setOfferForm((f) => ({
+            ...f,
+            offer_mode: "portal_carrier",
+            carrier_id: matched.carrier_id,
+            carrier_name: matched.carrier_name,
+            service_type: matched.service_type || "",
+            estimated_agency_cost: cost > 0 ? cost.toFixed(2) : "",
+            transit_days: matched.transit_days || 2,
+          }));
+        }
+      }
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || "Errore calcolo tariffe corrieri");
+    } finally {
+      setCalcLoading(false);
+    }
+  };
+
+  // --- Agenzia: Apertura modale offerta + calcolo automatico tariffe ---
   const openOfferModal = (rfq) => {
     setOfferTarget(rfq);
     setAgencyRates(null);
+    setSelectedRateKey("");
     const existing = rfq.offer;
     if (existing) {
       setOfferForm({
         offer_mode: existing.offer_mode || "portal_carrier",
-        carrier_id: existing.carrier_id && existing.carrier_id !== "custom" ? existing.carrier_id : "dhl",
+        carrier_id: existing.carrier_id && existing.carrier_id !== "custom" ? existing.carrier_id : "",
         carrier_name: existing.carrier_name || "",
         service_type: existing.service_type || "",
         quoted_price: existing.quoted_price != null ? String(existing.quoted_price) : "",
@@ -181,8 +230,8 @@ export default function QuoteRequests() {
     } else {
       setOfferForm({
         offer_mode: "portal_carrier",
-        carrier_id: "dhl",
-        carrier_name: "DHL Express",
+        carrier_id: "",
+        carrier_name: "",
         service_type: "",
         quoted_price: "",
         estimated_agency_cost: "",
@@ -191,42 +240,31 @@ export default function QuoteRequests() {
         agency_notes: "",
       });
     }
-  };
-
-  const calculateAgencyRates = async () => {
-    if (!offerTarget) return;
-    setCalcLoading(true);
-    try {
-      const r = await api.post(`/rfq/${offerTarget.id}/calculate-agency-rates`);
-      setAgencyRates(r.data);
-      const count = (r.data?.quotes?.length || 0) + (r.data?.alternative_quotes?.length || 0);
-      if (count === 0) {
-        toast.info("Nessun corriere integrato ha restituito tariffe per questi colli: puoi inviare un'Offerta Manuale / Corriere Dedicato.");
-      }
-    } catch (err) {
-      toast.error(err?.response?.data?.detail || "Errore calcolo tariffe corrieri");
-    } finally {
-      setCalcLoading(false);
-    }
+    calculateAgencyRates(rfq.id, existing || null);
   };
 
   const pickAgencyRate = (q) => {
     const cost = Number(q.reseller_cost ?? q.cost ?? q.price ?? 0);
     const suggested = Math.round(cost * 1.2 * 100) / 100;
+    setSelectedRateKey(getRateKey(q));
     setOfferForm((f) => ({
       ...f,
       offer_mode: "portal_carrier",
       carrier_id: q.carrier_id,
       carrier_name: q.carrier_name,
       service_type: q.service_type || "",
-      estimated_agency_cost: cost > 0 ? String(cost.toFixed(2)) : "",
-      quoted_price: suggested > 0 ? String(suggested.toFixed(2)) : f.quoted_price,
+      estimated_agency_cost: cost > 0 ? cost.toFixed(2) : "",
+      quoted_price: f.quoted_price ? f.quoted_price : suggested > 0 ? suggested.toFixed(2) : "",
       transit_days: q.transit_days || 2,
     }));
   };
 
   const submitOffer = async () => {
     if (!offerTarget) return;
+    if (offerForm.offer_mode === "portal_carrier" && !offerForm.carrier_id) {
+      toast.error("Seleziona prima un corriere dalle tariffe calcolate");
+      return;
+    }
     const priceNum = parseFloat(offerForm.quoted_price);
     if (!priceNum || priceNum <= 0) {
       toast.error("Inserisci un prezzo offerto valido (> 0 €)");
@@ -241,10 +279,7 @@ export default function QuoteRequests() {
       await api.post(`/rfq/${offerTarget.id}/offer`, {
         offer_mode: offerForm.offer_mode,
         carrier_id: offerForm.offer_mode === "portal_carrier" ? offerForm.carrier_id : "custom",
-        carrier_name:
-          offerForm.carrier_name.trim() ||
-          PORTAL_CARRIERS.find((c) => c.id === offerForm.carrier_id)?.name ||
-          offerForm.carrier_id.toUpperCase(),
+        carrier_name: offerForm.carrier_name.trim() || offerForm.carrier_id.toUpperCase(),
         service_type: offerForm.offer_mode === "portal_carrier" ? offerForm.service_type : "",
         quoted_price: priceNum,
         estimated_agency_cost: offerForm.estimated_agency_cost !== "" ? parseFloat(offerForm.estimated_agency_cost) : null,
@@ -297,9 +332,7 @@ export default function QuoteRequests() {
         return;
       }
       await refresh();
-      toast.success(
-        `Spedizione creata! Tracking: ${r.data?.shipment?.tracking_number || ""}`
-      );
+      toast.success(`Spedizione creata! Tracking: ${r.data?.shipment?.tracking_number || ""}`);
       setAcceptTarget(null);
       load(statusFilter);
     } catch (err) {
@@ -481,7 +514,7 @@ export default function QuoteRequests() {
           <div className="text-slate-600 font-semibold">Nessuna richiesta di quotazione trovata.</div>
           <p className="text-xs text-slate-400 max-w-md mx-auto">
             {isAgency
-              ? "Quando un sub-cliente richiede una quotazione dedicata dal preventivatore (es. fuori soglia peso/tratta o blocco fallback), la richiesta apparirà qui."
+              ? "Quando un sub-cliente richiede una quotazione dedicata dal preventivatore, la richiesta apparirà qui pronta per essere quotata."
               : "Quando una spedizione richiede una quotazione dedicata dal Wizard, potrai inviarla direttamente alla tua agenzia e gestirla qui."}
           </p>
         </div>
@@ -653,12 +686,12 @@ export default function QuoteRequests() {
                   </div>
                 </div>
 
-                {/* Motivo blocco / Note cliente */}
-                {(rfq.block_reason || rfq.client_notes) && (
+                {/* Dettaglio routing (solo Agenzia) + Note cliente */}
+                {((isAgency && rfq.block_reason) || rfq.client_notes) && (
                   <div className="bg-slate-50 border border-slate-200 rounded-sm p-3 text-xs space-y-1">
-                    {rfq.block_reason && (
+                    {isAgency && rfq.block_reason && (
                       <div className="text-slate-600">
-                        <b>Origine richiesta:</b> {rfq.block_reason}
+                        <b>Origine richiesta (uso interno):</b> {rfq.block_reason}
                       </div>
                     )}
                     {rfq.client_notes && (
@@ -704,7 +737,7 @@ export default function QuoteRequests() {
                         )}
                         {isAgency && offer.estimated_agency_cost != null && (
                           <div className="text-[11px] text-slate-600 pt-1">
-                            Costo stimato agenzia: <b className="font-mono">€ {Number(offer.estimated_agency_cost).toFixed(2)}</b> ·{" "}
+                            Costo netto agenzia: <b className="font-mono">€ {Number(offer.estimated_agency_cost).toFixed(2)}</b> ·{" "}
                             Margine:{" "}
                             <b className={`font-mono ${offerMargin >= 0 ? "text-emerald-700" : "text-red-700"}`}>
                               {offerMargin >= 0 ? "+" : ""}€ {offerMargin.toFixed(2)}
@@ -857,68 +890,15 @@ export default function QuoteRequests() {
                   <Button
                     type="button"
                     size="sm"
-                    onClick={calculateAgencyRates}
+                    variant="outline"
+                    onClick={() => calculateAgencyRates(offerTarget.id, offerTarget.offer || null)}
                     disabled={calcLoading}
-                    className="bg-slate-900 hover:bg-slate-800 rounded-sm h-8 text-xs font-bold"
+                    className="bg-white rounded-sm h-8 text-xs font-bold"
                   >
-                    <Lightning size={14} weight="fill" className={`mr-1.5 text-orange-400 ${calcLoading ? "animate-pulse" : ""}`} />
-                    {calcLoading ? "Calcolo tariffe…" : "Calcola Tariffe Reali Corrieri"}
+                    <Lightning size={14} weight="fill" className={`mr-1.5 text-orange-600 ${calcLoading ? "animate-pulse" : ""}`} />
+                    {calcLoading ? "Calcolo tariffe…" : "Ricalcola Tariffe"}
                   </Button>
                 </div>
-
-                {/* Risultati tariffe reali agenzia */}
-                {agencyRates && (
-                  <div className="border border-slate-200 rounded-sm p-3 bg-slate-50/70 space-y-2">
-                    <div className="label-caps text-slate-700">
-                      Tariffe Reali Corrieri (Costo Netto Agenzia — clicca per precompilare l&apos;offerta)
-                    </div>
-                    {agencyRates.warnings?.length > 0 && (
-                      <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 p-2 rounded-sm">
-                        {agencyRates.warnings.join(" · ")}
-                      </div>
-                    )}
-                    {[...(agencyRates.quotes || []), ...(agencyRates.alternative_quotes || [])].length === 0 ? (
-                      <div className="text-slate-500 py-2">
-                        Nessuna tariffa restituita dai corrieri API/Listino. Usa la modalità <b>Offerta Manuale / Corriere Dedicato</b> qui sotto.
-                      </div>
-                    ) : (
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-56 overflow-y-auto">
-                        {[...(agencyRates.quotes || []), ...(agencyRates.alternative_quotes || [])].map((q, idx) => {
-                          const selected =
-                            offerForm.offer_mode === "portal_carrier" &&
-                            offerForm.carrier_id === q.carrier_id &&
-                            offerForm.service_type === (q.service_type || "");
-                          return (
-                            <button
-                              type="button"
-                              key={`${q.carrier_id}-${q.service_type}-${idx}`}
-                              onClick={() => pickAgencyRate(q)}
-                              className={`text-left p-2.5 rounded-sm border transition-all flex items-center justify-between gap-2 ${
-                                selected
-                                  ? "border-orange-600 bg-orange-50/60"
-                                  : "border-slate-200 bg-white hover:border-slate-400"
-                              }`}
-                            >
-                              <div className="min-w-0">
-                                <div className="font-bold text-slate-900 truncate">{q.carrier_name}</div>
-                                <div className="text-[11px] text-slate-500">
-                                  {q.transit_days} gg · {q.contract_owner === "admin" ? "Master" : "Proprio"}
-                                  {q.is_alternative ? " · Alternativa" : ""}
-                                </div>
-                              </div>
-                              <div className="text-right shrink-0">
-                                <div className="font-mono font-black text-sm text-slate-900">
-                                  € {Number(q.reseller_cost ?? q.price ?? 0).toFixed(2)}
-                                </div>
-                                <div className="text-[10px] text-slate-400">costo agenzia</div>
-                              </div>
-                            </button>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
-                )}
 
                 {/* Modalità Offerta */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -935,19 +915,22 @@ export default function QuoteRequests() {
                       <Sparkle size={14} weight="fill" className="text-orange-600" /> Corriere Integrato (Etichetta 1-Click)
                     </div>
                     <div className="text-[11px] text-slate-500 mt-0.5">
-                      Quando il cliente accetta, il portale genera subito l&apos;etichetta al prezzo offerto.
+                      Seleziona una tariffa reale: costo agenzia e giorni di transito vengono presi dal corriere.
                     </div>
                   </button>
 
                   <button
                     type="button"
-                    onClick={() =>
+                    onClick={() => {
+                      setSelectedRateKey("");
                       setOfferForm((f) => ({
                         ...f,
                         offer_mode: "manual_custom",
+                        carrier_id: "custom",
                         carrier_name: f.offer_mode === "manual_custom" ? f.carrier_name : "Trasporto Dedicato / Pallet",
-                      }))
-                    }
+                        service_type: "",
+                      }));
+                    }}
                     className={`text-left p-3 rounded-sm border-2 transition-all ${
                       offerForm.offer_mode === "manual_custom"
                         ? "border-purple-600 bg-purple-50/40"
@@ -958,49 +941,119 @@ export default function QuoteRequests() {
                       <Truck size={14} weight="fill" className="text-purple-700" /> Offerta Manuale / Corriere Dedicato
                     </div>
                     <div className="text-[11px] text-slate-500 mt-0.5">
-                      Per bancali, bilici o vettori fuori portale. L&apos;agenzia affida manualmente dopo l&apos;accettazione.
+                      Per bancali, bilici o vettori fuori portale. Compili manualmente servizio, costo stimato e transito.
                     </div>
                   </button>
                 </div>
 
-                {/* Campi Offerta */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  {offerForm.offer_mode === "portal_carrier" ? (
-                    <>
-                      <div>
-                        <Label className="label-caps">Corriere Portale*</Label>
-                        <Select
-                          value={offerForm.carrier_id}
-                          onValueChange={(v) => {
-                            const found = PORTAL_CARRIERS.find((c) => c.id === v);
+                {/* Selezione Corriere Integrato */}
+                {offerForm.offer_mode === "portal_carrier" && (
+                  <div className="border border-slate-200 rounded-sm p-3.5 bg-slate-50/70 space-y-2.5">
+                    <div className="label-caps text-slate-700">
+                      1. Seleziona il servizio corriere (Costo Netto Agenzia + Transito Reale)
+                    </div>
+
+                    {calcLoading ? (
+                      <div className="py-6 text-center text-slate-500">
+                        Interrogazione corrieri in corso…
+                      </div>
+                    ) : allAgencyRateOptions.length === 0 ? (
+                      <div className="bg-amber-50 border border-amber-200 text-amber-900 rounded-sm p-3 text-xs">
+                        Nessun corriere integrato ha restituito tariffe per questi colli/tratta. Passa alla modalità{" "}
+                        <button
+                          type="button"
+                          onClick={() =>
                             setOfferForm((f) => ({
                               ...f,
-                              carrier_id: v,
-                              carrier_name: found?.name || v.toUpperCase(),
-                              service_type: "",
-                            }));
-                          }}
+                              offer_mode: "manual_custom",
+                              carrier_id: "custom",
+                              carrier_name: "Trasporto Dedicato / Pallet",
+                            }))
+                          }
+                          className="underline font-bold"
                         >
-                          <SelectTrigger className="mt-1 h-9 rounded-sm bg-white text-xs">
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent>
-                            {PORTAL_CARRIERS.map((c) => (
-                              <SelectItem key={c.id} value={c.id}>{c.name}</SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
+                          Offerta Manuale / Corriere Dedicato
+                        </button>
+                        .
                       </div>
-                      <div>
-                        <Label className="label-caps">Nome Servizio visibile al cliente</Label>
-                        <Input
-                          value={offerForm.carrier_name}
-                          onChange={(e) => setOfferForm((f) => ({ ...f, carrier_name: e.target.value }))}
-                          className="mt-1 h-9 rounded-sm text-xs"
-                        />
+                    ) : (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-60 overflow-y-auto">
+                        {allAgencyRateOptions.map((q) => {
+                          const rKey = getRateKey(q);
+                          const selected = selectedRateKey === rKey;
+                          return (
+                            <button
+                              type="button"
+                              key={rKey}
+                              onClick={() => pickAgencyRate(q)}
+                              className={`text-left p-2.5 rounded-sm border transition-all flex items-center justify-between gap-2.5 ${
+                                selected
+                                  ? "border-orange-600 bg-orange-50/70 ring-1 ring-orange-600/20"
+                                  : "border-slate-200 bg-white hover:border-slate-400"
+                              }`}
+                            >
+                              <div className="flex items-center gap-2.5 min-w-0">
+                                <CarrierLogo carrierId={q.carrier_id} carrierName={q.carrier_name} serviceType={q.service_type} size="sm" />
+                                <div className="min-w-0">
+                                  <div className="font-bold text-slate-900 truncate">{q.carrier_name}</div>
+                                  <div className="text-[11px] text-slate-500">
+                                    {q.transit_days} {q.transit_days === 1 ? "gg" : "gg lav."} ·{" "}
+                                    {q.contract_owner === "admin" ? "Master" : "Proprio"}
+                                    {q.is_alternative ? " · Alt." : ""}
+                                  </div>
+                                </div>
+                              </div>
+                              <div className="text-right shrink-0">
+                                <div className="font-mono font-black text-sm text-slate-900">
+                                  € {Number(q.reseller_cost ?? q.price ?? 0).toFixed(2)}
+                                </div>
+                                <div className="text-[10px] text-slate-400">costo agenzia</div>
+                              </div>
+                            </button>
+                          );
+                        })}
                       </div>
-                    </>
-                  ) : (
+                    )}
+
+                    {agencyRates?.warnings?.length > 0 && (
+                      <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 p-2 rounded-sm">
+                        {agencyRates.warnings.join(" · ")}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Riepilogo dati bloccati dal corriere (modalità portal_carrier) */}
+                {offerForm.offer_mode === "portal_carrier" && offerForm.carrier_id && (
+                  <div className="bg-slate-900 text-white rounded-sm p-3.5 grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div>
+                      <div className="text-[10px] uppercase tracking-wider text-slate-400 flex items-center gap-1">
+                        <LockKey size={11} /> Servizio Corriere
+                      </div>
+                      <div className="font-bold text-sm mt-0.5">{offerForm.carrier_name}</div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] uppercase tracking-wider text-slate-400 flex items-center gap-1">
+                        <LockKey size={11} /> Costo Netto Agenzia
+                      </div>
+                      <div className="font-mono font-black text-sm text-orange-400 mt-0.5">
+                        € {Number(offerForm.estimated_agency_cost || 0).toFixed(2)}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] uppercase tracking-wider text-slate-400 flex items-center gap-1">
+                        <LockKey size={11} /> Transito Corriere
+                      </div>
+                      <div className="font-bold text-sm mt-0.5">
+                        {offerForm.transit_days} {Number(offerForm.transit_days) === 1 ? "giorno lav." : "giorni lav."}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Campi Offerta */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {offerForm.offer_mode === "manual_custom" && (
                     <div className="sm:col-span-2">
                       <Label className="label-caps">Corriere / Servizio Dedicato*</Label>
                       <Input
@@ -1026,31 +1079,6 @@ export default function QuoteRequests() {
                   </div>
 
                   <div>
-                    <Label className="label-caps">Costo Stimato Agenzia (€ — solo uso interno)</Label>
-                    <Input
-                      type="number"
-                      step="0.01"
-                      min="0"
-                      value={offerForm.estimated_agency_cost}
-                      onChange={(e) => setOfferForm((f) => ({ ...f, estimated_agency_cost: e.target.value }))}
-                      placeholder="Opzionale (calcola il margine)"
-                      className="mt-1 h-10 rounded-sm font-mono text-xs"
-                    />
-                  </div>
-
-                  <div>
-                    <Label className="label-caps">Giorni di Transito Stimati</Label>
-                    <Input
-                      type="number"
-                      min="1"
-                      max="30"
-                      value={offerForm.transit_days}
-                      onChange={(e) => setOfferForm((f) => ({ ...f, transit_days: e.target.value }))}
-                      className="mt-1 h-9 rounded-sm font-mono text-xs"
-                    />
-                  </div>
-
-                  <div>
                     <Label className="label-caps">Validità Offerta (giorni)</Label>
                     <Input
                       type="number"
@@ -1058,9 +1086,37 @@ export default function QuoteRequests() {
                       max="60"
                       value={offerForm.valid_days}
                       onChange={(e) => setOfferForm((f) => ({ ...f, valid_days: e.target.value }))}
-                      className="mt-1 h-9 rounded-sm font-mono text-xs"
+                      className="mt-1 h-10 rounded-sm font-mono text-xs"
                     />
                   </div>
+
+                  {offerForm.offer_mode === "manual_custom" && (
+                    <>
+                      <div>
+                        <Label className="label-caps">Costo Stimato Agenzia (€ — uso interno)</Label>
+                        <Input
+                          type="number"
+                          step="0.01"
+                          min="0"
+                          value={offerForm.estimated_agency_cost}
+                          onChange={(e) => setOfferForm((f) => ({ ...f, estimated_agency_cost: e.target.value }))}
+                          placeholder="Opzionale (calcola il margine)"
+                          className="mt-1 h-9 rounded-sm font-mono text-xs"
+                        />
+                      </div>
+                      <div>
+                        <Label className="label-caps">Giorni di Transito Stimati</Label>
+                        <Input
+                          type="number"
+                          min="1"
+                          max="30"
+                          value={offerForm.transit_days}
+                          onChange={(e) => setOfferForm((f) => ({ ...f, transit_days: e.target.value }))}
+                          className="mt-1 h-9 rounded-sm font-mono text-xs"
+                        />
+                      </div>
+                    </>
+                  )}
 
                   <div className="sm:col-span-2">
                     <Label className="label-caps">Note / Condizioni per il Cliente (opzionale)</Label>
@@ -1096,7 +1152,11 @@ export default function QuoteRequests() {
                   <Button variant="outline" onClick={() => setOfferTarget(null)} className="rounded-sm">
                     Annulla
                   </Button>
-                  <Button onClick={submitOffer} disabled={sendingOffer} className="bg-orange-600 hover:bg-orange-700 rounded-sm font-bold">
+                  <Button
+                    onClick={submitOffer}
+                    disabled={sendingOffer || (offerForm.offer_mode === "portal_carrier" && !offerForm.carrier_id)}
+                    className="bg-orange-600 hover:bg-orange-700 rounded-sm font-bold"
+                  >
                     <PaperPlaneTilt size={15} className="mr-1.5" />
                     {sendingOffer ? "Invio in corso…" : "Invia Offerta al Cliente"}
                   </Button>
@@ -1239,7 +1299,7 @@ export default function QuoteRequests() {
                     value={manualForm.agency_notes}
                     onChange={(e) => setManualForm((f) => ({ ...f, agency_notes: e.target.value }))}
                     placeholder="es. Ritiro confermato domani mattina 09:00-12:00"
-                    className="mt-1 rounded-sm"
+                    className="mt-1 rounded-sm text-xs"
                   />
                 </div>
                 <div className="flex justify-end gap-2 pt-2">
