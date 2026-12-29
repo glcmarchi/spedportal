@@ -91,6 +91,7 @@ DOMESTIC_ONLY_CARRIER_IDS = {"gls"}
 VALID_BILLING_TYPES = ("instant", "prepaid", "postpaid")
 VALID_USER_STATUSES = ("pending", "approved", "suspended")
 VALID_SCOPES = ("italy_only", "both", "europe_only")
+CLIENT_MODULE_KEYS = ("ecommerce_sync", "customs_tools", "track_alert")
 
 ROUTE_KEYS = (
     "domestic",
@@ -110,6 +111,29 @@ CARRIER_CAPABILITIES: Dict[str, Dict[str, bool]] = {
     "ups": {"domestic": True, "europe_export": True, "europe_import": True, "europe_cross": True, "world_export": True, "world_import": True, "world_cross": True},
     "tnt": {"domestic": True, "europe_export": True, "europe_import": True, "europe_cross": True, "world_export": True, "world_import": True, "world_cross": True},
 }
+
+
+def _default_client_modules() -> Dict[str, bool]:
+    return {k: False for k in CLIENT_MODULE_KEYS}
+
+
+def _normalize_client_modules(
+    raw: Any,
+    reseller_packages: Optional[Dict[str, Any]] = None,
+) -> Dict[str, bool]:
+    src = raw if isinstance(raw, dict) else {}
+    out: Dict[str, bool] = {}
+    for k in CLIENT_MODULE_KEYS:
+        req = bool(src.get(k, False))
+        if isinstance(reseller_packages, dict):
+            if k == "ecommerce_sync":
+                allowed = bool(reseller_packages.get("ship_core", False)) and bool(reseller_packages.get("ecommerce_sync", False))
+            else:
+                allowed = bool(reseller_packages.get(k, False))
+            out[k] = req and allowed
+        else:
+            out[k] = req
+    return out
 
 
 def _norm_scope(raw: Optional[str], fallback: str = "both") -> str:
@@ -342,6 +366,16 @@ async def _get_reseller_enabled_carrier_ids(reseller_id: Optional[str]) -> List[
     return enabled
 
 
+async def _get_reseller_effective_packages(reseller_id: Optional[str]) -> Dict[str, bool]:
+    from tenancy import infer_packages_from_legacy, MODULAR_PACKAGES
+    if not reseller_id:
+        return {k: True for k in MODULAR_PACKAGES}
+    res = await db.resellers.find_one({"id": reseller_id}, {"_id": 0, "packages": 1, "features": 1, "plan": 1})
+    if not res:
+        return {k: False for k in MODULAR_PACKAGES}
+    return infer_packages_from_legacy(res)
+
+
 async def _get_reseller_effective_routes(reseller_id: Optional[str]) -> Dict[str, Dict[str, bool]]:
     master_doc = await db.system_settings.find_one({"id": "master_carriers"}, {"_id": 0})
     master_brt_vals = (((master_doc or {}).get("carriers") or {}).get("brt") or {}).get("values") or {}
@@ -433,6 +467,7 @@ class CreateClientInput(BaseModel):
     carrier_scopes: Optional[Dict[str, str]] = None
     carrier_routes: Optional[Dict[str, Dict[str, bool]]] = None
     carrier_routing: Optional[Dict[str, Any]] = None
+    client_modules: Optional[Dict[str, bool]] = None
 
 class LoginInput(BaseModel):
     email: EmailStr
@@ -558,6 +593,7 @@ class UpdateUserInput(BaseModel):
     carrier_scopes: Optional[Dict[str, str]] = None
     carrier_routes: Optional[Dict[str, Dict[str, bool]]] = None
     carrier_routing: Optional[Dict[str, Any]] = None
+    client_modules: Optional[Dict[str, bool]] = None
     status: Optional[str] = None
 
 class ClientTopUpInput(BaseModel):
@@ -634,6 +670,7 @@ async def register(inp: RegisterInput):
         "carrier_scopes": {"brt": eff_brt_scope},
         "carrier_routes": eff_routes,
         "carrier_routing": default_carrier_routing(allow_inherit=True),
+        "client_modules": _default_client_modules(),
         "credit_balance": 0.0,
         "created_at": now_iso(),
     }
@@ -714,16 +751,15 @@ async def me(user=Depends(get_current_user)):
         user["carrier_routes"] = eff_routes
         user["carrier_routing"] = default_carrier_routing(allow_inherit=False)
         user["effective_carrier_routing"] = default_carrier_routing(allow_inherit=False)
+        user["client_modules"] = {k: True for k in CLIENT_MODULE_KEYS}
     elif rid:
         res = await db.resellers.find_one({"id": rid}, {"_id": 0})
         if res:
             _enrich_reseller_doc(res)
         res_billing = (res or {}).get("billing_type", "prepaid")
-        pkgs = (res or {}).get("packages") or {"ship_core": True}
+        pkgs = dict((res or {}).get("packages") or {"ship_core": True})
         feats = dict((res or {}).get("features", {}))
 
-        user["packages"] = pkgs
-        user["features"] = feats
         user["subscription_billing_type"] = (res or {}).get("subscription_billing_type", "instant")
         user["monthly_fee"] = float((res or {}).get("monthly_fee") or 0.0)
         user["next_renewal_date"] = (res or {}).get("next_renewal_date", "")
@@ -750,9 +786,26 @@ async def me(user=Depends(get_current_user)):
             "country": (res or {}).get("country", "IT"),
         }
 
-        res_routing = normalize_carrier_routing((res or {}).get("carrier_routing"), allow_inherit=False)
+        res_routing = normalize_carrier_routing(
+            (res or {}).get("carrier_routing"),
+            allow_inherit=False,
+            allow_block_rfq=False,
+        )
 
         if user.get("role") == "user":
+            eff_client_mods = _normalize_client_modules(user.get("client_modules"), pkgs)
+            user["client_modules"] = eff_client_mods
+
+            pkgs["ecommerce_sync"] = eff_client_mods["ecommerce_sync"]
+            pkgs["customs_tools"] = eff_client_mods["customs_tools"]
+            pkgs["track_alert"] = eff_client_mods["track_alert"]
+            feats["ecommerce_sync"] = eff_client_mods["ecommerce_sync"]
+            feats["customs_tools"] = eff_client_mods["customs_tools"]
+            feats["tracking_control"] = eff_client_mods["track_alert"]
+
+            user["packages"] = pkgs
+            user["features"] = feats
+
             reseller_carriers = await _get_reseller_enabled_carrier_ids(rid)
             raw_allowed = user.get("allowed_carriers")
             if raw_allowed is None:
@@ -774,7 +827,7 @@ async def me(user=Depends(get_current_user)):
 
             raw_u_routing = user.get("carrier_routing")
             user["carrier_routing"] = (
-                normalize_carrier_routing(raw_u_routing, allow_inherit=True)
+                normalize_carrier_routing(raw_u_routing, allow_inherit=True, allow_block_rfq=True)
                 if isinstance(raw_u_routing, dict)
                 else default_carrier_routing(allow_inherit=False)
             )
@@ -791,6 +844,8 @@ async def me(user=Depends(get_current_user)):
                 "email": user.get("email", ""),
             }
         else:
+            user["packages"] = pkgs
+            user["features"] = feats
             user["carrier_routes"] = eff_routes
             user["carrier_scopes"] = {"brt": eff_brt_scope}
             user["carrier_routing"] = res_routing
@@ -848,6 +903,8 @@ async def list_users(user=Depends(require_admin)):
     items = await db.users.find(q, {"_id": 0, "password": 0}).to_list(1000)
     reseller_cache: Dict[str, List[str]] = {}
     routes_cache: Dict[str, Dict[str, Dict[str, bool]]] = {}
+    packages_cache: Dict[str, Dict[str, bool]] = {}
+
     for it in items:
         it_rid = it.get("reseller_id") or rid
         if it_rid:
@@ -855,11 +912,15 @@ async def list_users(user=Depends(require_admin)):
                 reseller_cache[it_rid] = await _get_reseller_enabled_carrier_ids(it_rid)
             if it_rid not in routes_cache:
                 routes_cache[it_rid] = await _get_reseller_effective_routes(it_rid)
+            if it_rid not in packages_cache:
+                packages_cache[it_rid] = await _get_reseller_effective_packages(it_rid)
             allowed_for_res = reseller_cache[it_rid]
             parent_routes = routes_cache[it_rid]
+            parent_pkgs = packages_cache[it_rid]
         else:
             allowed_for_res = list(ALL_CARRIER_IDS)
             parent_routes = await _get_reseller_effective_routes(None)
+            parent_pkgs = await _get_reseller_effective_packages(None)
 
         if "allowed_carriers" not in it or it["allowed_carriers"] is None:
             it["allowed_carriers"] = list(allowed_for_res)
@@ -880,10 +941,11 @@ async def list_users(user=Depends(require_admin)):
 
         raw_u_routing = it.get("carrier_routing")
         it["carrier_routing"] = (
-            normalize_carrier_routing(raw_u_routing, allow_inherit=True)
+            normalize_carrier_routing(raw_u_routing, allow_inherit=True, allow_block_rfq=True)
             if isinstance(raw_u_routing, dict)
             else default_carrier_routing(allow_inherit=False)
         )
+        it["client_modules"] = _normalize_client_modules(it.get("client_modules"), parent_pkgs)
 
         if not it.get("rate_table_id") and std_rt:
             it["rate_table_id"] = std_rt["id"]
@@ -908,6 +970,7 @@ async def create_client_user(inp: CreateClientInput, admin=Depends(require_admin
     rt_id = inp.rate_table_id if inp.rate_table_id else (std_rt["id"] if std_rt else None)
     reseller_carriers = await _get_reseller_enabled_carrier_ids(rid)
     parent_routes = await _get_reseller_effective_routes(rid)
+    parent_pkgs = await _get_reseller_effective_packages(rid)
     requested_carriers = inp.allowed_carriers if inp.allowed_carriers is not None else reseller_carriers
     clean_carriers = [c for c in requested_carriers if c in reseller_carriers]
 
@@ -921,10 +984,11 @@ async def create_client_user(inp: CreateClientInput, admin=Depends(require_admin
         clean_routes[cid] = _intersect_routes(cid, parent_routes[cid], child_rt)
 
     clean_routing = (
-        normalize_carrier_routing(inp.carrier_routing, allow_inherit=True)
+        normalize_carrier_routing(inp.carrier_routing, allow_inherit=True, allow_block_rfq=True)
         if inp.carrier_routing is not None
         else default_carrier_routing(allow_inherit=True)
     )
+    clean_modules = _normalize_client_modules(inp.client_modules, parent_pkgs)
 
     doc = {
         "id": new_id(),
@@ -946,6 +1010,7 @@ async def create_client_user(inp: CreateClientInput, admin=Depends(require_admin
         "carrier_routes": clean_routes,
         "carrier_scopes": {"brt": _routes_to_legacy_brt(clean_routes["brt"])},
         "carrier_routing": clean_routing,
+        "client_modules": clean_modules,
         "credit_balance": 0.0,
         "created_at": now_iso(),
     }
@@ -989,7 +1054,15 @@ async def update_user(user_id: str, inp: UpdateUserInput, admin=Depends(require_
         update["carrier_scopes"] = {"brt": _routes_to_legacy_brt(brt_rt)}
 
     if "carrier_routing" in update and update["carrier_routing"] is not None:
-        update["carrier_routing"] = normalize_carrier_routing(update["carrier_routing"], allow_inherit=True)
+        update["carrier_routing"] = normalize_carrier_routing(
+            update["carrier_routing"],
+            allow_inherit=True,
+            allow_block_rfq=True,
+        )
+
+    if "client_modules" in update and update["client_modules"] is not None:
+        parent_pkgs = await _get_reseller_effective_packages(target.get("reseller_id"))
+        update["client_modules"] = _normalize_client_modules(update["client_modules"], parent_pkgs)
 
     if "rate_table_id" in update:
         await _validate_rate_table_ownership(
