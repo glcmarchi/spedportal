@@ -1918,10 +1918,23 @@ def _sanitize_quote_list_for_user(items: List[Dict[str, Any]]) -> List[Dict[str,
 async def quote_shipment(q: QuoteRequest, user=Depends(require_approved)):
     full = await _compute_quotes_internal(q, user)
     if user.get("role") == "user":
+        rm = full.get("routing_meta") or {}
+        blocked = bool(rm.get("blocked_for_rfq"))
+        client_routing_meta = {
+            "blocked_for_rfq": blocked,
+            "block_reason": (
+                "Per questa spedizione è prevista una quotazione personalizzata da parte della tua agenzia. "
+                "Invia subito la richiesta con i dati già compilati per ricevere la nostra migliore offerta dedicata."
+                if blocked
+                else ""
+            ),
+            "summary": "",
+            "auto_select_single": bool(rm.get("auto_select_single", False)),
+        }
         return {
             "quotes": _sanitize_quote_list_for_user(full["quotes"]),
             "alternative_quotes": _sanitize_quote_list_for_user(full["alternative_quotes"]),
-            "routing_meta": full.get("routing_meta"),
+            "routing_meta": client_routing_meta,
             "missing_surcharge_labels": full["missing_surcharge_labels"],
             "warnings": [],
             "billed_weight": full["billed_weight"],
@@ -2674,8 +2687,12 @@ async def create_shipment(inp: CreateShipmentInput, user=Depends(require_approve
     if (full_quotes.get("routing_meta") or {}).get("blocked_for_rfq"):
         raise HTTPException(
             400,
-            full_quotes["routing_meta"].get("block_reason")
-            or "Questa spedizione richiede una quotazione dedicata da parte dell'agenzia.",
+            "Per questa spedizione è prevista una quotazione dedicata da parte della tua agenzia."
+            if user.get("role") == "user"
+            else (
+                full_quotes["routing_meta"].get("block_reason")
+                or "Questa spedizione richiede una quotazione dedicata da parte dell'agenzia."
+            ),
         )
 
     all_candidates = full_quotes["quotes"] + full_quotes["alternative_quotes"]
