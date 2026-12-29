@@ -28,10 +28,12 @@ async def _ensure_customs_tools_enabled(user: dict):
         return
     rid = user.get("reseller_id")
     if not rid:
+        if user.get("role") == "user":
+            raise HTTPException(403, "Funzionalità 'Trade & Dogana Tools' non abilitata.")
         return
     res = await db.resellers.find_one({"id": rid}, {"_id": 0, "packages": 1, "features": 1})
     if not res:
-        return
+        raise HTTPException(403, "Agenzia non trovata.")
     pkgs = res.get("packages")
     if isinstance(pkgs, dict) and not pkgs.get("customs_tools", False):
         raise HTTPException(
@@ -41,6 +43,13 @@ async def _ensure_customs_tools_enabled(user: dict):
     feats = res.get("features") or {}
     if feats.get("customs_tools") is False and not (isinstance(pkgs, dict) and pkgs.get("customs_tools")):
         raise HTTPException(403, "Funzionalità 'Trade & Dogana Tools' non abilitata.")
+    if user.get("role") == "user":
+        cmods = user.get("client_modules") or {}
+        if not bool(cmods.get("customs_tools", False)):
+            raise HTTPException(
+                403,
+                "Il modulo 'Trade & Dogana Tools' non è abilitato per questo sub-cliente. Richiedi l'attivazione alla tua agenzia.",
+            )
 
 
 def _require_super_admin(user: dict):
@@ -634,7 +643,12 @@ async def verify_vat_or_eori(inp: VerifyTaxCodeInput, user=Depends(require_appro
 @customs_router.get("/vies-receipt/{log_id}")
 async def download_vies_receipt_pdf(log_id: str, user=Depends(require_approved)):
     await _ensure_customs_tools_enabled(user)
-    rec = await db.vies_logs.find_one({"id": log_id}, {"_id": 0})
+    q: Dict[str, Any] = {"id": log_id}
+    if user.get("role") == "user":
+        q["user_id"] = user["id"]
+    elif user.get("role") == "reseller_admin":
+        q["reseller_id"] = user.get("reseller_id")
+    rec = await db.vies_logs.find_one(q, {"_id": 0})
     if not rec:
         raise HTTPException(404, "Ricevuta di consultazione non trovata")
 
