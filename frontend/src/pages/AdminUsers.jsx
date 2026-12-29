@@ -12,7 +12,7 @@ import { toast } from "sonner";
 import {
   CheckCircle, Prohibit, FileText, Plus, Copy, Wallet,
   PencilSimple, EnvelopeSimple, FloppyDisk, ClockCounterClockwise,
-  Users, Receipt, Sparkle,
+  Users, Receipt, Sparkle, Storefront, Globe, Warning, Crown,
 } from "@phosphor-icons/react";
 
 const ALL_CARRIERS = [
@@ -34,6 +34,39 @@ const ROUTE_DEFS = [
   { key: "world_cross", label: "Mondo Cross-Trade" },
 ];
 
+const CLIENT_MODULE_DEFS = [
+  {
+    key: "ecommerce_sync",
+    label: "Ordini Store (E-commerce & Marketplace)",
+    shortLabel: "Ordini Store",
+    desc: "Coda Ordini da Spedire, import Excel/CSV massivo, collegamento WooCommerce e Amazon File Sync.",
+    icon: Storefront,
+    badgeCls: "bg-purple-50 text-purple-800 border-purple-200",
+  },
+  {
+    key: "customs_tools",
+    label: "Trade & Dogana Tools",
+    shortLabel: "Trade & Dogana",
+    desc: "Validazione indirizzi, EORI/VIES, ricerca HS Code, stima dazi e generatore Proforma / Dual Use PDF.",
+    icon: Globe,
+    badgeCls: "bg-amber-50 text-amber-900 border-amber-200",
+  },
+  {
+    key: "track_alert",
+    label: "Control Tower (Monitoraggio Spedizioni)",
+    shortLabel: "Control Tower",
+    desc: "Dashboard anomalie e giacenze sulle sole spedizioni di questo cliente + download POD (note interne agenzia nascoste).",
+    icon: Warning,
+    badgeCls: "bg-sky-50 text-sky-800 border-sky-200",
+  },
+];
+
+const defaultClientModules = () => ({
+  ecommerce_sync: false,
+  customs_tools: false,
+  track_alert: false,
+});
+
 const emptyClientForm = {
   company_name: "",
   email: "",
@@ -49,13 +82,14 @@ const emptyClientForm = {
   allowed_carriers: [],
   carrier_routes: {},
   carrier_routing: normalizeRoutingForUi(null, true),
+  client_modules: defaultClientModules(),
 };
 
 function routingModeBadge(routing) {
   const m = routing?.mode;
   if (m === "cheapest") {
     return (
-      <span className="inline-flex items-center gap-1 text-[10px] font-bold px-1.5 py-0.5 rounded-sm bg-emerald-50 text-emerald-800 border border-emerald-200 mt-0.5">
+      <span className="inline-flex items-center gap-1 text-[10px] font-bold px-1.5 py-0.5 rounded-sm bg-emerald-50 text-emerald-800 border border-emerald-200">
         <Sparkle size={10} weight="fill" /> Routing: Più economico
       </span>
     );
@@ -63,14 +97,14 @@ function routingModeBadge(routing) {
   if (m === "workflow") {
     const cnt = Array.isArray(routing?.rules) ? routing.rules.length : 0;
     return (
-      <span className="inline-flex items-center gap-1 text-[10px] font-bold px-1.5 py-0.5 rounded-sm bg-orange-50 text-orange-800 border border-orange-200 mt-0.5">
+      <span className="inline-flex items-center gap-1 text-[10px] font-bold px-1.5 py-0.5 rounded-sm bg-orange-50 text-orange-800 border border-orange-200">
         <Sparkle size={10} weight="fill" /> Workflow ({cnt} {cnt === 1 ? "regola" : "regole"})
       </span>
     );
   }
   if (m === "inherit") {
     return (
-      <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded-sm bg-slate-100 text-slate-600 mt-0.5">
+      <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded-sm bg-slate-100 text-slate-600">
         Routing: Eredita Agenzia
       </span>
     );
@@ -81,8 +115,19 @@ function routingModeBadge(routing) {
 export default function AdminUsers() {
   const { user } = useAuth();
   const features = user?.features || {};
+  const pkgs = user?.packages || {};
+  const isSuper = user?.role === "super_admin";
+  const hasAgencyShipCore = isSuper || (pkgs.ship_core !== false && features.shipment_creation !== false);
+
+  const agencyEnabledModules = {
+    ecommerce_sync: isSuper || (hasAgencyShipCore && (!!pkgs.ecommerce_sync || !!features.ecommerce_sync)),
+    customs_tools: isSuper || !!pkgs.customs_tools || !!features.customs_tools,
+    track_alert: isSuper || !!pkgs.track_alert || !!features.tracking_control,
+  };
+  const availableExtraModules = CLIENT_MODULE_DEFS.filter((m) => !!agencyEnabledModules[m.key]);
+
   const canGrantPrepaid =
-    user?.role === "super_admin" ||
+    isSuper ||
     (user?.reseller_billing_type === "postpaid" && features.client_prepaid !== false);
 
   const hostname = typeof window !== "undefined" ? window.location.hostname.toLowerCase() : "";
@@ -248,6 +293,7 @@ export default function AdminUsers() {
       allowed_carriers: availableCarriers.map((c) => c.id),
       carrier_routes: cloneParentRoutes(),
       carrier_routing: normalizeRoutingForUi(null, true),
+      client_modules: defaultClientModules(),
     });
     setOpenModal(true);
   };
@@ -272,6 +318,13 @@ export default function AdminUsers() {
       }
     });
 
+    const rawMods = u.client_modules || {};
+    const mergedModules = {
+      ecommerce_sync: !!agencyEnabledModules.ecommerce_sync && !!rawMods.ecommerce_sync,
+      customs_tools: !!agencyEnabledModules.customs_tools && !!rawMods.customs_tools,
+      track_alert: !!agencyEnabledModules.track_alert && !!rawMods.track_alert,
+    };
+
     setForm({
       company_name: u.company_name || "",
       email: u.email || "",
@@ -287,6 +340,7 @@ export default function AdminUsers() {
       allowed_carriers: userCarriers,
       carrier_routes: mergedRoutes,
       carrier_routing: normalizeRoutingForUi(u.carrier_routing, true),
+      client_modules: mergedModules,
     });
     setOpenModal(true);
   };
@@ -317,6 +371,16 @@ export default function AdminUsers() {
     });
   };
 
+  const toggleClientModule = (modKey, checked) => {
+    setForm((f) => ({
+      ...f,
+      client_modules: {
+        ...(f.client_modules || defaultClientModules()),
+        [modKey]: !!checked,
+      },
+    }));
+  };
+
   const saveClientModal = async () => {
     if (!form.company_name.trim()) {
       toast.error("Inserisci la Ragione Sociale");
@@ -335,6 +399,11 @@ export default function AdminUsers() {
         );
       });
       const cleanRouting = normalizeRoutingForUi(form.carrier_routing, true);
+      const cleanModules = {
+        ecommerce_sync: !!agencyEnabledModules.ecommerce_sync && !!form.client_modules?.ecommerce_sync,
+        customs_tools: !!agencyEnabledModules.customs_tools && !!form.client_modules?.customs_tools,
+        track_alert: !!agencyEnabledModules.track_alert && !!form.client_modules?.track_alert,
+      };
 
       if (editingUser) {
         await api.patch(`/admin/users/${editingUser.id}`, {
@@ -350,6 +419,7 @@ export default function AdminUsers() {
           allowed_carriers: cleanCarriers,
           carrier_routes: cleanRoutes,
           carrier_routing: cleanRouting,
+          client_modules: cleanModules,
         });
         toast.success("Sub-cliente aggiornato!");
       } else {
@@ -368,6 +438,7 @@ export default function AdminUsers() {
           allowed_carriers: cleanCarriers,
           carrier_routes: cleanRoutes,
           carrier_routing: cleanRouting,
+          client_modules: cleanModules,
         });
         toast.success("Sub-cliente creato e attivo!");
       }
@@ -731,11 +802,28 @@ export default function AdminUsers() {
                     const effectiveRateId = rates.some((r) => r.id === u.rate_table_id) ? u.rate_table_id : defaultRateId;
                     const isSuspended = u.status === "suspended";
                     const isApproved = u.status === "approved";
+                    const enabledClientMods = CLIENT_MODULE_DEFS.filter(
+                      (m) => !!agencyEnabledModules[m.key] && !!u.client_modules?.[m.key]
+                    );
+
                     return (
                       <tr key={u.id} className={`border-b border-slate-100 ${isSuspended ? "bg-slate-50/80 opacity-75" : ""}`}>
                         <td className="px-4 py-3">
                           <div className="font-semibold">{u.company_name}</div>
-                          {routingModeBadge(u.carrier_routing)}
+                          <div className="flex flex-wrap gap-1 mt-1">
+                            {routingModeBadge(u.carrier_routing)}
+                            {enabledClientMods.map((m) => {
+                              const MIcon = m.icon;
+                              return (
+                                <span
+                                  key={m.key}
+                                  className={`inline-flex items-center gap-1 text-[10px] font-bold px-1.5 py-0.5 rounded-sm border ${m.badgeCls}`}
+                                >
+                                  <MIcon size={10} weight="fill" /> {m.shortLabel}
+                                </span>
+                              );
+                            })}
+                          </div>
                         </td>
                         <td className="px-4 py-3">
                           <div>{u.email}</div>
@@ -785,7 +873,7 @@ export default function AdminUsers() {
                         </td>
                         <td className="px-4 py-3">
                           <div className="flex items-center gap-1.5 flex-wrap">
-                            <Button size="sm" variant="outline" onClick={() => openEditModal(u)} className="rounded-sm h-8" title="Modifica Anagrafica, Sede, Corrieri e Routing">
+                            <Button size="sm" variant="outline" onClick={() => openEditModal(u)} className="rounded-sm h-8" title="Modifica Anagrafica, Moduli, Corrieri e Routing">
                               <PencilSimple size={14} />
                             </Button>
                             {u.billing_type === "prepaid" && canGrantPrepaid && (
@@ -996,6 +1084,51 @@ export default function AdminUsers() {
                   </div>
                 )}
               </div>
+            </div>
+
+            {/* Moduli Extra Abilitati per questo Sub-Cliente */}
+            <div className="border-t border-slate-200 pt-3 space-y-2.5">
+              <div className="label-caps text-orange-600 flex items-center gap-1.5">
+                <Crown size={14} weight="fill" /> Moduli Extra Abilitati per questo Sub-Cliente
+              </div>
+              <p className="text-xs text-slate-500">
+                I moduli extra sono <b>disattivati di default</b> sui sub-clienti. Puoi concedere selettivamente solo i pacchetti già attivi sulla tua agenzia.
+              </p>
+              {availableExtraModules.length > 0 ? (
+                <div className="grid grid-cols-1 gap-2">
+                  {availableExtraModules.map((mod) => {
+                    const MIcon = mod.icon;
+                    const checked = !!form.client_modules?.[mod.key];
+                    return (
+                      <label
+                        key={mod.key}
+                        className={`flex items-start gap-3 p-3 rounded-sm border cursor-pointer transition-colors ${
+                          checked
+                            ? "border-orange-500 bg-orange-50/40"
+                            : "border-slate-200 bg-slate-50/60 hover:bg-white"
+                        }`}
+                      >
+                        <Checkbox
+                          checked={checked}
+                          onCheckedChange={(v) => toggleClientModule(mod.key, !!v)}
+                          className="mt-0.5"
+                        />
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 text-xs font-bold text-slate-900">
+                            <MIcon size={14} weight="fill" className={checked ? "text-orange-600" : "text-slate-500"} />
+                            <span>{mod.label}</span>
+                          </div>
+                          <div className="text-[11px] text-slate-500 mt-0.5 leading-snug">{mod.desc}</div>
+                        </div>
+                      </label>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="text-xs text-slate-500 bg-slate-50 border border-slate-200 p-3 rounded-sm">
+                  Nessun modulo extra (Ordini Store, Trade &amp; Dogana, Control Tower) è attualmente attivo sul tuo abbonamento agenzia.
+                </div>
+              )}
             </div>
 
             <div className="border-t border-slate-200 pt-3 space-y-2.5">
