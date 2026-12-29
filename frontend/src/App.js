@@ -11,6 +11,7 @@ import ResetPassword from "@/pages/ResetPassword";
 import PendingApproval from "@/pages/PendingApproval";
 import Dashboard from "@/pages/Dashboard";
 import QuickQuote from "@/pages/QuickQuote";
+import QuoteRequests from "@/pages/QuoteRequests";
 import NewShipment from "@/pages/NewShipment";
 import Shipments from "@/pages/Shipments";
 import ImportShipments from "@/pages/ImportShipments";
@@ -86,6 +87,7 @@ export default function App() {
           <Route path="/pending" element={<Protected><PendingApproval /></Protected>} />
           <Route path="/dashboard" element={<Protected><ApprovedRoute><Dashboard /></ApprovedRoute></Protected>} />
           <Route path="/quote" element={<Protected><ApprovedRoute><QuickQuote /></ApprovedRoute></Protected>} />
+          <Route path="/quotes-requests" element={<Protected><ApprovedRoute><QuoteRequests /></ApprovedRoute></Protected>} />
           <Route path="/shipments/new" element={<Protected><ApprovedRoute><NewShipment /></ApprovedRoute></Protected>} />
           <Route path="/store-orders" element={<Protected><ApprovedRoute><StoreOrders /></ApprovedRoute></Protected>} />
           <Route path="/shipments/import" element={<Protected><AdminRoute><ImportShipments /></AdminRoute></Protected>} />
