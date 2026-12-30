@@ -41,14 +41,14 @@ ALERT_STATUSES = EXCEPTION_STATUSES | {"ready_for_pickup"}
 TERMINAL_STATUSES = {"delivered", "cancelled", "failed", "dispatch_failed", "awaiting_payment"}
 ACTIVE_TRANSIT_STATUSES = {"created", "in_transit", "out_for_delivery"}
 
-# Soglie di stallo in ore lavorative (esclusi sabati standard, domeniche e festivi)
-STALL_HOURS_BY_AREA: Dict[str, float] = {
-    "IT": 24.0,
-    "EU": 48.0,
-    "WORLD": 72.0,
+# Soglie predefinite di stallo in ore lavorative (personalizzabili per singolo Reseller)
+DEFAULT_STALL_THRESHOLDS: Dict[str, int] = {
+    "IT": 24,
+    "EU": 48,
+    "WORLD": 72,
+    "created": 36,
+    "out_for_delivery": 24,
 }
-CREATED_STALL_HOURS = 36.0
-OUT_FOR_DELIVERY_STALL_HOURS = 24.0
 
 EVENT_EXCEPTION_KEYWORDS = (
     "errore",
@@ -159,7 +159,7 @@ ITALIAN_PATRON_SAINTS: Dict[str, Tuple[int, int, str]] = {
     "reggio nell emilia": (11, 24, "San Prospero"),
     "piacenza": (7, 4, "Sant'Antonino"),
     "ferrara": (4, 23, "San Giorgio"),
-    "ravenna": (7, 23, "San'Apollinare"),
+    "ravenna": (7, 23, "Sant'Apollinare"),
     "rimini": (10, 14, "San Gaudenzo"),
     "forli": (2, 4, "Madonna del Fuoco"),
     "cesena": (6, 24, "San Giovanni Battista"),
@@ -221,6 +221,18 @@ def _new_id() -> str:
 
 def _hash_pw(pw: str) -> str:
     return bcrypt.hashpw(pw.encode(), bcrypt.gensalt()).decode()
+
+
+def _normalize_stall_thresholds(raw: Any) -> Dict[str, int]:
+    src = raw if isinstance(raw, dict) else {}
+    out: Dict[str, int] = {}
+    for k, default_val in DEFAULT_STALL_THRESHOLDS.items():
+        try:
+            v = int(round(float(src.get(k, default_val))))
+        except Exception:
+            v = default_val
+        out[k] = max(6, min(240, v))
+    return out
 
 
 def _norm_city_name(raw: Optional[str]) -> str:
@@ -610,6 +622,7 @@ def _is_shipment_stalled(
     recipient: Optional[dict] = None,
     services: Optional[dict] = None,
     zone: Optional[str] = None,
+    stall_thresholds: Optional[Dict[str, Any]] = None,
 ) -> bool:
     if status not in ACTIVE_TRANSIT_STATUSES:
         return False
@@ -622,13 +635,14 @@ def _is_shipment_stalled(
     sender_country = (snd.get("country") or "IT").strip().upper()
     allow_sat = bool((services or {}).get("saturday_delivery", False))
 
+    th = _normalize_stall_thresholds(stall_thresholds)
     macro_area = _compute_macro_area({"sender": snd, "recipient": rec, "zone": zone})
-    area_threshold = STALL_HOURS_BY_AREA.get(macro_area, 48.0)
+    area_threshold = float(th.get(macro_area, 48))
 
     if status == "created":
-        stall_threshold = CREATED_STALL_HOURS
+        stall_threshold = float(th.get("created", 36))
     elif status == "out_for_delivery":
-        stall_threshold = min(area_threshold, OUT_FOR_DELIVERY_STALL_HOURS)
+        stall_threshold = min(area_threshold, float(th.get("out_for_delivery", 24)))
     else:
         stall_threshold = area_threshold
 
@@ -818,15 +832,18 @@ async def _get_reseller_ct_prefs(reseller_id: Optional[str]) -> Dict[str, Any]:
             "rules": dict(DEFAULT_NOTIFICATION_RULES),
             "custom_sender_name": "",
             "carrier_support_emails": dict(DEFAULT_CARRIER_SUPPORT_EMAILS),
+            "stall_thresholds": dict(DEFAULT_STALL_THRESHOLDS),
         }
     res = await db.resellers.find_one({"id": reseller_id}, {"_id": 0, "control_tower_prefs": 1, "company_name": 1})
     saved = (res or {}).get("control_tower_prefs") or {}
     rules = {**DEFAULT_NOTIFICATION_RULES, **(saved.get("rules") or {})}
     carrier_emails = {**DEFAULT_CARRIER_SUPPORT_EMAILS, **(saved.get("carrier_support_emails") or {})}
+    stall_thresholds = _normalize_stall_thresholds(saved.get("stall_thresholds"))
     return {
         "rules": rules,
         "custom_sender_name": saved.get("custom_sender_name") or (res or {}).get("company_name") or "Servizio Spedizioni",
         "carrier_support_emails": carrier_emails,
+        "stall_thresholds": stall_thresholds,
     }
 
 
@@ -949,6 +966,7 @@ class ControlTowerPrefsInput(BaseModel):
     rules: Dict[str, str] = Field(default_factory=dict)
     custom_sender_name: Optional[str] = ""
     carrier_support_emails: Dict[str, str] = Field(default_factory=dict)
+    stall_thresholds: Optional[Dict[str, float]] = None
 
 
 class AlertUpdateInput(BaseModel):
@@ -1011,6 +1029,12 @@ async def _reconcile_alerts_with_shipments(user: dict, ships: List[Dict[str, Any
         return
 
     ship_by_id = {s["id"]: s for s in ships}
+    prefs_cache: Dict[Optional[str], Dict[str, Any]] = {}
+
+    async def _get_thresholds(rid: Optional[str]) -> Dict[str, int]:
+        if rid not in prefs_cache:
+            prefs_cache[rid] = await _get_reseller_ct_prefs(rid)
+        return prefs_cache[rid]["stall_thresholds"]
 
     # 1) Promozione semantica di sicurezza: se l'ultimo evento indica chiaramente un'anomalia ma lo stato è rimasto in_transit
     for s in ships:
@@ -1028,7 +1052,7 @@ async def _reconcile_alerts_with_shipments(user: dict, ships: List[Dict[str, Any
             {"$set": {"ticket_status": "resolved", "resolved_reason": "terminal_auto", "updated_at": _now_iso()}},
         )
 
-    # 3) Rivaluta gli alert di ritardo aperti con il calendario festività e le soglie per area
+    # 3) Rivaluta gli alert di ritardo aperti con calendario festività e soglie personalizzate del Reseller
     open_delay_alerts = await db.ct_alerts.find(
         _tenant_query(user, {"status": "delay", "ticket_status": {"$in": ["open", "in_progress"]}}),
         {"_id": 0, "id": 1, "shipment_id": 1},
@@ -1039,6 +1063,7 @@ async def _reconcile_alerts_with_shipments(user: dict, ships: List[Dict[str, Any
         sh = ship_by_id.get(da.get("shipment_id"))
         if not sh:
             continue
+        th = await _get_thresholds(sh.get("reseller_id"))
         still_stalled = _is_shipment_stalled(
             (sh.get("status") or "").lower(),
             sh.get("tracking_events") or [],
@@ -1048,6 +1073,7 @@ async def _reconcile_alerts_with_shipments(user: dict, ships: List[Dict[str, Any
             recipient=sh.get("recipient"),
             services=sh.get("services"),
             zone=sh.get("zone"),
+            stall_thresholds=th,
         )
         if not still_stalled:
             delay_ids_to_clear.append(da["id"])
@@ -1064,17 +1090,20 @@ async def _reconcile_alerts_with_shipments(user: dict, ships: List[Dict[str, Any
         st = (s.get("status") or "").lower()
         if st in ALERT_STATUSES:
             flagged.append((s, st))
-        elif _is_shipment_stalled(
-            st,
-            s.get("tracking_events") or [],
-            s.get("created_at"),
-            s.get("estimated_delivery"),
-            sender=s.get("sender"),
-            recipient=s.get("recipient"),
-            services=s.get("services"),
-            zone=s.get("zone"),
-        ):
-            flagged.append((s, "delay"))
+        else:
+            th = await _get_thresholds(s.get("reseller_id"))
+            if _is_shipment_stalled(
+                st,
+                s.get("tracking_events") or [],
+                s.get("created_at"),
+                s.get("estimated_delivery"),
+                sender=s.get("sender"),
+                recipient=s.get("recipient"),
+                services=s.get("services"),
+                zone=s.get("zone"),
+                stall_thresholds=th,
+            ):
+                flagged.append((s, "delay"))
 
     if not flagged:
         return
@@ -1159,6 +1188,7 @@ async def get_ct_preferences(user: dict = Depends(_get_user)):
             "rules": prefs["rules"],
             "custom_sender_name": prefs["custom_sender_name"],
             "carrier_support_emails": {},
+            "stall_thresholds": prefs["stall_thresholds"],
         }
     return prefs
 
@@ -1170,6 +1200,7 @@ async def update_ct_preferences(inp: ControlTowerPrefsInput, user: dict = Depend
     rid = user.get("reseller_id")
     if not rid:
         raise HTTPException(400, "Nessun reseller associato")
+    existing = await _get_reseller_ct_prefs(rid)
     allowed_vals = {"reseller_only", "recipient_only", "both", "none"}
     clean_rules = {
         k: (v if v in allowed_vals else "reseller_only")
@@ -1179,10 +1210,16 @@ async def update_ct_preferences(inp: ControlTowerPrefsInput, user: dict = Depend
         cid: (str((inp.carrier_support_emails or {}).get(cid) or "").strip().lower())
         for cid in DEFAULT_CARRIER_SUPPORT_EMAILS
     }
+    clean_thresholds = (
+        _normalize_stall_thresholds({**existing["stall_thresholds"], **inp.stall_thresholds})
+        if isinstance(inp.stall_thresholds, dict)
+        else existing["stall_thresholds"]
+    )
     doc = {
         "rules": clean_rules,
         "custom_sender_name": (inp.custom_sender_name or "").strip(),
         "carrier_support_emails": clean_emails,
+        "stall_thresholds": clean_thresholds,
     }
     await db.resellers.update_one({"id": rid}, {"$set": {"control_tower_prefs": doc}})
     return {"ok": True, **doc}
@@ -1843,6 +1880,11 @@ async def sync_active_shipments(user: dict = Depends(_get_user)):
             )
             return {"synced": 1, "new_alerts": 0}
 
+        rid = s.get("reseller_id")
+        if rid not in prefs_cache:
+            prefs_cache[rid] = await _get_reseller_ct_prefs(rid)
+        stall_th = prefs_cache[rid].get("stall_thresholds")
+
         created_alert = 0
         if new_status in ALERT_STATUSES:
             created_alert = await _create_alert_and_notify(
@@ -1857,6 +1899,7 @@ async def sync_active_shipments(user: dict = Depends(_get_user)):
             recipient=s.get("recipient"),
             services=s.get("services"),
             zone=s.get("zone"),
+            stall_thresholds=stall_th,
         ):
             created_alert = await _create_alert_and_notify(
                 ship=s, alert_status="delay", prefs_cache=prefs_cache
@@ -2202,7 +2245,7 @@ async def public_register_occasional_subclient(token: str, inp: OccasionalRegist
         "allowed_carriers": enabled_carriers,
         "client_modules": {"ecommerce_sync": False, "customs_tools": False, "track_alert": False},
         "credit_balance": 0.0,
-        "created_at": _now_iso(),
+        "created_at": now_iso() if False else _now_iso(),
     }
     await db.users.insert_one(new_user)
     return {
