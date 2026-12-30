@@ -7,6 +7,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { toast } from "sonner";
 import {
   ArrowsClockwise,
@@ -25,6 +26,7 @@ import {
   Package,
   ArrowRight,
   CalendarBlank,
+  Question,
   X,
 } from "@phosphor-icons/react";
 
@@ -47,9 +49,78 @@ const RULE_EVENTS = [
   { key: "exception", label: "Giacenza / Tentativo fallito / Indirizzo errato / Reso" },
   { key: "in_customs", label: "Blocco o verifica doganale" },
   { key: "ready_for_pickup", label: "Arrivata al Locker / Punto Ritiro (in attesa ritiro)" },
-  { key: "delay", label: "Ritardo anomalo / Spedizione ferma (>48h lavorative)" },
+  { key: "delay", label: "Ritardo anomalo / Spedizione ferma oltre soglia lavorativa" },
   { key: "in_transit", label: "Partita / In transito" },
   { key: "delivered", label: "Consegnata" },
+];
+
+const DEFAULT_STALL_THRESHOLDS = {
+  IT: 24,
+  EU: 48,
+  WORLD: 72,
+  created: 36,
+  out_for_delivery: 24,
+};
+
+const STALL_THRESHOLD_FIELDS = [
+  {
+    key: "IT",
+    label: "Transito Italia (Nazionale)",
+    tooltip: "Tempo massimo senza nuovi avanzamenti di tracking per spedizioni Italia → Italia già affidate al corriere.",
+    options: [
+      { value: 12, label: "12 ore lav. (mezza giornata · molto reattivo)" },
+      { value: 24, label: "24 ore lav. (1 giorno lavorativo · consigliato)" },
+      { value: 36, label: "36 ore lav. (1,5 giorni lavorativi)" },
+      { value: 48, label: "48 ore lav. (2 giorni lavorativi)" },
+      { value: 72, label: "72 ore lav. (3 giorni lavorativi)" },
+    ],
+  },
+  {
+    key: "EU",
+    label: "Transito Europa (UE / Extra-UE Europa)",
+    tooltip: "Tempo massimo senza scansioni di transito per spedizioni su tratte europee (es. DPD, DHL, UPS, FedEx).",
+    options: [
+      { value: 24, label: "24 ore lav. (1 giorno lavorativo)" },
+      { value: 36, label: "36 ore lav. (1,5 giorni lavorativi)" },
+      { value: 48, label: "48 ore lav. (2 giorni lavorativi · consigliato)" },
+      { value: 72, label: "72 ore lav. (3 giorni lavorativi)" },
+      { value: 96, label: "96 ore lav. (4 giorni lavorativi)" },
+    ],
+  },
+  {
+    key: "WORLD",
+    label: "Transito Mondo (Extra-Europa)",
+    tooltip: "Tempo massimo senza aggiornamenti su spedizioni intercontinentali (include fisiologici tempi di volo e hub).",
+    options: [
+      { value: 48, label: "48 ore lav. (2 giorni lavorativi)" },
+      { value: 72, label: "72 ore lav. (3 giorni lavorativi · consigliato)" },
+      { value: 96, label: "96 ore lav. (4 giorni lavorativi)" },
+      { value: 120, label: "120 ore lav. (5 giorni lavorativi)" },
+      { value: 144, label: "144 ore lav. (6 giorni lavorativi)" },
+    ],
+  },
+  {
+    key: "created",
+    label: "Etichetta creata / In attesa di ritiro",
+    tooltip: "Segnala spedizioni con dati trasmessi al corriere ma non ancora ritirate fisicamente entro il tempo impostato.",
+    options: [
+      { value: 24, label: "24 ore lav. (1 giorno lavorativo)" },
+      { value: 36, label: "36 ore lav. (1,5 giorni lavorativi · consigliato)" },
+      { value: 48, label: "48 ore lav. (2 giorni lavorativi)" },
+      { value: 72, label: "72 ore lav. (3 giorni lavorativi)" },
+    ],
+  },
+  {
+    key: "out_for_delivery",
+    label: "In consegna senza esito",
+    tooltip: "Segnala pacchi usciti sul furgone in consegna che non risultano né consegnati né in anomalia entro la soglia.",
+    options: [
+      { value: 12, label: "12 ore lav. (stessa giornata / mattina succ.)" },
+      { value: 24, label: "24 ore lav. (1 giorno lavorativo · consigliato)" },
+      { value: 36, label: "36 ore lav. (1,5 giorni lavorativi)" },
+      { value: 48, label: "48 ore lav. (2 giorni lavorativi)" },
+    ],
+  },
 ];
 
 const CARRIER_SUPPORT_FIELDS = [
@@ -121,6 +192,26 @@ function formatShortDate(isoDate) {
   return `${isoDate.slice(8, 10)}/${isoDate.slice(5, 7)}`;
 }
 
+function InfoTooltip({ text, title, widthClass = "w-72" }) {
+  return (
+    <Popover>
+      <PopoverTrigger asChild>
+        <button
+          type="button"
+          className="inline-flex items-center text-slate-400 hover:text-orange-600 ml-1 align-middle"
+          aria-label={title || "Informazioni"}
+        >
+          <Question size={14} weight="fill" />
+        </button>
+      </PopoverTrigger>
+      <PopoverContent className={`${widthClass} text-xs p-3 rounded-sm text-slate-700 leading-relaxed space-y-1.5`}>
+        {title && <div className="font-bold text-slate-900">{title}</div>}
+        <div>{text}</div>
+      </PopoverContent>
+    </Popover>
+  );
+}
+
 export default function ControlTower() {
   const { user } = useAuth();
   const isResellerOrAdmin = ["reseller_admin", "super_admin", "admin"].includes(user?.role);
@@ -147,7 +238,7 @@ export default function ControlTower() {
   const [areaFilter, setAreaFilter] = useState("all");
   const [searchQ, setSearchQ] = useState("");
 
-  // Dialog preferenze notifiche + email filiali corrieri
+  // Dialog preferenze notifiche, soglie di stallo ed email filiali corrieri
   const [prefsOpen, setPrefsOpen] = useState(false);
   const [prefsSaving, setPrefsSaving] = useState(false);
   const [prefs, setPrefs] = useState({
@@ -160,6 +251,7 @@ export default function ControlTower() {
       in_transit: "none",
       delivered: "none",
     },
+    stall_thresholds: { ...DEFAULT_STALL_THRESHOLDS },
     carrier_support_emails: {
       brt: "",
       gls: "",
@@ -233,6 +325,10 @@ export default function ControlTower() {
           delivered: "none",
           ...(r.data.rules || {}),
         },
+        stall_thresholds: {
+          ...DEFAULT_STALL_THRESHOLDS,
+          ...(r.data.stall_thresholds || {}),
+        },
         carrier_support_emails: {
           brt: "",
           gls: "",
@@ -245,7 +341,7 @@ export default function ControlTower() {
       });
       setPrefsOpen(true);
     } catch (err) {
-      toast.error(err?.response?.data?.detail || "Impossibile caricare le regole di notifica");
+      toast.error(err?.response?.data?.detail || "Impossibile caricare le impostazioni della Control Tower");
     }
   };
 
@@ -254,8 +350,9 @@ export default function ControlTower() {
     setPrefsSaving(true);
     try {
       await api.put("/control-tower/preferences", prefs);
-      toast.success("Regole e indirizzi assistenza corrieri salvati");
+      toast.success("Regole, soglie di stallo e indirizzi assistenza salvati");
       setPrefsOpen(false);
+      await loadSummary();
     } catch (err) {
       toast.error(err?.response?.data?.detail || "Errore salvataggio preferenze");
     } finally {
@@ -446,7 +543,7 @@ export default function ControlTower() {
             Control Tower
           </h1>
           <p className="text-sm text-slate-500 mt-1">
-            Monitoraggio proattivo di anomalie, giacenze, locker/punti ritiro, dogane e ritardi oltre 48h lavorative.
+            Monitoraggio proattivo di anomalie, giacenze, locker/punti ritiro, dogane e ritardi oltre soglia lavorativa.
           </p>
         </div>
         <div className="flex items-center gap-2.5 flex-wrap">
@@ -465,7 +562,7 @@ export default function ControlTower() {
           </Button>
           {isResellerOrAdmin && (
             <Button variant="outline" onClick={openPrefs} className="rounded-sm h-11">
-              <GearSix size={16} className="mr-2" /> Regole &amp; Email Corrieri
+              <GearSix size={16} className="mr-2" /> Regole, Soglie &amp; Corrieri
             </Button>
           )}
         </div>
@@ -479,7 +576,7 @@ export default function ControlTower() {
             <div className="font-bold text-sky-900">
               Festività sulle tue località di destinazione attive
               <span className="font-normal text-sky-800 ml-1.5">
-                (il timer stallo 48h si sospende automaticamente nei festivi e nel weekend)
+                (il timer di stallo si sospende automaticamente nei festivi e nel weekend)
               </span>
             </div>
             <div className="flex flex-wrap gap-1.5">
@@ -538,7 +635,7 @@ export default function ControlTower() {
           active={activeFilter === "delayed"}
           onClick={() => setActiveFilter(activeFilter === "delayed" ? "all" : "delayed")}
           icon={Clock}
-          label="Ferme >48h lav."
+          label="In Ritardo / Ferme"
           value={kpis.delayed ?? 0}
           accent="bg-amber-100 text-amber-800"
           borderActive="border-amber-500 ring-1 ring-amber-200"
@@ -571,7 +668,7 @@ export default function ControlTower() {
             ["exceptions", "Giacenze / Anomalie"],
             ["ready_for_pickup", "Al Locker / Point"],
             ["in_customs", "In Dogana"],
-            ["delayed", "Ferme >48h lav."],
+            ["delayed", "In Ritardo / Ferme"],
             ["waiting_recipient", "Attesa Cliente"],
             ["instructions_received", "Istruzioni Ricevute"],
           ].map(([k, lbl]) => (
@@ -888,11 +985,11 @@ export default function ControlTower() {
         )}
       </div>
 
-      {/* Dialog Regole Notifiche & Email Assistenza Corrieri */}
+      {/* Dialog Regole Notifiche, Soglie Stallo & Email Assistenza Corrieri */}
       <Dialog open={prefsOpen} onOpenChange={setPrefsOpen}>
-        <DialogContent className="rounded-sm max-w-xl max-h-[88vh] overflow-y-auto">
+        <DialogContent className="rounded-sm max-w-2xl max-h-[90vh] overflow-y-auto">
           <DialogHeader>
-            <DialogTitle style={{ fontFamily: "Chivo" }}>Regole Notifiche &amp; Rubrica Corrieri</DialogTitle>
+            <DialogTitle style={{ fontFamily: "Chivo" }}>Regole, Soglie di Stallo &amp; Corrieri</DialogTitle>
           </DialogHeader>
           <form onSubmit={savePrefs} className="space-y-5 text-sm">
             <div>
@@ -903,6 +1000,87 @@ export default function ControlTower() {
                 placeholder="Es. La Tua Azienda Spedizioni"
                 className="mt-1 rounded-sm h-10"
               />
+            </div>
+
+            {/* Soglie di stallo guidate + tooltip esplicativo */}
+            <div className="space-y-3 border-t border-slate-200 pt-3">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center">
+                  <span className="label-caps text-orange-700">Soglie di Stallo / Ritardo (ore lavorative)</span>
+                  <InfoTooltip
+                    widthClass="w-80"
+                    title="Come funzionano le soglie di stallo?"
+                    text={
+                      <div className="space-y-1.5">
+                        <p>
+                          <b>Cosa sono:</b> indicano dopo quante <b>ore lavorative</b> senza un nuovo avanzamento di tracking la Control Tower deve segnalare una spedizione come <b>In Ritardo / Ferma</b>.
+                        </p>
+                        <p>
+                          <b>Come vengono contate:</b> il cronometro esclude automaticamente weekend, festività nazionali (Italia/estero) e Santi Patroni locali. Un giorno lavorativo pieno vale <b>24 ore lavorative</b>.
+                        </p>
+                        <p>
+                          <b>Come impostarle:</b> scegli uno degli intervalli consigliati in base ai tempi medi dei tuoi corrieri. Soglie più basse avvisano prima ma aumentano le segnalazioni; soglie più alte riducono il rumore.
+                        </p>
+                      </div>
+                    }
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPrefs((p) => ({ ...p, stall_thresholds: { ...DEFAULT_STALL_THRESHOLDS } }))
+                  }
+                  className="text-[11px] font-bold text-slate-600 hover:text-orange-600 underline"
+                >
+                  Ripristina consigliati
+                </button>
+              </div>
+              <p className="text-xs text-slate-500">
+                Al salvataggio la Control Tower rivaluta subito le spedizioni attive applicando le nuove soglie (weekend e festivi esclusi).
+              </p>
+
+              <div className="space-y-2.5 bg-slate-50 border border-slate-200 rounded-sm p-3.5">
+                {STALL_THRESHOLD_FIELDS.map((field) => {
+                  const currentVal = Number(
+                    prefs.stall_thresholds?.[field.key] ?? DEFAULT_STALL_THRESHOLDS[field.key]
+                  );
+                  const hasCurrentInOptions = field.options.some((o) => o.value === currentVal);
+                  return (
+                    <div
+                      key={field.key}
+                      className="flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                    >
+                      <span className="text-xs font-semibold text-slate-800 inline-flex items-center">
+                        {field.label}
+                        <InfoTooltip text={field.tooltip} title={field.label} />
+                      </span>
+                      <select
+                        value={currentVal}
+                        onChange={(e) =>
+                          setPrefs((p) => ({
+                            ...p,
+                            stall_thresholds: {
+                              ...DEFAULT_STALL_THRESHOLDS,
+                              ...(p.stall_thresholds || {}),
+                              [field.key]: Number(e.target.value),
+                            },
+                          }))
+                        }
+                        className="h-9 border border-slate-300 rounded-sm px-2.5 text-xs bg-white sm:w-72"
+                      >
+                        {!hasCurrentInOptions && (
+                          <option value={currentVal}>{currentVal} ore lav. (valore attuale)</option>
+                        )}
+                        {field.options.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
 
             <div className="space-y-2.5 border-t border-slate-200 pt-3">
@@ -983,7 +1161,7 @@ export default function ControlTower() {
                 type="email"
                 value={carrierEmail}
                 onChange={(e) => setCarrierEmail(e.target.value)}
-                placeholder="Inserisci email filiale o configura in Regole & Email Corrieri"
+                placeholder="Inserisci email filiale o configura in Regole, Soglie & Corrieri"
                 className="mt-1 rounded-sm h-9 text-xs"
               />
             </div>
