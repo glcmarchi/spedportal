@@ -40,7 +40,45 @@ EXCEPTION_STATUSES = {
 ALERT_STATUSES = EXCEPTION_STATUSES | {"ready_for_pickup"}
 TERMINAL_STATUSES = {"delivered", "cancelled", "failed", "dispatch_failed", "awaiting_payment"}
 ACTIVE_TRANSIT_STATUSES = {"created", "in_transit", "out_for_delivery"}
-STALL_HOURS_THRESHOLD = 48.0  # ore lavorative (esclusi sabati standard, domeniche e festivi)
+
+# Soglie di stallo in ore lavorative (esclusi sabati standard, domeniche e festivi)
+STALL_HOURS_BY_AREA: Dict[str, float] = {
+    "IT": 24.0,
+    "EU": 48.0,
+    "WORLD": 72.0,
+}
+CREATED_STALL_HOURS = 36.0
+OUT_FOR_DELIVERY_STALL_HOURS = 24.0
+
+EVENT_EXCEPTION_KEYWORDS = (
+    "errore",
+    "trasferimento dei dati",
+    "disguido",
+    "giacenza",
+    "mancata consegna",
+    "non consegnat",
+    "tentativo di consegna non riuscito",
+    "impossibile consegnare",
+    "non è stato possibile",
+    "non e' stato possibile",
+    "indirizzo errato",
+    "indirizzo incompleto",
+    "indirizzo sconosciuto",
+    "indirizzo insufficiente",
+    "assente",
+    "irreperibile",
+    "rifiutat",
+    "destinatario chiuso",
+    "chiuso per ferie",
+    "danneggi",
+    "smarrit",
+    "sospes",
+    "blocc",
+    "anomalia",
+    "avviso lasciato",
+    "ferma in sede",
+    "ferma in filiale",
+)
 
 OFFICIAL_POD_CARRIERS = {"dhl", "tnt", "ups"}
 POD_CARRIER_SHORT = {
@@ -83,7 +121,7 @@ STATUS_LABELS_IT = {
     "out_for_delivery": "In consegna oggi",
     "ready_for_pickup": "Pronta al Locker / Punto Ritiro",
     "in_customs": "In dogana / Verifica doganale",
-    "delay": "In ritardo / Ferma da oltre 48h lav.",
+    "delay": "In ritardo / Ferma oltre soglia lavorativa",
     "exception": "Anomalia di consegna / Giacenza",
     "giacenza": "In giacenza presso la filiale",
     "in_storage": "In giacenza presso la filiale",
@@ -121,7 +159,7 @@ ITALIAN_PATRON_SAINTS: Dict[str, Tuple[int, int, str]] = {
     "reggio nell emilia": (11, 24, "San Prospero"),
     "piacenza": (7, 4, "Sant'Antonino"),
     "ferrara": (4, 23, "San Giorgio"),
-    "ravenna": (7, 23, "Sant'Apollinare"),
+    "ravenna": (7, 23, "San'Apollinare"),
     "rimini": (10, 14, "San Gaudenzo"),
     "forli": (2, 4, "Madonna del Fuoco"),
     "cesena": (6, 24, "San Giovanni Battista"),
@@ -524,6 +562,44 @@ def _extract_return_tracking_from_events(events: List[Dict[str, Any]], original_
     return None
 
 
+def _norm_event_label(raw: Optional[str]) -> str:
+    s = (raw or "").strip().lower()
+    s = re.sub(r"\s+", " ", s)
+    return s
+
+
+def _infer_event_anomaly_status(status: str, events: List[Dict[str, Any]]) -> Optional[str]:
+    """Rete di sicurezza multi-corriere: ispeziona l'ultimo evento reale per intercettare anomalie non mappate."""
+    st = (status or "").lower()
+    if st in TERMINAL_STATUSES or st in ALERT_STATUSES:
+        return None
+
+    real_events = [ev for ev in (events or []) if ev.get("code") != "imported" and (ev.get("label") or "").strip()]
+    if not real_events:
+        return None
+
+    latest_lbl = _norm_event_label(real_events[0].get("label"))
+    if not latest_lbl:
+        return None
+
+    # Evita falsi positivi su frasi di chiusura/risoluzione
+    if "nessun errore" in latest_lbl:
+        return None
+
+    if any(k in latest_lbl for k in ("reso al mittente", "rientro al mittente", "ritorno al mittente", "traccia il reso")):
+        return "return_to_sender"
+    if "restituit" in latest_lbl and "contrassegno" not in latest_lbl:
+        return "return_to_sender"
+
+    if any(k in latest_lbl for k in ("dogana", "customs", "sdoganamento")):
+        return "in_customs"
+
+    if any(k in latest_lbl for k in EVENT_EXCEPTION_KEYWORDS):
+        return "exception"
+
+    return None
+
+
 def _is_shipment_stalled(
     status: str,
     events: List[Dict[str, Any]],
@@ -533,6 +609,7 @@ def _is_shipment_stalled(
     sender: Optional[dict] = None,
     recipient: Optional[dict] = None,
     services: Optional[dict] = None,
+    zone: Optional[str] = None,
 ) -> bool:
     if status not in ACTIVE_TRANSIT_STATUSES:
         return False
@@ -544,6 +621,16 @@ def _is_shipment_stalled(
     dest_city = rec.get("city") or ""
     sender_country = (snd.get("country") or "IT").strip().upper()
     allow_sat = bool((services or {}).get("saturday_delivery", False))
+
+    macro_area = _compute_macro_area({"sender": snd, "recipient": rec, "zone": zone})
+    area_threshold = STALL_HOURS_BY_AREA.get(macro_area, 48.0)
+
+    if status == "created":
+        stall_threshold = CREATED_STALL_HOURS
+    elif status == "out_for_delivery":
+        stall_threshold = min(area_threshold, OUT_FOR_DELIVERY_STALL_HOURS)
+    else:
+        stall_threshold = area_threshold
 
     if estimated_delivery:
         est_dt = _parse_ts_utc(str(estimated_delivery)[:10])
@@ -559,15 +646,31 @@ def _is_shipment_stalled(
             if overdue_bh >= 24.0:
                 return True
 
-    ref_dt = None
+    # Raccoglie gli eventi reali ordinati dal più recente al più vecchio
+    parsed_events: List[Tuple[datetime, str]] = []
     for ev in (events or []):
         if ev.get("code") == "imported":
             continue
         parsed = _parse_ts_utc(ev.get("ts"))
-        if parsed and (ref_dt is None or parsed > ref_dt):
-            ref_dt = parsed
+        if parsed:
+            parsed_events.append((parsed, _norm_event_label(ev.get("label"))))
+    parsed_events.sort(key=lambda x: x[0], reverse=True)
+
+    ref_dt: Optional[datetime] = None
+    if parsed_events:
+        # Se lo stesso evento identico si ripete più volte di fila, usa il timestamp della PRIMA occorrenza
+        # della serie ripetuta (evita che un ping/errore ripetuto azzeri ogni giorno il contatore di stallo)
+        latest_ts, latest_lbl = parsed_events[0]
+        ref_dt = latest_ts
+        if latest_lbl:
+            for ev_ts, ev_lbl in parsed_events[1:]:
+                if ev_lbl == latest_lbl:
+                    ref_dt = ev_ts
+                else:
+                    break
     if ref_dt is None:
         ref_dt = _parse_ts_utc(created_at)
+
     if ref_dt:
         elapsed_bh = _compute_business_hours_elapsed(
             ref_dt, now,
@@ -576,7 +679,7 @@ def _is_shipment_stalled(
             sender_country=sender_country,
             allow_saturday=allow_sat,
         )
-        if elapsed_bh > STALL_HOURS_THRESHOLD:
+        if elapsed_bh > stall_threshold:
             return True
     return False
 
@@ -909,13 +1012,23 @@ async def _reconcile_alerts_with_shipments(user: dict, ships: List[Dict[str, Any
 
     ship_by_id = {s["id"]: s for s in ships}
 
-    terminal_ids = [s["id"] for s in ships if s.get("status") in ("delivered", "cancelled")]
+    # 1) Promozione semantica di sicurezza: se l'ultimo evento indica chiaramente un'anomalia ma lo stato è rimasto in_transit
+    for s in ships:
+        cur_st = (s.get("status") or "").lower()
+        inferred = _infer_event_anomaly_status(cur_st, s.get("tracking_events") or [])
+        if inferred:
+            s["status"] = inferred
+            await db.shipments.update_one({"id": s["id"]}, {"$set": {"status": inferred}})
+
+    # 2) Chiude automaticamente gli alert di spedizioni consegnate o annullate
+    terminal_ids = [s["id"] for s in ships if (s.get("status") or "").lower() in ("delivered", "cancelled")]
     if terminal_ids:
         await db.ct_alerts.update_many(
             {"shipment_id": {"$in": terminal_ids}, "ticket_status": {"$ne": "resolved"}},
             {"$set": {"ticket_status": "resolved", "resolved_reason": "terminal_auto", "updated_at": _now_iso()}},
         )
 
+    # 3) Rivaluta gli alert di ritardo aperti con il calendario festività e le soglie per area
     open_delay_alerts = await db.ct_alerts.find(
         _tenant_query(user, {"status": "delay", "ticket_status": {"$in": ["open", "in_progress"]}}),
         {"_id": 0, "id": 1, "shipment_id": 1},
@@ -934,6 +1047,7 @@ async def _reconcile_alerts_with_shipments(user: dict, ships: List[Dict[str, Any
             sender=sh.get("sender"),
             recipient=sh.get("recipient"),
             services=sh.get("services"),
+            zone=sh.get("zone"),
         )
         if not still_stalled:
             delay_ids_to_clear.append(da["id"])
@@ -944,13 +1058,30 @@ async def _reconcile_alerts_with_shipments(user: dict, ships: List[Dict[str, Any
             {"$set": {"ticket_status": "resolved", "resolved_reason": "business_hours_recalc", "updated_at": _now_iso()}},
         )
 
-    alert_ships = [s for s in ships if (s.get("status") or "").lower() in ALERT_STATUSES]
-    if not alert_ships:
+    # 4) Raccoglie tutte le spedizioni che meritano un alert: ALERT_STATUSES oppure stallo oltre soglia lavorativa
+    flagged: List[Tuple[Dict[str, Any], str]] = []
+    for s in ships:
+        st = (s.get("status") or "").lower()
+        if st in ALERT_STATUSES:
+            flagged.append((s, st))
+        elif _is_shipment_stalled(
+            st,
+            s.get("tracking_events") or [],
+            s.get("created_at"),
+            s.get("estimated_delivery"),
+            sender=s.get("sender"),
+            recipient=s.get("recipient"),
+            services=s.get("services"),
+            zone=s.get("zone"),
+        ):
+            flagged.append((s, "delay"))
+
+    if not flagged:
         return
 
-    alert_ids = [s["id"] for s in alert_ships]
+    flagged_ids = [s["id"] for s, _ in flagged]
     existing_all = await db.ct_alerts.find(
-        {"shipment_id": {"$in": alert_ids}},
+        {"shipment_id": {"$in": flagged_ids}},
         {"_id": 0, "id": 1, "shipment_id": 1, "status": 1, "ticket_status": 1, "return_tracking_number": 1},
     ).to_list(2000)
 
@@ -959,9 +1090,8 @@ async def _reconcile_alerts_with_shipments(user: dict, ships: List[Dict[str, Any
         by_sid.setdefault(a["shipment_id"], []).append(a)
 
     to_insert: List[Dict[str, Any]] = []
-    for s in alert_ships:
+    for s, alert_st in flagged:
         sid = s["id"]
-        st = (s.get("status") or "exception").lower()
         ret_trk = s.get("return_tracking_number") or _extract_return_tracking_from_events(
             s.get("tracking_events") or [], s.get("tracking_number", "")
         )
@@ -973,9 +1103,9 @@ async def _reconcile_alerts_with_shipments(user: dict, ships: List[Dict[str, Any
         open_alert = next((a for a in alist if a.get("ticket_status") != "resolved"), None)
         if open_alert:
             patch: Dict[str, Any] = {}
-            if open_alert.get("status") != st:
-                patch["status"] = st
-                patch["status_label"] = STATUS_LABELS_IT.get(st, st)
+            if open_alert.get("status") != alert_st:
+                patch["status"] = alert_st
+                patch["status_label"] = STATUS_LABELS_IT.get(alert_st, alert_st)
             if ret_trk and open_alert.get("return_tracking_number") != ret_trk:
                 patch["return_tracking_number"] = ret_trk
             if patch:
@@ -984,7 +1114,7 @@ async def _reconcile_alerts_with_shipments(user: dict, ships: List[Dict[str, Any
             continue
 
         already_resolved_same = any(
-            a.get("ticket_status") == "resolved" and a.get("status") == st
+            a.get("ticket_status") == "resolved" and a.get("status") == alert_st
             for a in alist
         )
         if already_resolved_same:
@@ -1003,8 +1133,8 @@ async def _reconcile_alerts_with_shipments(user: dict, ships: List[Dict[str, Any
             "carrier_name": s.get("carrier_name", s.get("carrier_id", "")),
             "recipient_name": rec.get("company_name") or "",
             "recipient_email": rec.get("email") or "",
-            "status": st,
-            "status_label": STATUS_LABELS_IT.get(st, st),
+            "status": alert_st,
+            "status_label": STATUS_LABELS_IT.get(alert_st, alert_st),
             "ticket_status": "open",
             "internal_note": "",
             "public_track_token": token,
@@ -1682,8 +1812,12 @@ async def sync_active_shipments(user: dict = Depends(_get_user)):
         if not live:
             return {"synced": 0, "new_alerts": 0}
 
-        new_status = (live.get("status") or s.get("status") or "in_transit").lower()
         new_events = live.get("events") or s.get("tracking_events") or []
+        new_status = (live.get("status") or s.get("status") or "in_transit").lower()
+        inferred_anomaly = _infer_event_anomaly_status(new_status, new_events)
+        if inferred_anomaly:
+            new_status = inferred_anomaly
+
         new_est = live.get("estimated_delivery") or s.get("estimated_delivery")
         ret_trk = live.get("return_tracking_number") or _extract_return_tracking_from_events(new_events, tn)
 
@@ -1722,6 +1856,7 @@ async def sync_active_shipments(user: dict = Depends(_get_user)):
             sender=s.get("sender"),
             recipient=s.get("recipient"),
             services=s.get("services"),
+            zone=s.get("zone"),
         ):
             created_alert = await _create_alert_and_notify(
                 ship=s, alert_status="delay", prefs_cache=prefs_cache
