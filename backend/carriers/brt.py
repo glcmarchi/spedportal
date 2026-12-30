@@ -3,7 +3,7 @@ import re
 import io
 import math
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, date, timezone, timedelta
 from typing import Dict, Any, List, Optional, Tuple
 import httpx
 import openpyxl
@@ -33,6 +33,40 @@ EU_DPD_COUNTRIES = {
     "HU", "IE", "LV", "LT", "LU", "MT", "NL", "PL", "PT", "RO", "SK",
     "SI", "ES", "SE", "CH", "GB", "UK", "NO",
 }
+
+_IT_FIXED_HOLIDAYS = {
+    (1, 1), (1, 6), (4, 25), (5, 1), (6, 2), (8, 15), (11, 1), (12, 8), (12, 25), (12, 26),
+}
+
+_BRT_ISLAND_HINTS = (
+    "cagliari", "sassari", "olbia", "nuoro", "oristano", "alghero", "sardegna",
+    "palermo", "catania", "messina", "siracusa", "trapani", "ragusa", "agrigento", "enna", "caltanissetta", "sicilia",
+    "reggio calabria", "catanzaro", "cosenza", "crotone", "vibo valentia",
+)
+
+_BRT_EXCEPTION_KEYWORDS = (
+    "giacenza",
+    "mancata consegna",
+    "non consegnat",
+    "tentativo di consegna non riuscito",
+    "assente",
+    "indirizzo",
+    "rifiutat",
+    "blocc",
+    "anomalia",
+    "errore",
+    "trasferimento dei dati",
+    "disguido",
+    "danneggi",
+    "smarrit",
+    "sospes",
+    "impossibile consegnare",
+    "destinatario chiuso",
+    "chiuso per ferie",
+    "irreperibile",
+    "avviso lasciato",
+    "ferma in filiale",
+)
 
 
 def default_brt_limits() -> Dict[str, Any]:
@@ -297,16 +331,29 @@ def _brt_error_info(data: Any, status_code: int) -> Tuple[Optional[int], str]:
 
 
 def _normalize_brt_date(ev_date: str) -> str:
-    d = (ev_date or "").strip().replace("/", ".").replace("-", ".")
-    m = re.match(r"^(\d{1,2})\.(\d{1,2})\.(\d{4})$", d)
-    if m:
-        return f"{m.group(3)}-{int(m.group(2)):02d}-{int(m.group(1)):02d}"
-    m2 = re.match(r"^(\d{4})\.(\d{1,2})\.(\d{1,2})$", d)
-    if m2:
-        return f"{m2.group(1)}-{int(m2.group(2)):02d}-{int(m2.group(3)):02d}"
-    m3 = re.match(r"^(\d{4})(\d{2})(\d{2})$", d)
-    if m3:
-        return f"{m3.group(1)}-{m3.group(2)}-{m3.group(3)}"
+    raw = (ev_date or "").strip()
+    if not raw or raw.startswith("0000") or raw in ("0", "00.00.0000", "00/00/0000"):
+        return ""
+    m_iso = re.search(r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})", raw)
+    if m_iso:
+        y, mo, da = int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3))
+        if 2000 <= y <= 2100 and 1 <= mo <= 12 and 1 <= da <= 31:
+            return f"{y:04d}-{mo:02d}-{da:02d}"
+    m_dmy = re.search(r"(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})", raw)
+    if m_dmy:
+        da, mo, y = int(m_dmy.group(1)), int(m_dmy.group(2)), int(m_dmy.group(3))
+        if 2000 <= y <= 2100 and 1 <= mo <= 12 and 1 <= da <= 31:
+            return f"{y:04d}-{mo:02d}-{da:02d}"
+    m_compact = re.match(r"^(\d{4})(\d{2})(\d{2})$", raw)
+    if m_compact:
+        y, mo, da = int(m_compact.group(1)), int(m_compact.group(2)), int(m_compact.group(3))
+        if 2000 <= y <= 2100 and 1 <= mo <= 12 and 1 <= da <= 31:
+            return f"{y:04d}-{mo:02d}-{da:02d}"
+    m_short = re.search(r"(\d{1,2})[-/.](\d{1,2})[-/.](\d{2})(?!\d)", raw)
+    if m_short:
+        da, mo, y = int(m_short.group(1)), int(m_short.group(2)), 2000 + int(m_short.group(3))
+        if 1 <= mo <= 12 and 1 <= da <= 31:
+            return f"{y:04d}-{mo:02d}-{da:02d}"
     return ""
 
 
@@ -327,26 +374,155 @@ def _normalize_brt_event_ts(ev_date: str, ev_time: str) -> str:
     return f"{d_iso} {t_iso}".strip()
 
 
-def _extract_brt_estimated_delivery(tt: Dict[str, Any], bolla: Dict[str, Any], dati_consegna: Dict[str, Any], dati_sped: Dict[str, Any]) -> Optional[str]:
+def _is_it_business_day(d: date) -> bool:
+    return d.weekday() < 5 and (d.month, d.day) not in _IT_FIXED_HOLIDAYS
+
+
+def _next_or_same_it_business_day(d: date) -> date:
+    cur = d
+    while not _is_it_business_day(cur):
+        cur += timedelta(days=1)
+    return cur
+
+
+def _add_it_business_days(d: date, days: int) -> date:
+    cur = d
+    added = 0
+    while added < days:
+        cur += timedelta(days=1)
+        if _is_it_business_day(cur):
+            added += 1
+    return cur
+
+
+def _extract_brt_estimated_delivery(
+    tt: Dict[str, Any],
+    bolla: Dict[str, Any],
+    dati_consegna: Dict[str, Any],
+    dati_sped: Dict[str, Any],
+    events: Optional[List[Dict[str, Any]]] = None,
+) -> Optional[str]:
     candidates = [
         dati_consegna.get("data_teorica_consegna"),
         dati_consegna.get("data_consegna_richiesta"),
         dati_consegna.get("data_consegna_prevista"),
         dati_consegna.get("data_consegna_stimata"),
+        dati_consegna.get("data_consegna_programmata"),
+        dati_consegna.get("data_prevista_consegna"),
         dati_sped.get("data_teorica_consegna"),
         dati_sped.get("data_consegna_prevista"),
         dati_sped.get("data_consegna_stimata"),
+        dati_sped.get("data_consegna_richiesta"),
         bolla.get("data_teorica_consegna"),
         bolla.get("data_consegna_prevista"),
+        bolla.get("data_consegna_stimata"),
         tt.get("data_teorica_consegna"),
+        tt.get("data_consegna_prevista"),
     ]
     for raw in candidates:
         if not raw:
             continue
         norm = _normalize_brt_date(str(raw))
-        if norm and not norm.startswith("0000"):
+        if norm:
             return norm
+
+    # Scansione dinamica di eventuali chiavi alternative in dati_consegna / dati_sped / bolla
+    for container in (dati_consegna, dati_sped, bolla):
+        if not isinstance(container, dict):
+            continue
+        for k, v in container.items():
+            kl = str(k).lower()
+            if "consegna" in kl and any(h in kl for h in ("teoric", "previst", "stimat", "programmat", "richiest")) and v:
+                norm = _normalize_brt_date(str(v))
+                if norm:
+                    return norm
+
+    # Eventuale data consegna citata nel testo degli eventi
+    for ev in (events or []):
+        lbl = ev.get("label") or ""
+        if re.search(r"consegna\s+(?:prevista|stimata|programmata|teorica)", lbl, flags=re.IGNORECASE):
+            norm = _normalize_brt_date(lbl)
+            if norm:
+                return norm
     return None
+
+
+def _estimate_brt_fallback_delivery(
+    events: List[Dict[str, Any]],
+    status: str,
+    dati_sped: Dict[str, Any],
+    bolla: Dict[str, Any],
+) -> Optional[str]:
+    """Calcola una stima lavorativa se BRT non espone la data teorica e il collo è già in carico al corriere."""
+    if not events or status in ("created", "delivered", "cancelled"):
+        return None
+
+    created_markers = ("dati spediz. trasmessi", "dati trasmessi", "etichetta")
+    transit_events: List[Dict[str, Any]] = []
+    for ev in events:
+        low = (ev.get("label") or "").lower()
+        if any(m in low for m in created_markers):
+            continue
+        if _normalize_brt_date(ev.get("ts") or ""):
+            transit_events.append(ev)
+
+    if not transit_events:
+        return None
+
+    # Se è già in consegna o arrivato nella filiale di destino
+    for ev in transit_events:
+        low = (ev.get("label") or "").lower()
+        if "in consegna" in low or "out for delivery" in low:
+            d_iso = _normalize_brt_date(ev.get("ts") or "")
+            if d_iso:
+                try:
+                    return _next_or_same_it_business_day(date.fromisoformat(d_iso)).isoformat()
+                except Exception:
+                    pass
+        if "arrivata in filiale" in low or "arrivato in filiale" in low:
+            ts_str = ev.get("ts") or ""
+            d_iso = _normalize_brt_date(ts_str)
+            if d_iso:
+                try:
+                    d_obj = date.fromisoformat(d_iso)
+                    m_hr = re.search(r"\b(\d{2}):\d{2}\b", ts_str)
+                    hour = int(m_hr.group(1)) if m_hr else 8
+                    if hour >= 14:
+                        return _add_it_business_days(d_obj, 1).isoformat()
+                    return _next_or_same_it_business_day(d_obj).isoformat()
+                except Exception:
+                    pass
+
+    earliest = sorted(transit_events, key=lambda x: x.get("ts") or "")[0]
+    d_iso = _normalize_brt_date(earliest.get("ts") or "")
+    if not d_iso:
+        return None
+    try:
+        base_d = date.fromisoformat(d_iso)
+    except Exception:
+        return None
+
+    dest_obj = bolla.get("destinatario") if isinstance(bolla.get("destinatario"), dict) else {}
+    dest_cc = (dest_obj.get("nazione") or dest_obj.get("sigla_nazione") or "IT").strip().upper()
+    dest_cap = str(dest_obj.get("cap") or "").strip()
+    dest_text = " ".join(
+        str(x or "").lower()
+        for x in (
+            dati_sped.get("filiale_arrivo"),
+            dest_obj.get("localita"),
+            dest_obj.get("citta"),
+            *(ev.get("location") for ev in transit_events),
+        )
+    )
+
+    if dest_cc and dest_cc not in ("IT", "ITA", "ITALIA"):
+        days_to_add = 3
+    elif _is_italian_island(dest_cap) or any(h in dest_text for h in _BRT_ISLAND_HINTS):
+        days_to_add = 2
+    else:
+        days_to_add = 1
+
+    return _add_it_business_days(base_d, days_to_add).isoformat()
 
 
 def _extract_brt_shipment_id(tt: Dict[str, Any], bolla: Dict[str, Any], dati_sped: Dict[str, Any]) -> Optional[str]:
@@ -434,7 +610,7 @@ def _classify_brt_status(events: List[Dict[str, Any]], dati_consegna: Dict[str, 
     if not events:
         return "in_transit"
 
-    if any(k in latest for k in ("giacenza", "mancata consegna", "non consegnat", "assente", "indirizzo", "rifiutat", "blocc", "anomalia")):
+    if any(k in latest for k in _BRT_EXCEPTION_KEYWORDS):
         return "exception"
     if any(k in latest for k in ("dogana", "customs")):
         return "in_customs"
@@ -1030,7 +1206,10 @@ class BRTProvider(CarrierProvider):
                     events.sort(key=lambda x: x.get("ts") or "", reverse=True)
                     mapped_status = _classify_brt_status(events, dati_consegna)
                     signed_by = (dati_consegna.get("firmatario") or dati_consegna.get("firma") or "").strip()
-                    est_deliv = _extract_brt_estimated_delivery(tt, bolla, dati_consegna, dati_sped)
+                    est_deliv = (
+                        _extract_brt_estimated_delivery(tt, bolla, dati_consegna, dati_sped, events)
+                        or _estimate_brt_fallback_delivery(events, mapped_status, dati_sped, bolla)
+                    )
                     carrier_ship_id = _extract_brt_shipment_id(tt, bolla, dati_sped)
                     return_trk = _extract_brt_return_tracking(events)
                     actual_deliv = _normalize_brt_event_ts(
