@@ -61,7 +61,7 @@ const AGENCY_ONLY_RULE_OPTIONS = [
 
 const RULE_EVENTS = [
   { key: "exception", label: "Giacenza / Tentativo fallito / Indirizzo errato / Reso" },
-  { key: "pickup_missed", label: "Ritiro prenotato mancato / non effettuato", agencyOnly: true },
+  { key: "pickup_missed", label: "Ritiro prenotato mancato / non effettuato", agencyOnly: true, shipCoreOnly: true },
   { key: "in_customs", label: "Blocco o verifica doganale" },
   { key: "ready_for_pickup", label: "Arrivata al Locker / Punto Ritiro (in attesa ritiro)" },
   { key: "delay", label: "Ritardo anomalo / Spedizione ferma oltre soglia lavorativa" },
@@ -81,6 +81,7 @@ const DEFAULT_STALL_THRESHOLDS = {
 const STALL_THRESHOLD_FIELDS = [
   {
     key: "pickup_grace_hours",
+    shipCoreOnly: true,
     label: "Tolleranza ritiro prenotato (dopo chiusura)",
     tooltip:
       "Per le spedizioni con ritiro prenotato, scatta l'allarme 'Ritiro Mancato' se trascorso questo margine dopo l'orario di chiusura (es. 18:00 + 3h = 21:00) il corriere non ha ancora scansionato il collo.",
@@ -131,8 +132,11 @@ const STALL_THRESHOLD_FIELDS = [
   {
     key: "created",
     label: "Etichetta creata senza ritiro prenotato",
+    labelNoShipCore: "Etichetta creata / In attesa di ritiro",
     tooltip:
       "Valida solo per spedizioni SENZA prenotazione ritiro (ritiro fisso giornaliero, drop-off o importate): segnala etichette rimaste non ritirate oltre questa soglia. Le spedizioni con ritiro prenotato usano invece la tolleranza dedicata qui sopra.",
+    tooltipNoShipCore:
+      "Segnala spedizioni con dati trasmessi al corriere ma non ancora ritirate fisicamente entro il tempo impostato.",
     options: [
       { value: 24, label: "24 ore lav. (1 giorno lavorativo)" },
       { value: 36, label: "36 ore lav. (1,5 giorni lavorativi · consigliato)" },
@@ -259,6 +263,9 @@ function InfoTooltip({ text, title, widthClass = "w-72" }) {
 export default function ControlTower() {
   const { user } = useAuth();
   const isResellerOrAdmin = ["reseller_admin", "super_admin", "admin"].includes(user?.role);
+  const hasShipCore =
+    user?.role === "super_admin" ||
+    (user?.packages?.ship_core !== false && user?.features?.shipment_creation !== false);
 
   const [activeTab, setActiveTab] = useState("alerts"); // alerts | pickups
   const [loading, setLoading] = useState(true);
@@ -351,6 +358,13 @@ export default function ControlTower() {
   const [notifyingId, setNotifyingId] = useState("");
   const [remindingId, setRemindingId] = useState("");
   const [monitoringReturnId, setMonitoringReturnId] = useState("");
+
+  useEffect(() => {
+    if (!hasShipCore) {
+      if (activeTab === "pickups") setActiveTab("alerts");
+      if (activeFilter === "pickup_missed") setActiveFilter("all");
+    }
+  }, [hasShipCore, activeTab, activeFilter]);
 
   const loadSummary = async () => {
     setLoading(true);
@@ -613,9 +627,24 @@ export default function ControlTower() {
     setPickupSearchQ("");
   };
 
-  const filteredAlerts = useMemo(() => {
+  const visibleStallFields = useMemo(
+    () => STALL_THRESHOLD_FIELDS.filter((f) => hasShipCore || !f.shipCoreOnly),
+    [hasShipCore]
+  );
+
+  const visibleRuleEvents = useMemo(
+    () => RULE_EVENTS.filter((ev) => hasShipCore || !ev.shipCoreOnly),
+    [hasShipCore]
+  );
+
+  const visibleAlertsPool = useMemo(() => {
     const list = summary.alerts || [];
-    return list.filter((a) => {
+    if (hasShipCore) return list;
+    return list.filter((a) => a.status !== "pickup_missed");
+  }, [summary.alerts, hasShipCore]);
+
+  const filteredAlerts = useMemo(() => {
+    return visibleAlertsPool.filter((a) => {
       const isOpenState = ["open", "in_progress"].includes(a.ticket_status);
       if (
         activeFilter === "exceptions" &&
@@ -661,7 +690,7 @@ export default function ControlTower() {
         a.internal_note?.toLowerCase().includes(t)
       );
     });
-  }, [summary.alerts, activeFilter, carrierFilter, areaFilter, searchQ]);
+  }, [visibleAlertsPool, activeFilter, carrierFilter, areaFilter, searchQ]);
 
   const filteredPickups = useMemo(() => {
     const list = summary.pickups || [];
@@ -697,6 +726,18 @@ export default function ControlTower() {
     total: 0,
   };
   const holidayNotices = summary.holiday_notices || [];
+  const effectiveTab = hasShipCore ? activeTab : "alerts";
+
+  const alertFilterButtons = [
+    ["all", `Tutte aperte (${visibleAlertsPool.length})`],
+    ["exceptions", "Giacenze / Anomalie"],
+    ...(hasShipCore ? [["pickup_missed", "Ritiri Mancati"]] : []),
+    ["ready_for_pickup", "Al Locker / Point"],
+    ["in_customs", "In Dogana"],
+    ["delayed", "In Ritardo / Ferme"],
+    ["waiting_recipient", "Attesa Cliente"],
+    ["instructions_received", "Istruzioni Ricevute"],
+  ];
 
   return (
     <div className="space-y-6">
@@ -707,7 +748,9 @@ export default function ControlTower() {
             Control Tower
           </h1>
           <p className="text-sm text-slate-500 mt-1">
-            Monitoraggio proattivo di anomalie, ritiri prenotati, giacenze, locker/punti ritiro, dogane e ritardi oltre soglia lavorativa.
+            {hasShipCore
+              ? "Monitoraggio proattivo di anomalie, ritiri prenotati, giacenze, locker/punti ritiro, dogane e ritardi oltre soglia lavorativa."
+              : "Monitoraggio proattivo di anomalie, giacenze, locker/punti ritiro, dogane e ritardi oltre soglia lavorativa."}
           </p>
         </div>
         <div className="flex items-center gap-2.5 flex-wrap">
@@ -732,55 +775,57 @@ export default function ControlTower() {
         </div>
       </div>
 
-      {/* Selettore Tab: Coda Anomalie vs Monitor Ritiri */}
-      <div className="flex items-center gap-2 border-b border-slate-200 pb-0">
-        <button
-          type="button"
-          onClick={() => setActiveTab("alerts")}
-          className={`inline-flex items-center gap-2 px-4 py-2.5 text-sm font-bold border-b-2 -mb-[1px] transition-colors ${
-            activeTab === "alerts"
-              ? "border-orange-600 text-orange-600"
-              : "border-transparent text-slate-600 hover:text-slate-900"
-          }`}
-        >
-          <Warning size={16} weight="fill" />
-          <span>Coda Anomalie</span>
-          <span
-            className={`text-[11px] font-mono px-1.5 py-0.5 rounded-sm ${
-              (summary.alerts || []).length > 0
-                ? "bg-red-100 text-red-800"
-                : "bg-slate-100 text-slate-600"
+      {/* Selettore Tab: Coda Anomalie vs Monitor Ritiri (solo con Ship Core attivo) */}
+      {hasShipCore && (
+        <div className="flex items-center gap-2 border-b border-slate-200 pb-0">
+          <button
+            type="button"
+            onClick={() => setActiveTab("alerts")}
+            className={`inline-flex items-center gap-2 px-4 py-2.5 text-sm font-bold border-b-2 -mb-[1px] transition-colors ${
+              effectiveTab === "alerts"
+                ? "border-orange-600 text-orange-600"
+                : "border-transparent text-slate-600 hover:text-slate-900"
             }`}
           >
-            {(summary.alerts || []).length}
-          </span>
-        </button>
+            <Warning size={16} weight="fill" />
+            <span>Coda Anomalie</span>
+            <span
+              className={`text-[11px] font-mono px-1.5 py-0.5 rounded-sm ${
+                visibleAlertsPool.length > 0
+                  ? "bg-red-100 text-red-800"
+                  : "bg-slate-100 text-slate-600"
+              }`}
+            >
+              {visibleAlertsPool.length}
+            </span>
+          </button>
 
-        <button
-          type="button"
-          onClick={() => setActiveTab("pickups")}
-          className={`inline-flex items-center gap-2 px-4 py-2.5 text-sm font-bold border-b-2 -mb-[1px] transition-colors ${
-            activeTab === "pickups"
-              ? "border-orange-600 text-orange-600"
-              : "border-transparent text-slate-600 hover:text-slate-900"
-          }`}
-        >
-          <Truck size={16} weight="fill" />
-          <span>Monitor Ritiri</span>
-          {pkSummary.missed > 0 ? (
-            <span className="text-[11px] font-mono px-1.5 py-0.5 rounded-sm bg-rose-600 text-white">
-              {pkSummary.missed} mancati
-            </span>
-          ) : (
-            <span className="text-[11px] font-mono px-1.5 py-0.5 rounded-sm bg-slate-100 text-slate-700">
-              {pkSummary.today > 0 ? `${pkSummary.today} oggi` : pkSummary.total}
-            </span>
-          )}
-        </button>
-      </div>
+          <button
+            type="button"
+            onClick={() => setActiveTab("pickups")}
+            className={`inline-flex items-center gap-2 px-4 py-2.5 text-sm font-bold border-b-2 -mb-[1px] transition-colors ${
+              effectiveTab === "pickups"
+                ? "border-orange-600 text-orange-600"
+                : "border-transparent text-slate-600 hover:text-slate-900"
+            }`}
+          >
+            <Truck size={16} weight="fill" />
+            <span>Monitor Ritiri</span>
+            {pkSummary.missed > 0 ? (
+              <span className="text-[11px] font-mono px-1.5 py-0.5 rounded-sm bg-rose-600 text-white">
+                {pkSummary.missed} mancati
+              </span>
+            ) : (
+              <span className="text-[11px] font-mono px-1.5 py-0.5 rounded-sm bg-slate-100 text-slate-700">
+                {pkSummary.today > 0 ? `${pkSummary.today} oggi` : pkSummary.total}
+              </span>
+            )}
+          </button>
+        </div>
+      )}
 
       {/* ========================= TAB 1: CODA ANOMALIE ========================= */}
-      {activeTab === "alerts" && (
+      {effectiveTab === "alerts" && (
         <div className="space-y-6">
           {/* Info Festività Nazionali & Santi Patroni sulle tratte attive */}
           {holidayNotices.length > 0 && (
@@ -816,8 +861,12 @@ export default function ControlTower() {
             </div>
           )}
 
-          {/* 7 KPI Operativi cliccabili */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-7 gap-3">
+          {/* KPI Operativi cliccabili (7 con Ship Core, 6 solo Track & Alert) */}
+          <div
+            className={`grid grid-cols-2 gap-3 ${
+              hasShipCore ? "sm:grid-cols-4 xl:grid-cols-7" : "sm:grid-cols-3 xl:grid-cols-6"
+            }`}
+          >
             <KpiCard
               active={activeFilter === "exceptions"}
               onClick={() => setActiveFilter(activeFilter === "exceptions" ? "all" : "exceptions")}
@@ -827,15 +876,17 @@ export default function ControlTower() {
               accent="bg-red-100 text-red-700"
               borderActive="border-red-500 ring-1 ring-red-200"
             />
-            <KpiCard
-              active={activeFilter === "pickup_missed"}
-              onClick={() => setActiveFilter(activeFilter === "pickup_missed" ? "all" : "pickup_missed")}
-              icon={Truck}
-              label="Ritiri Mancati"
-              value={kpis.pickup_missed ?? 0}
-              accent="bg-rose-100 text-rose-700"
-              borderActive="border-rose-500 ring-1 ring-rose-200"
-            />
+            {hasShipCore && (
+              <KpiCard
+                active={activeFilter === "pickup_missed"}
+                onClick={() => setActiveFilter(activeFilter === "pickup_missed" ? "all" : "pickup_missed")}
+                icon={Truck}
+                label="Ritiri Mancati"
+                value={kpis.pickup_missed ?? 0}
+                accent="bg-rose-100 text-rose-700"
+                borderActive="border-rose-500 ring-1 ring-rose-200"
+              />
+            )}
             <KpiCard
               active={activeFilter === "ready_for_pickup"}
               onClick={() => setActiveFilter(activeFilter === "ready_for_pickup" ? "all" : "ready_for_pickup")}
@@ -886,16 +937,7 @@ export default function ControlTower() {
           {/* Barra filtri: Stato + Corriere + Macroarea + Ricerca */}
           <div className="bg-white border border-slate-200 rounded-sm p-3.5 space-y-3">
             <div className="flex gap-1.5 flex-wrap">
-              {[
-                ["all", `Tutte aperte (${(summary.alerts || []).length})`],
-                ["exceptions", "Giacenze / Anomalie"],
-                ["pickup_missed", "Ritiri Mancati"],
-                ["ready_for_pickup", "Al Locker / Point"],
-                ["in_customs", "In Dogana"],
-                ["delayed", "In Ritardo / Ferme"],
-                ["waiting_recipient", "Attesa Cliente"],
-                ["instructions_received", "Istruzioni Ricevute"],
-              ].map(([k, lbl]) => (
+              {alertFilterButtons.map(([k, lbl]) => (
                 <button
                   key={k}
                   type="button"
@@ -945,7 +987,7 @@ export default function ControlTower() {
                 <Input
                   value={searchQ}
                   onChange={(e) => setSearchQ(e.target.value)}
-                  placeholder="Cerca tracking, reso, mittente, destinatario…"
+                  placeholder="Cerca tracking, reso, destinatario, città…"
                   className="h-9 rounded-sm text-xs"
                 />
                 {hasSubFilters && (
@@ -1160,7 +1202,7 @@ export default function ControlTower() {
                           </a>
                         )}
 
-                        {isPickupMissed ? (
+                        {isPickupMissed && hasShipCore ? (
                           <Button
                             size="sm"
                             onClick={() => openRescheduleModal(a)}
@@ -1254,8 +1296,8 @@ export default function ControlTower() {
         </div>
       )}
 
-      {/* ========================= TAB 2: MONITOR RITIRI ========================= */}
-      {activeTab === "pickups" && (
+      {/* ========================= TAB 2: MONITOR RITIRI (solo Ship Core) ========================= */}
+      {hasShipCore && effectiveTab === "pickups" && (
         <div className="space-y-5">
           {/* 4 KPI Ritiri cliccabili */}
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
@@ -1498,83 +1540,85 @@ export default function ControlTower() {
       )}
 
       {/* Dialog Riprogramma Ritiro */}
-      <Dialog open={!!rescheduleTarget} onOpenChange={(o) => !o && setRescheduleTarget(null)}>
-        <DialogContent className="rounded-sm max-w-md">
-          <DialogHeader>
-            <DialogTitle style={{ fontFamily: "Chivo" }}>
-              Riprogramma Ritiro · {rescheduleTarget?.tracking_number}
-            </DialogTitle>
-          </DialogHeader>
-          <form onSubmit={submitReschedulePickup} className="space-y-4 text-sm">
-            <div className="bg-slate-50 border border-slate-200 rounded-sm p-3 text-xs text-slate-700 space-y-1">
-              <div>
-                <b>Corriere:</b> {rescheduleTarget?.carrier_name}
-                {rescheduleTarget?.previous_date && (
-                  <span className="text-slate-500"> · Prec.: {formatFullDate(rescheduleTarget.previous_date)}</span>
-                )}
+      {hasShipCore && (
+        <Dialog open={!!rescheduleTarget} onOpenChange={(o) => !o && setRescheduleTarget(null)}>
+          <DialogContent className="rounded-sm max-w-md">
+            <DialogHeader>
+              <DialogTitle style={{ fontFamily: "Chivo" }}>
+                Riprogramma Ritiro · {rescheduleTarget?.tracking_number}
+              </DialogTitle>
+            </DialogHeader>
+            <form onSubmit={submitReschedulePickup} className="space-y-4 text-sm">
+              <div className="bg-slate-50 border border-slate-200 rounded-sm p-3 text-xs text-slate-700 space-y-1">
+                <div>
+                  <b>Corriere:</b> {rescheduleTarget?.carrier_name}
+                  {rescheduleTarget?.previous_date && (
+                    <span className="text-slate-500"> · Prec.: {formatFullDate(rescheduleTarget.previous_date)}</span>
+                  )}
+                </div>
+                <div>
+                  <b>Sede ritiro:</b> {rescheduleTarget?.sender_name || "—"}
+                  {rescheduleTarget?.sender_address ? ` — ${rescheduleTarget.sender_address}` : ""}
+                  {rescheduleTarget?.sender_city ? `, ${rescheduleTarget.sender_postal_code || ""} ${rescheduleTarget.sender_city}` : ""}
+                </div>
               </div>
-              <div>
-                <b>Sede ritiro:</b> {rescheduleTarget?.sender_name || "—"}
-                {rescheduleTarget?.sender_address ? ` — ${rescheduleTarget.sender_address}` : ""}
-                {rescheduleTarget?.sender_city ? `, ${rescheduleTarget.sender_postal_code || ""} ${rescheduleTarget.sender_city}` : ""}
-              </div>
-            </div>
 
-            <div>
-              <Label className="label-caps">Nuova Data Ritiro*</Label>
-              <Input
-                type="date"
-                required
-                value={rescheduleForm.pickup_date}
-                onChange={(e) => setRescheduleForm({ ...rescheduleForm, pickup_date: e.target.value })}
-                className="mt-1 rounded-sm h-10"
-              />
-            </div>
-
-            <div className="grid grid-cols-2 gap-3">
               <div>
-                <Label className="label-caps">Merce pronta dalle</Label>
+                <Label className="label-caps">Nuova Data Ritiro*</Label>
                 <Input
-                  type="time"
-                  value={rescheduleForm.ready_time}
-                  onChange={(e) => setRescheduleForm({ ...rescheduleForm, ready_time: e.target.value })}
+                  type="date"
+                  required
+                  value={rescheduleForm.pickup_date}
+                  onChange={(e) => setRescheduleForm({ ...rescheduleForm, pickup_date: e.target.value })}
                   className="mt-1 rounded-sm h-10"
                 />
               </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <Label className="label-caps">Merce pronta dalle</Label>
+                  <Input
+                    type="time"
+                    value={rescheduleForm.ready_time}
+                    onChange={(e) => setRescheduleForm({ ...rescheduleForm, ready_time: e.target.value })}
+                    className="mt-1 rounded-sm h-10"
+                  />
+                </div>
+                <div>
+                  <Label className="label-caps">Chiusura sede alle</Label>
+                  <Input
+                    type="time"
+                    value={rescheduleForm.close_time}
+                    onChange={(e) => setRescheduleForm({ ...rescheduleForm, close_time: e.target.value })}
+                    className="mt-1 rounded-sm h-10"
+                  />
+                </div>
+              </div>
+
               <div>
-                <Label className="label-caps">Chiusura sede alle</Label>
+                <Label className="label-caps">Note per l&apos;autista (opzionale)</Label>
                 <Input
-                  type="time"
-                  value={rescheduleForm.close_time}
-                  onChange={(e) => setRescheduleForm({ ...rescheduleForm, close_time: e.target.value })}
-                  className="mt-1 rounded-sm h-10"
+                  maxLength={70}
+                  value={rescheduleForm.remarks}
+                  onChange={(e) => setRescheduleForm({ ...rescheduleForm, remarks: e.target.value })}
+                  placeholder="Es. Ritiro urgente — citofonare magazzino"
+                  className="mt-1 rounded-sm h-10 text-xs"
                 />
               </div>
-            </div>
 
-            <div>
-              <Label className="label-caps">Note per l&apos;autista (opzionale)</Label>
-              <Input
-                maxLength={70}
-                value={rescheduleForm.remarks}
-                onChange={(e) => setRescheduleForm({ ...rescheduleForm, remarks: e.target.value })}
-                placeholder="Es. Ritiro urgente — citofonare magazzino"
-                className="mt-1 rounded-sm h-10 text-xs"
-              />
-            </div>
-
-            <div className="flex justify-end gap-2 pt-2">
-              <Button type="button" variant="outline" onClick={() => setRescheduleTarget(null)} className="rounded-sm">
-                Annulla
-              </Button>
-              <Button type="submit" disabled={rescheduleSaving} className="bg-orange-600 hover:bg-orange-700 rounded-sm font-bold">
-                <Truck size={15} className="mr-1.5" weight="fill" />
-                {rescheduleSaving ? "Prenotazione…" : "Conferma Nuovo Ritiro"}
-              </Button>
-            </div>
-          </form>
-        </DialogContent>
-      </Dialog>
+              <div className="flex justify-end gap-2 pt-2">
+                <Button type="button" variant="outline" onClick={() => setRescheduleTarget(null)} className="rounded-sm">
+                  Annulla
+                </Button>
+                <Button type="submit" disabled={rescheduleSaving} className="bg-orange-600 hover:bg-orange-700 rounded-sm font-bold">
+                  <Truck size={15} className="mr-1.5" weight="fill" />
+                  {rescheduleSaving ? "Prenotazione…" : "Conferma Nuovo Ritiro"}
+                </Button>
+              </div>
+            </form>
+          </DialogContent>
+        </Dialog>
+      )}
 
       {/* Dialog Regole Notifiche, Soglie Stallo & Email Assistenza Corrieri */}
       <Dialog open={prefsOpen} onOpenChange={setPrefsOpen}>
@@ -1597,15 +1641,19 @@ export default function ControlTower() {
             <div className="space-y-3 border-t border-slate-200 pt-3">
               <div className="flex items-center justify-between gap-2 flex-wrap">
                 <div className="flex items-center">
-                  <span className="label-caps text-orange-700">Soglie di Stallo &amp; Controllo Ritiri</span>
+                  <span className="label-caps text-orange-700">
+                    {hasShipCore ? "Soglie di Stallo & Controllo Ritiri" : "Soglie di Stallo / Ritardo (ore lavorative)"}
+                  </span>
                   <InfoTooltip
                     widthClass="w-80"
                     title="Come funzionano le soglie della Control Tower?"
                     text={
                       <div className="space-y-1.5">
-                        <p>
-                          <b>Ritiri prenotati:</b> usano la <b>Tolleranza ritiro prenotato</b> dopo l&apos;orario di chiusura concordato (es. 18:00 + 3h). Se il corriere non ritira, scatta subito <b>Ritiro Mancato</b>.
-                        </p>
+                        {hasShipCore && (
+                          <p>
+                            <b>Ritiri prenotati:</b> usano la <b>Tolleranza ritiro prenotato</b> dopo l&apos;orario di chiusura concordato (es. 18:00 + 3h). Se il corriere non ritira, scatta subito <b>Ritiro Mancato</b>.
+                          </p>
+                        )}
                         <p>
                           <b>Stallo transito (ore lavorative):</b> indica dopo quante <b>ore lavorative</b> senza avanzamenti segnalare una spedizione come ferma. Il cronometro esclude weekend, festività nazionali e Santi Patroni locali (1 giorno lavorativo = 24h lav.).
                         </p>
@@ -1627,11 +1675,15 @@ export default function ControlTower() {
                 </button>
               </div>
               <p className="text-xs text-slate-500">
-                Al salvataggio la Control Tower rivaluta subito spedizioni e ritiri attivi applicando le nuove soglie.
+                {hasShipCore
+                  ? "Al salvataggio la Control Tower rivaluta subito spedizioni e ritiri attivi applicando le nuove soglie."
+                  : "Al salvataggio la Control Tower rivaluta subito le spedizioni attive applicando le nuove soglie (weekend e festivi esclusi)."}
               </p>
 
               <div className="space-y-2.5 bg-slate-50 border border-slate-200 rounded-sm p-3.5">
-                {STALL_THRESHOLD_FIELDS.map((field) => {
+                {visibleStallFields.map((field) => {
+                  const fieldLabel = !hasShipCore && field.labelNoShipCore ? field.labelNoShipCore : field.label;
+                  const fieldTooltip = !hasShipCore && field.tooltipNoShipCore ? field.tooltipNoShipCore : field.tooltip;
                   const currentVal = Number(
                     prefs.stall_thresholds?.[field.key] ?? DEFAULT_STALL_THRESHOLDS[field.key]
                   );
@@ -1642,8 +1694,8 @@ export default function ControlTower() {
                       className="flex flex-col sm:flex-row sm:items-center justify-between gap-2"
                     >
                       <span className="text-xs font-semibold text-slate-800 inline-flex items-center">
-                        {field.label}
-                        <InfoTooltip text={field.tooltip} title={field.label} />
+                        {fieldLabel}
+                        <InfoTooltip text={fieldTooltip} title={fieldLabel} />
                       </span>
                       <select
                         value={currentVal}
@@ -1676,7 +1728,7 @@ export default function ControlTower() {
 
             <div className="space-y-2.5 border-t border-slate-200 pt-3">
               <div className="label-caps text-slate-600">Chi avvisare per ogni evento</div>
-              {RULE_EVENTS.map((ev) => {
+              {visibleRuleEvents.map((ev) => {
                 const opts = ev.agencyOnly ? AGENCY_ONLY_RULE_OPTIONS : RULE_OPTIONS;
                 const val = prefs.rules[ev.key] || "reseller_only";
                 return (
@@ -1701,9 +1753,21 @@ export default function ControlTower() {
             </div>
 
             <div className="space-y-2.5 border-t border-slate-200 pt-3">
-              <div className="label-caps text-slate-600">Email Filiali / Assistenza Corrieri (per svincolo e sollecito 1-clic)</div>
+              <div className="label-caps text-slate-600">
+                {hasShipCore
+                  ? "Email Filiali / Assistenza Corrieri (per svincolo e sollecito 1-clic)"
+                  : "Email Filiali / Assistenza Corrieri (per invio svincolo 1-clic)"}
+              </div>
               <p className="text-xs text-slate-500">
-                Indirizzi precompilati automaticamente quando clicchi <b>Svincolo Corriere</b> o <b>Sollecito Corriere</b> su un&apos;anomalia.
+                {hasShipCore ? (
+                  <>
+                    Indirizzi precompilati automaticamente quando clicchi <b>Svincolo Corriere</b> o <b>Sollecito Corriere</b> su un&apos;anomalia.
+                  </>
+                ) : (
+                  <>
+                    Indirizzi precompilati automaticamente quando clicchi <b>Svincolo Corriere</b> su un&apos;anomalia.
+                  </>
+                )}
               </p>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
                 {CARRIER_SUPPORT_FIELDS.map((cf) => (
