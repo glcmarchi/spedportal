@@ -27,6 +27,8 @@ import {
   ArrowRight,
   CalendarBlank,
   Question,
+  Truck,
+  Buildings,
   X,
 } from "@phosphor-icons/react";
 
@@ -38,6 +40,13 @@ const TICKET_BADGES = {
   resolved: { cls: "bg-emerald-50 text-emerald-700 border-emerald-200", label: "Risolta" },
 };
 
+const PICKUP_STATE_BADGES = {
+  missed: { cls: "bg-rose-100 text-rose-800 border-rose-300", label: "Ritiro Mancato" },
+  today: { cls: "bg-blue-50 text-blue-800 border-blue-200", label: "In Programma Oggi" },
+  upcoming: { cls: "bg-slate-100 text-slate-700 border-slate-200", label: "Programmato" },
+  completed: { cls: "bg-emerald-50 text-emerald-800 border-emerald-200", label: "Ritirato" },
+};
+
 const RULE_OPTIONS = [
   { value: "reseller_only", label: "Solo Agenzia (Reseller)" },
   { value: "recipient_only", label: "Solo Destinatario" },
@@ -45,8 +54,14 @@ const RULE_OPTIONS = [
   { value: "none", label: "Disattivata" },
 ];
 
+const AGENCY_ONLY_RULE_OPTIONS = [
+  { value: "reseller_only", label: "Solo Agenzia (Reseller)" },
+  { value: "none", label: "Disattivata" },
+];
+
 const RULE_EVENTS = [
   { key: "exception", label: "Giacenza / Tentativo fallito / Indirizzo errato / Reso" },
+  { key: "pickup_missed", label: "Ritiro prenotato mancato / non effettuato", agencyOnly: true },
   { key: "in_customs", label: "Blocco o verifica doganale" },
   { key: "ready_for_pickup", label: "Arrivata al Locker / Punto Ritiro (in attesa ritiro)" },
   { key: "delay", label: "Ritardo anomalo / Spedizione ferma oltre soglia lavorativa" },
@@ -60,9 +75,23 @@ const DEFAULT_STALL_THRESHOLDS = {
   WORLD: 72,
   created: 36,
   out_for_delivery: 24,
+  pickup_grace_hours: 3,
 };
 
 const STALL_THRESHOLD_FIELDS = [
+  {
+    key: "pickup_grace_hours",
+    label: "Tolleranza ritiro prenotato (dopo chiusura)",
+    tooltip:
+      "Per le spedizioni con ritiro prenotato, scatta l'allarme 'Ritiro Mancato' se trascorso questo margine dopo l'orario di chiusura (es. 18:00 + 3h = 21:00) il corriere non ha ancora scansionato il collo.",
+    options: [
+      { value: 2, label: "2 ore dopo chiusura (molto reattivo)" },
+      { value: 3, label: "3 ore dopo chiusura (consigliato)" },
+      { value: 4, label: "4 ore dopo chiusura (tolleranza serale)" },
+      { value: 14, label: "Mattina successiva (+14 ore dopo chiusura)" },
+      { value: 24, label: "24 ore dopo chiusura" },
+    ],
+  },
   {
     key: "IT",
     label: "Transito Italia (Nazionale)",
@@ -101,8 +130,9 @@ const STALL_THRESHOLD_FIELDS = [
   },
   {
     key: "created",
-    label: "Etichetta creata / In attesa di ritiro",
-    tooltip: "Segnala spedizioni con dati trasmessi al corriere ma non ancora ritirate fisicamente entro il tempo impostato.",
+    label: "Etichetta creata senza ritiro prenotato",
+    tooltip:
+      "Valida solo per spedizioni SENZA prenotazione ritiro (ritiro fisso giornaliero, drop-off o importate): segnala etichette rimaste non ritirate oltre questa soglia. Le spedizioni con ritiro prenotato usano invece la tolleranza dedicata qui sopra.",
     options: [
       { value: 24, label: "24 ore lav. (1 giorno lavorativo)" },
       { value: 36, label: "36 ore lav. (1,5 giorni lavorativi · consigliato)" },
@@ -137,6 +167,15 @@ const AREA_LABELS = {
   EU: "Europa",
   WORLD: "Mondo",
 };
+
+function getNextBusinessDay() {
+  const d = new Date();
+  d.setDate(d.getDate() + 1);
+  while (d.getDay() === 0 || d.getDay() === 6) {
+    d.setDate(d.getDate() + 1);
+  }
+  return d.toISOString().slice(0, 10);
+}
 
 function getCarrierTrackingUrl(carrierId, trackingNumber, carrierShipmentId = null) {
   const tn = (trackingNumber || "").trim();
@@ -192,6 +231,11 @@ function formatShortDate(isoDate) {
   return `${isoDate.slice(8, 10)}/${isoDate.slice(5, 7)}`;
 }
 
+function formatFullDate(isoDate) {
+  if (!isoDate || isoDate.length < 10) return isoDate || "—";
+  return `${isoDate.slice(8, 10)}/${isoDate.slice(5, 7)}/${isoDate.slice(0, 4)}`;
+}
+
 function InfoTooltip({ text, title, widthClass = "w-72" }) {
   return (
     <Popover>
@@ -216,6 +260,7 @@ export default function ControlTower() {
   const { user } = useAuth();
   const isResellerOrAdmin = ["reseller_admin", "super_admin", "admin"].includes(user?.role);
 
+  const [activeTab, setActiveTab] = useState("alerts"); // alerts | pickups
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
   const [summary, setSummary] = useState({
@@ -223,6 +268,7 @@ export default function ControlTower() {
     holiday_notices: [],
     kpis: {
       open_exceptions: 0,
+      pickup_missed: 0,
       in_customs: 0,
       ready_for_pickup: 0,
       delayed: 0,
@@ -231,12 +277,27 @@ export default function ControlTower() {
       badge_count: 0,
     },
     alerts: [],
+    pickups_summary: {
+      missed: 0,
+      today: 0,
+      upcoming: 0,
+      completed: 0,
+      completed_today: 0,
+      total: 0,
+    },
+    pickups: [],
   });
 
+  // Filtri Coda Anomalie
   const [activeFilter, setActiveFilter] = useState("all");
   const [carrierFilter, setCarrierFilter] = useState("all");
   const [areaFilter, setAreaFilter] = useState("all");
   const [searchQ, setSearchQ] = useState("");
+
+  // Filtri Monitor Ritiri
+  const [pickupStateFilter, setPickupStateFilter] = useState("all");
+  const [pickupCarrierFilter, setPickupCarrierFilter] = useState("all");
+  const [pickupSearchQ, setPickupSearchQ] = useState("");
 
   // Dialog preferenze notifiche, soglie di stallo ed email filiali corrieri
   const [prefsOpen, setPrefsOpen] = useState(false);
@@ -245,6 +306,7 @@ export default function ControlTower() {
     custom_sender_name: "",
     rules: {
       exception: "both",
+      pickup_missed: "reseller_only",
       in_customs: "reseller_only",
       ready_for_pickup: "reseller_only",
       delay: "reseller_only",
@@ -262,7 +324,17 @@ export default function ControlTower() {
     },
   });
 
-  // Dialog testo + invio email svincolo corriere
+  // Dialog riprogrammazione ritiro
+  const [rescheduleTarget, setRescheduleTarget] = useState(null);
+  const [rescheduleForm, setRescheduleForm] = useState({
+    pickup_date: getNextBusinessDay(),
+    ready_time: "10:00",
+    close_time: "18:00",
+    remarks: "",
+  });
+  const [rescheduleSaving, setRescheduleSaving] = useState(false);
+
+  // Dialog testo + invio email svincolo / sollecito corriere
   const [carrierModalAlert, setCarrierModalAlert] = useState(null);
   const [carrierEmail, setCarrierEmail] = useState("");
   const [carrierSubject, setCarrierSubject] = useState("");
@@ -318,6 +390,7 @@ export default function ControlTower() {
         custom_sender_name: r.data.custom_sender_name || "",
         rules: {
           exception: "both",
+          pickup_missed: "reseller_only",
           in_customs: "reseller_only",
           ready_for_pickup: "reseller_only",
           delay: "reseller_only",
@@ -357,6 +430,50 @@ export default function ControlTower() {
       toast.error(err?.response?.data?.detail || "Errore salvataggio preferenze");
     } finally {
       setPrefsSaving(false);
+    }
+  };
+
+  const openRescheduleModal = (item) => {
+    setRescheduleTarget({
+      shipment_id: item.shipment_id,
+      tracking_number: item.tracking_number,
+      carrier_name: item.carrier_name,
+      sender_name: item.sender_name || "",
+      sender_address: item.sender_address || "",
+      sender_postal_code: item.sender_postal_code || "",
+      sender_city: item.sender_city || "",
+      previous_date: item.scheduled_date || item.pickup_scheduled_date || "",
+    });
+    setRescheduleForm({
+      pickup_date: getNextBusinessDay(),
+      ready_time: item.ready_time || item.pickup_ready_time || "10:00",
+      close_time: item.close_time || item.pickup_close_time || "18:00",
+      remarks: item.remarks || item.pickup_remarks || "",
+    });
+  };
+
+  const submitReschedulePickup = async (e) => {
+    e.preventDefault();
+    if (!rescheduleTarget) return;
+    if (!rescheduleForm.pickup_date) {
+      toast.error("Seleziona una data di ritiro valida");
+      return;
+    }
+    setRescheduleSaving(true);
+    try {
+      const r = await api.post(
+        `/control-tower/shipments/${rescheduleTarget.shipment_id}/reschedule-pickup`,
+        rescheduleForm
+      );
+      toast.success(
+        `Ritiro riprogrammato per il ${formatFullDate(r.data?.pickup?.scheduled_date)} · Cod. ${r.data?.pickup?.confirmation_code || ""}`
+      );
+      setRescheduleTarget(null);
+      await loadSummary();
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || "Errore durante la riprogrammazione del ritiro");
+    } finally {
+      setRescheduleSaving(false);
     }
   };
 
@@ -412,14 +529,14 @@ export default function ControlTower() {
       setCarrierEmail(r.data.carrier_support_email || "");
       setCarrierCcReseller(true);
     } catch (err) {
-      toast.error(err?.response?.data?.detail || "Errore generazione testo svincolo");
+      toast.error(err?.response?.data?.detail || "Errore generazione comunicazione corriere");
     }
   };
 
   const copyCarrierText = async () => {
     try {
       await navigator.clipboard.writeText(carrierText);
-      toast.success("Testo svincolo copiato negli appunti");
+      toast.success("Testo copiato negli appunti");
     } catch {
       toast.error("Copia non riuscita");
     }
@@ -439,7 +556,7 @@ export default function ControlTower() {
         text: carrierText,
         cc_reseller: carrierCcReseller,
       });
-      toast.success(`Email di svincolo inviata a ${r.data.sent_to}`);
+      toast.success(`Email inviata a ${r.data.sent_to}`);
       setCarrierModalAlert(null);
       await loadSummary();
     } catch (err) {
@@ -481,6 +598,7 @@ export default function ControlTower() {
   };
 
   const hasSubFilters = carrierFilter !== "all" || areaFilter !== "all" || searchQ.trim() !== "" || activeFilter !== "all";
+  const hasPickupFilters = pickupStateFilter !== "all" || pickupCarrierFilter !== "all" || pickupSearchQ.trim() !== "";
 
   const resetFilters = () => {
     setActiveFilter("all");
@@ -489,11 +607,23 @@ export default function ControlTower() {
     setSearchQ("");
   };
 
+  const resetPickupFilters = () => {
+    setPickupStateFilter("all");
+    setPickupCarrierFilter("all");
+    setPickupSearchQ("");
+  };
+
   const filteredAlerts = useMemo(() => {
     const list = summary.alerts || [];
     return list.filter((a) => {
       const isOpenState = ["open", "in_progress"].includes(a.ticket_status);
-      if (activeFilter === "exceptions" && !(isOpenState && !["in_customs", "delay", "ready_for_pickup"].includes(a.status))) {
+      if (
+        activeFilter === "exceptions" &&
+        !(isOpenState && !["in_customs", "delay", "ready_for_pickup", "pickup_missed"].includes(a.status))
+      ) {
+        return false;
+      }
+      if (activeFilter === "pickup_missed" && !(isOpenState && a.status === "pickup_missed")) {
         return false;
       }
       if (activeFilter === "in_customs" && !(isOpenState && a.status === "in_customs")) {
@@ -525,13 +655,47 @@ export default function ControlTower() {
         a.carrier_name?.toLowerCase().includes(t) ||
         a.recipient_name?.toLowerCase().includes(t) ||
         a.recipient_city?.toLowerCase().includes(t) ||
+        a.sender_name?.toLowerCase().includes(t) ||
+        a.sender_city?.toLowerCase().includes(t) ||
         a.status_label?.toLowerCase().includes(t) ||
         a.internal_note?.toLowerCase().includes(t)
       );
     });
   }, [summary.alerts, activeFilter, carrierFilter, areaFilter, searchQ]);
 
+  const filteredPickups = useMemo(() => {
+    const list = summary.pickups || [];
+    return list.filter((p) => {
+      if (pickupStateFilter !== "all" && p.pickup_state !== pickupStateFilter) {
+        return false;
+      }
+      if (pickupCarrierFilter !== "all" && (p.carrier_id || "").toLowerCase() !== pickupCarrierFilter) {
+        return false;
+      }
+      if (!pickupSearchQ.trim()) return true;
+      const t = pickupSearchQ.toLowerCase();
+      return (
+        p.tracking_number?.toLowerCase().includes(t) ||
+        p.confirmation_code?.toLowerCase().includes(t) ||
+        p.carrier_name?.toLowerCase().includes(t) ||
+        p.sender_name?.toLowerCase().includes(t) ||
+        p.sender_city?.toLowerCase().includes(t) ||
+        p.sender_address?.toLowerCase().includes(t) ||
+        p.recipient_name?.toLowerCase().includes(t) ||
+        p.client_name?.toLowerCase().includes(t)
+      );
+    });
+  }, [summary.pickups, pickupStateFilter, pickupCarrierFilter, pickupSearchQ]);
+
   const kpis = summary.kpis || {};
+  const pkSummary = summary.pickups_summary || {
+    missed: 0,
+    today: 0,
+    upcoming: 0,
+    completed: 0,
+    completed_today: 0,
+    total: 0,
+  };
   const holidayNotices = summary.holiday_notices || [];
 
   return (
@@ -543,7 +707,7 @@ export default function ControlTower() {
             Control Tower
           </h1>
           <p className="text-sm text-slate-500 mt-1">
-            Monitoraggio proattivo di anomalie, giacenze, locker/punti ritiro, dogane e ritardi oltre soglia lavorativa.
+            Monitoraggio proattivo di anomalie, ritiri prenotati, giacenze, locker/punti ritiro, dogane e ritardi oltre soglia lavorativa.
           </p>
         </div>
         <div className="flex items-center gap-2.5 flex-wrap">
@@ -568,422 +732,849 @@ export default function ControlTower() {
         </div>
       </div>
 
-      {/* Info Festività Nazionali & Santi Patroni sulle tratte attive */}
-      {holidayNotices.length > 0 && (
-        <div className="bg-sky-50 border border-sky-200 rounded-sm p-3.5 flex items-start gap-3">
-          <CalendarBlank size={20} weight="fill" className="text-sky-700 shrink-0 mt-0.5" />
-          <div className="space-y-1.5 text-xs text-sky-950 min-w-0">
-            <div className="font-bold text-sky-900">
-              Festività sulle tue località di destinazione attive
-              <span className="font-normal text-sky-800 ml-1.5">
-                (il timer di stallo si sospende automaticamente nei festivi e nel weekend)
-              </span>
+      {/* Selettore Tab: Coda Anomalie vs Monitor Ritiri */}
+      <div className="flex items-center gap-2 border-b border-slate-200 pb-0">
+        <button
+          type="button"
+          onClick={() => setActiveTab("alerts")}
+          className={`inline-flex items-center gap-2 px-4 py-2.5 text-sm font-bold border-b-2 -mb-[1px] transition-colors ${
+            activeTab === "alerts"
+              ? "border-orange-600 text-orange-600"
+              : "border-transparent text-slate-600 hover:text-slate-900"
+          }`}
+        >
+          <Warning size={16} weight="fill" />
+          <span>Coda Anomalie</span>
+          <span
+            className={`text-[11px] font-mono px-1.5 py-0.5 rounded-sm ${
+              (summary.alerts || []).length > 0
+                ? "bg-red-100 text-red-800"
+                : "bg-slate-100 text-slate-600"
+            }`}
+          >
+            {(summary.alerts || []).length}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveTab("pickups")}
+          className={`inline-flex items-center gap-2 px-4 py-2.5 text-sm font-bold border-b-2 -mb-[1px] transition-colors ${
+            activeTab === "pickups"
+              ? "border-orange-600 text-orange-600"
+              : "border-transparent text-slate-600 hover:text-slate-900"
+          }`}
+        >
+          <Truck size={16} weight="fill" />
+          <span>Monitor Ritiri</span>
+          {pkSummary.missed > 0 ? (
+            <span className="text-[11px] font-mono px-1.5 py-0.5 rounded-sm bg-rose-600 text-white">
+              {pkSummary.missed} mancati
+            </span>
+          ) : (
+            <span className="text-[11px] font-mono px-1.5 py-0.5 rounded-sm bg-slate-100 text-slate-700">
+              {pkSummary.today > 0 ? `${pkSummary.today} oggi` : pkSummary.total}
+            </span>
+          )}
+        </button>
+      </div>
+
+      {/* ========================= TAB 1: CODA ANOMALIE ========================= */}
+      {activeTab === "alerts" && (
+        <div className="space-y-6">
+          {/* Info Festività Nazionali & Santi Patroni sulle tratte attive */}
+          {holidayNotices.length > 0 && (
+            <div className="bg-sky-50 border border-sky-200 rounded-sm p-3.5 flex items-start gap-3">
+              <CalendarBlank size={20} weight="fill" className="text-sky-700 shrink-0 mt-0.5" />
+              <div className="space-y-1.5 text-xs text-sky-950 min-w-0">
+                <div className="font-bold text-sky-900">
+                  Festività sulle tue località di destinazione attive
+                  <span className="font-normal text-sky-800 ml-1.5">
+                    (il timer di stallo si sospende automaticamente nei festivi e nel weekend)
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {holidayNotices.map((hn, idx) => (
+                    <span
+                      key={`${hn.date}-${hn.scope}-${idx}`}
+                      className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-sm border text-[11px] font-semibold ${
+                        hn.is_today
+                          ? "bg-sky-700 text-white border-sky-800"
+                          : "bg-white text-sky-900 border-sky-200"
+                      }`}
+                    >
+                      <span>{formatShortDate(hn.date)}</span>
+                      <span>·</span>
+                      <span>{hn.name}</span>
+                      <span className={hn.is_today ? "text-sky-100" : "text-sky-600"}>
+                        ({hn.scope} · {hn.affected_shipments} sped.)
+                      </span>
+                    </span>
+                  ))}
+                </div>
+              </div>
             </div>
-            <div className="flex flex-wrap gap-1.5">
-              {holidayNotices.map((hn, idx) => (
-                <span
-                  key={`${hn.date}-${hn.scope}-${idx}`}
-                  className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-sm border text-[11px] font-semibold ${
-                    hn.is_today
-                      ? "bg-sky-700 text-white border-sky-800"
-                      : "bg-white text-sky-900 border-sky-200"
+          )}
+
+          {/* 7 KPI Operativi cliccabili */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-7 gap-3">
+            <KpiCard
+              active={activeFilter === "exceptions"}
+              onClick={() => setActiveFilter(activeFilter === "exceptions" ? "all" : "exceptions")}
+              icon={Warning}
+              label="Giacenze / Anomalie"
+              value={kpis.open_exceptions ?? 0}
+              accent="bg-red-100 text-red-700"
+              borderActive="border-red-500 ring-1 ring-red-200"
+            />
+            <KpiCard
+              active={activeFilter === "pickup_missed"}
+              onClick={() => setActiveFilter(activeFilter === "pickup_missed" ? "all" : "pickup_missed")}
+              icon={Truck}
+              label="Ritiri Mancati"
+              value={kpis.pickup_missed ?? 0}
+              accent="bg-rose-100 text-rose-700"
+              borderActive="border-rose-500 ring-1 ring-rose-200"
+            />
+            <KpiCard
+              active={activeFilter === "ready_for_pickup"}
+              onClick={() => setActiveFilter(activeFilter === "ready_for_pickup" ? "all" : "ready_for_pickup")}
+              icon={MapPin}
+              label="Al Locker / Point"
+              value={kpis.ready_for_pickup ?? 0}
+              accent="bg-teal-100 text-teal-700"
+              borderActive="border-teal-500 ring-1 ring-teal-200"
+            />
+            <KpiCard
+              active={activeFilter === "in_customs"}
+              onClick={() => setActiveFilter(activeFilter === "in_customs" ? "all" : "in_customs")}
+              icon={Globe}
+              label="In Dogana"
+              value={kpis.in_customs ?? 0}
+              accent="bg-orange-100 text-orange-700"
+              borderActive="border-orange-500 ring-1 ring-orange-200"
+            />
+            <KpiCard
+              active={activeFilter === "delayed"}
+              onClick={() => setActiveFilter(activeFilter === "delayed" ? "all" : "delayed")}
+              icon={Clock}
+              label="In Ritardo / Ferme"
+              value={kpis.delayed ?? 0}
+              accent="bg-amber-100 text-amber-800"
+              borderActive="border-amber-500 ring-1 ring-amber-200"
+            />
+            <KpiCard
+              active={activeFilter === "waiting_recipient"}
+              onClick={() => setActiveFilter(activeFilter === "waiting_recipient" ? "all" : "waiting_recipient")}
+              icon={HourglassHigh}
+              label="Attesa Cliente"
+              value={kpis.waiting_recipient ?? 0}
+              accent="bg-purple-100 text-purple-700"
+              borderActive="border-purple-500 ring-1 ring-purple-200"
+            />
+            <KpiCard
+              active={activeFilter === "instructions_received"}
+              onClick={() => setActiveFilter(activeFilter === "instructions_received" ? "all" : "instructions_received")}
+              icon={EnvelopeOpen}
+              label="Istruzioni Ricevute"
+              value={kpis.instructions_received ?? 0}
+              accent="bg-blue-100 text-blue-700"
+              borderActive="border-blue-500 ring-1 ring-blue-200"
+            />
+          </div>
+
+          {/* Barra filtri: Stato + Corriere + Macroarea + Ricerca */}
+          <div className="bg-white border border-slate-200 rounded-sm p-3.5 space-y-3">
+            <div className="flex gap-1.5 flex-wrap">
+              {[
+                ["all", `Tutte aperte (${(summary.alerts || []).length})`],
+                ["exceptions", "Giacenze / Anomalie"],
+                ["pickup_missed", "Ritiri Mancati"],
+                ["ready_for_pickup", "Al Locker / Point"],
+                ["in_customs", "In Dogana"],
+                ["delayed", "In Ritardo / Ferme"],
+                ["waiting_recipient", "Attesa Cliente"],
+                ["instructions_received", "Istruzioni Ricevute"],
+              ].map(([k, lbl]) => (
+                <button
+                  key={k}
+                  type="button"
+                  onClick={() => setActiveFilter(k)}
+                  className={`text-xs px-3 h-8 rounded-sm font-semibold border transition-colors ${
+                    activeFilter === k
+                      ? "bg-slate-900 text-white border-slate-900"
+                      : "bg-white text-slate-600 border-slate-200 hover:bg-slate-50"
                   }`}
                 >
-                  <span>{formatShortDate(hn.date)}</span>
-                  <span>·</span>
-                  <span>{hn.name}</span>
-                  <span className={hn.is_today ? "text-sky-100" : "text-sky-600"}>
-                    ({hn.scope} · {hn.affected_shipments} sped.)
-                  </span>
-                </span>
+                  {lbl}
+                </button>
               ))}
             </div>
-          </div>
-        </div>
-      )}
 
-      {/* 6 KPI Operativi simmetrici cliccabili */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-3">
-        <KpiCard
-          active={activeFilter === "exceptions"}
-          onClick={() => setActiveFilter(activeFilter === "exceptions" ? "all" : "exceptions")}
-          icon={Warning}
-          label="Giacenze / Anomalie"
-          value={kpis.open_exceptions ?? 0}
-          accent="bg-red-100 text-red-700"
-          borderActive="border-red-500 ring-1 ring-red-200"
-        />
-        <KpiCard
-          active={activeFilter === "ready_for_pickup"}
-          onClick={() => setActiveFilter(activeFilter === "ready_for_pickup" ? "all" : "ready_for_pickup")}
-          icon={MapPin}
-          label="Al Locker / Point"
-          value={kpis.ready_for_pickup ?? 0}
-          accent="bg-teal-100 text-teal-700"
-          borderActive="border-teal-500 ring-1 ring-teal-200"
-        />
-        <KpiCard
-          active={activeFilter === "in_customs"}
-          onClick={() => setActiveFilter(activeFilter === "in_customs" ? "all" : "in_customs")}
-          icon={Globe}
-          label="In Dogana"
-          value={kpis.in_customs ?? 0}
-          accent="bg-orange-100 text-orange-700"
-          borderActive="border-orange-500 ring-1 ring-orange-200"
-        />
-        <KpiCard
-          active={activeFilter === "delayed"}
-          onClick={() => setActiveFilter(activeFilter === "delayed" ? "all" : "delayed")}
-          icon={Clock}
-          label="In Ritardo / Ferme"
-          value={kpis.delayed ?? 0}
-          accent="bg-amber-100 text-amber-800"
-          borderActive="border-amber-500 ring-1 ring-amber-200"
-        />
-        <KpiCard
-          active={activeFilter === "waiting_recipient"}
-          onClick={() => setActiveFilter(activeFilter === "waiting_recipient" ? "all" : "waiting_recipient")}
-          icon={HourglassHigh}
-          label="Attesa Cliente"
-          value={kpis.waiting_recipient ?? 0}
-          accent="bg-purple-100 text-purple-700"
-          borderActive="border-purple-500 ring-1 ring-purple-200"
-        />
-        <KpiCard
-          active={activeFilter === "instructions_received"}
-          onClick={() => setActiveFilter(activeFilter === "instructions_received" ? "all" : "instructions_received")}
-          icon={EnvelopeOpen}
-          label="Istruzioni Ricevute"
-          value={kpis.instructions_received ?? 0}
-          accent="bg-blue-100 text-blue-700"
-          borderActive="border-blue-500 ring-1 ring-blue-200"
-        />
-      </div>
+            <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 pt-2 border-t border-slate-100">
+              <div className="flex items-center gap-2 flex-wrap">
+                <select
+                  value={carrierFilter}
+                  onChange={(e) => setCarrierFilter(e.target.value)}
+                  aria-label="Filtra per corriere"
+                  className="h-9 border border-slate-200 rounded-sm px-2.5 text-xs font-semibold bg-white text-slate-700"
+                >
+                  <option value="all">Corriere: Tutti</option>
+                  <option value="brt">BRT / DPD</option>
+                  <option value="gls">GLS</option>
+                  <option value="poste">Poste Italiane</option>
+                  <option value="dhl">DHL Express</option>
+                  <option value="ups">UPS</option>
+                  <option value="tnt">FedEx</option>
+                </select>
 
-      {/* Barra filtri: Stato + Corriere + Macroarea + Ricerca */}
-      <div className="bg-white border border-slate-200 rounded-sm p-3.5 space-y-3">
-        <div className="flex gap-1.5 flex-wrap">
-          {[
-            ["all", `Tutte aperte (${(summary.alerts || []).length})`],
-            ["exceptions", "Giacenze / Anomalie"],
-            ["ready_for_pickup", "Al Locker / Point"],
-            ["in_customs", "In Dogana"],
-            ["delayed", "In Ritardo / Ferme"],
-            ["waiting_recipient", "Attesa Cliente"],
-            ["instructions_received", "Istruzioni Ricevute"],
-          ].map(([k, lbl]) => (
-            <button
-              key={k}
-              type="button"
-              onClick={() => setActiveFilter(k)}
-              className={`text-xs px-3 h-8 rounded-sm font-semibold border transition-colors ${
-                activeFilter === k
-                  ? "bg-slate-900 text-white border-slate-900"
-                  : "bg-white text-slate-600 border-slate-200 hover:bg-slate-50"
-              }`}
-            >
-              {lbl}
-            </button>
-          ))}
-        </div>
+                <select
+                  value={areaFilter}
+                  onChange={(e) => setAreaFilter(e.target.value)}
+                  aria-label="Filtra per macroarea"
+                  className="h-9 border border-slate-200 rounded-sm px-2.5 text-xs font-semibold bg-white text-slate-700"
+                >
+                  <option value="all">Area: Tutte</option>
+                  <option value="IT">Italia (Domestico)</option>
+                  <option value="EU">Europa</option>
+                  <option value="WORLD">Mondo (Extra-EU)</option>
+                </select>
+              </div>
 
-        <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 pt-2 border-t border-slate-100">
-          <div className="flex items-center gap-2 flex-wrap">
-            <select
-              value={carrierFilter}
-              onChange={(e) => setCarrierFilter(e.target.value)}
-              aria-label="Filtra per corriere"
-              className="h-9 border border-slate-200 rounded-sm px-2.5 text-xs font-semibold bg-white text-slate-700"
-            >
-              <option value="all">Corriere: Tutti</option>
-              <option value="brt">BRT / DPD</option>
-              <option value="gls">GLS</option>
-              <option value="poste">Poste Italiane</option>
-              <option value="dhl">DHL Express</option>
-              <option value="ups">UPS</option>
-              <option value="tnt">FedEx</option>
-            </select>
-
-            <select
-              value={areaFilter}
-              onChange={(e) => setAreaFilter(e.target.value)}
-              aria-label="Filtra per macroarea"
-              className="h-9 border border-slate-200 rounded-sm px-2.5 text-xs font-semibold bg-white text-slate-700"
-            >
-              <option value="all">Area: Tutte</option>
-              <option value="IT">Italia (Domestico)</option>
-              <option value="EU">Europa</option>
-              <option value="WORLD">Mondo (Extra-EU)</option>
-            </select>
+              <div className="flex-1 sm:max-w-xs sm:ml-auto flex items-center gap-2">
+                <Input
+                  value={searchQ}
+                  onChange={(e) => setSearchQ(e.target.value)}
+                  placeholder="Cerca tracking, reso, mittente, destinatario…"
+                  className="h-9 rounded-sm text-xs"
+                />
+                {hasSubFilters && (
+                  <button
+                    type="button"
+                    onClick={resetFilters}
+                    title="Azzera filtri"
+                    className="inline-flex items-center gap-1 text-xs font-semibold text-orange-600 hover:text-orange-700 whitespace-nowrap px-2"
+                  >
+                    <X size={13} /> Reset
+                  </button>
+                )}
+              </div>
+            </div>
           </div>
 
-          <div className="flex-1 sm:max-w-xs sm:ml-auto flex items-center gap-2">
-            <Input
-              value={searchQ}
-              onChange={(e) => setSearchQ(e.target.value)}
-              placeholder="Cerca tracking, reso, destinatario, città…"
-              className="h-9 rounded-sm text-xs"
-            />
-            {hasSubFilters && (
-              <button
-                type="button"
-                onClick={resetFilters}
-                title="Azzera filtri"
-                className="inline-flex items-center gap-1 text-xs font-semibold text-orange-600 hover:text-orange-700 whitespace-nowrap px-2"
-              >
-                <X size={13} /> Reset
-              </button>
-            )}
-          </div>
-        </div>
-      </div>
+          {/* Lista Anomalie / Coda Operativa */}
+          <div className="space-y-3">
+            {loading ? (
+              <div className="bg-white border border-slate-200 rounded-sm p-10 text-center text-sm text-slate-500">
+                Caricamento coda operativa…
+              </div>
+            ) : filteredAlerts.length === 0 ? (
+              <div className="bg-white border border-slate-200 rounded-sm p-12 text-center space-y-2">
+                <CheckCircle size={36} weight="fill" className="mx-auto text-emerald-500" />
+                <div className="font-bold text-slate-900">Nessuna segnalazione aperta in questa vista</div>
+                <p className="text-xs text-slate-500">
+                  Tutte le spedizioni monitorate procedono regolarmente oppure i filtri selezionati non hanno corrispondenze.
+                </p>
+              </div>
+            ) : (
+              filteredAlerts.map((a) => {
+                const tb = TICKET_BADGES[a.ticket_status] || TICKET_BADGES.open;
+                const ins = a.recipient_instructions;
+                const isDelay = a.status === "delay";
+                const isPickupMissed = a.status === "pickup_missed";
+                const isCustoms = a.status === "in_customs";
+                const isLocker = a.status === "ready_for_pickup";
+                const isReturn = a.status === "return_to_sender";
 
-      {/* Lista Anomalie / Coda Operativa */}
-      <div className="space-y-3">
-        {loading ? (
-          <div className="bg-white border border-slate-200 rounded-sm p-10 text-center text-sm text-slate-500">
-            Caricamento coda operativa…
-          </div>
-        ) : filteredAlerts.length === 0 ? (
-          <div className="bg-white border border-slate-200 rounded-sm p-12 text-center space-y-2">
-            <CheckCircle size={36} weight="fill" className="mx-auto text-emerald-500" />
-            <div className="font-bold text-slate-900">Nessuna segnalazione aperta in questa vista</div>
-            <p className="text-xs text-slate-500">
-              Tutte le spedizioni monitorate procedono regolarmente oppure i filtri selezionati non hanno corrispondenze.
-            </p>
-          </div>
-        ) : (
-          filteredAlerts.map((a) => {
-            const tb = TICKET_BADGES[a.ticket_status] || TICKET_BADGES.open;
-            const ins = a.recipient_instructions;
-            const isDelay = a.status === "delay";
-            const isCustoms = a.status === "in_customs";
-            const isLocker = a.status === "ready_for_pickup";
-            const isReturn = a.status === "return_to_sender";
+                const leftBorder = isPickupMissed
+                  ? "border-l-rose-600"
+                  : isLocker
+                  ? "border-l-teal-600"
+                  : isCustoms
+                  ? "border-l-orange-500"
+                  : isDelay
+                  ? "border-l-amber-500"
+                  : isReturn
+                  ? "border-l-rose-700"
+                  : "border-l-red-600";
 
-            const leftBorder = isLocker
-              ? "border-l-teal-600"
-              : isCustoms
-              ? "border-l-orange-500"
-              : isDelay
-              ? "border-l-amber-500"
-              : isReturn
-              ? "border-l-rose-700"
-              : "border-l-red-600";
+                const carrierTrackUrl = getCarrierTrackingUrl(
+                  a.carrier_id,
+                  a.tracking_number,
+                  a.carrier_shipment_id
+                );
 
-            const carrierTrackUrl = getCarrierTrackingUrl(
-              a.carrier_id,
-              a.tracking_number,
-              a.carrier_shipment_id
-            );
-
-            return (
-              <div
-                key={a.id}
-                className={`bg-white border border-slate-200 border-l-4 ${leftBorder} rounded-sm p-4 space-y-3`}
-              >
-                <div className="flex flex-col lg:flex-row lg:items-start lg:justify-between gap-3">
-                  <div className="space-y-1.5 min-w-0">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <Link
-                        to={`/shipments/${a.shipment_id}`}
-                        className="font-mono text-sm font-black text-orange-600 hover:underline"
-                      >
-                        {a.tracking_number}
-                      </Link>
-                      <span className="text-xs font-bold bg-slate-100 text-slate-800 px-2 py-0.5 rounded-sm">
-                        {a.carrier_name}
-                      </span>
-                      {a.macro_area && (
-                        <span className="text-[10px] font-bold uppercase bg-slate-50 text-slate-600 border border-slate-200 px-1.5 py-0.5 rounded-sm">
-                          {AREA_LABELS[a.macro_area] || a.macro_area}
-                          {a.recipient_country && a.macro_area !== "IT" ? ` · ${a.recipient_country}` : ""}
-                        </span>
-                      )}
-                      {isLocker ? (
-                        <span className="text-[11px] font-bold px-2 py-0.5 rounded-sm border bg-teal-50 text-teal-800 border-teal-200">
-                          Al Locker / Point
-                          {typeof a.days_waiting_pickup === "number" ? ` · ${a.days_waiting_pickup}g` : ""}
-                        </span>
-                      ) : isReturn ? (
-                        <span className="text-[11px] font-bold px-2 py-0.5 rounded-sm border bg-rose-50 text-rose-800 border-rose-200">
-                          Reso al mittente
-                        </span>
-                      ) : (
-                        <span className={`text-[11px] font-bold px-2 py-0.5 rounded-sm border ${tb.cls}`}>
-                          {tb.label}
-                        </span>
-                      )}
-                      <span className="text-xs font-semibold text-slate-700">
-                        · {a.status_label}
-                      </span>
-                    </div>
-
-                    <div className="text-xs text-slate-600 flex items-center gap-3 flex-wrap">
-                      <span>
-                        Destinatario: <b className="text-slate-900">{a.recipient_name || "—"}</b>
-                        {a.recipient_city ? ` (${a.recipient_city})` : ""}
-                        {a.recipient_email ? ` · ${a.recipient_email}` : ""}
-                      </span>
-                      {a.estimated_delivery && (
-                        <span>
-                          Consegna stimata: <b className="text-slate-800">{String(a.estimated_delivery).slice(0, 10)}</b>
-                        </span>
-                      )}
-                      {a.recent_holiday && (
-                        <span className="inline-flex items-center gap-1 bg-sky-50 text-sky-800 border border-sky-200 px-1.5 py-0.5 rounded-sm text-[11px] font-semibold">
-                          <CalendarBlank size={12} weight="fill" />
-                          Festivo dest.: {formatShortDate(a.recent_holiday.date)} {a.recent_holiday.name}
-                        </span>
-                      )}
-                    </div>
-
-                    {a.last_event_label && (
-                      <div className="text-xs text-slate-500">
-                        Ultimo evento: <span className="text-slate-700 font-medium">{a.last_event_label}</span>
-                        {a.last_event_ts ? ` (${a.last_event_ts})` : ""}
-                      </div>
-                    )}
-
-                    {/* Riquadro Codice Reso Collegato */}
-                    {a.return_tracking_number && (
-                      <div className="inline-flex items-center gap-2.5 flex-wrap bg-rose-50 border border-rose-200 text-rose-950 px-2.5 py-1.5 rounded-sm text-xs mt-1">
-                        <span>
-                          Codice spedizione di reso: <b className="font-mono">{a.return_tracking_number}</b>
-                        </span>
-                        {a.return_shipment_id ? (
+                return (
+                  <div
+                    key={a.id}
+                    className={`bg-white border border-slate-200 border-l-4 ${leftBorder} rounded-sm p-4 space-y-3`}
+                  >
+                    <div className="flex flex-col lg:flex-row lg:items-start lg:justify-between gap-3">
+                      <div className="space-y-1.5 min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
                           <Link
-                            to={`/shipments/${a.return_shipment_id}`}
-                            className="inline-flex items-center gap-1 font-bold text-rose-700 hover:text-rose-900 underline"
+                            to={`/shipments/${a.shipment_id}`}
+                            className="font-mono text-sm font-black text-orange-600 hover:underline"
                           >
-                            Apri spedizione reso <ArrowRight size={12} />
+                            {a.tracking_number}
                           </Link>
+                          <span className="text-xs font-bold bg-slate-100 text-slate-800 px-2 py-0.5 rounded-sm">
+                            {a.carrier_name}
+                          </span>
+                          {a.macro_area && (
+                            <span className="text-[10px] font-bold uppercase bg-slate-50 text-slate-600 border border-slate-200 px-1.5 py-0.5 rounded-sm">
+                              {AREA_LABELS[a.macro_area] || a.macro_area}
+                              {a.recipient_country && a.macro_area !== "IT" ? ` · ${a.recipient_country}` : ""}
+                            </span>
+                          )}
+                          {isPickupMissed ? (
+                            <span className="text-[11px] font-bold px-2 py-0.5 rounded-sm border bg-rose-100 text-rose-800 border-rose-300">
+                              Ritiro Mancato
+                            </span>
+                          ) : isLocker ? (
+                            <span className="text-[11px] font-bold px-2 py-0.5 rounded-sm border bg-teal-50 text-teal-800 border-teal-200">
+                              Al Locker / Point
+                              {typeof a.days_waiting_pickup === "number" ? ` · ${a.days_waiting_pickup}g` : ""}
+                            </span>
+                          ) : isReturn ? (
+                            <span className="text-[11px] font-bold px-2 py-0.5 rounded-sm border bg-rose-50 text-rose-800 border-rose-200">
+                              Reso al mittente
+                            </span>
+                          ) : (
+                            <span className={`text-[11px] font-bold px-2 py-0.5 rounded-sm border ${tb.cls}`}>
+                              {tb.label}
+                            </span>
+                          )}
+                          <span className="text-xs font-semibold text-slate-700">
+                            · {a.status_label}
+                          </span>
+                        </div>
+
+                        {isPickupMissed ? (
+                          <div className="bg-rose-50/70 border border-rose-200 rounded-sm p-2.5 text-xs text-rose-950 space-y-1">
+                            <div className="flex flex-wrap gap-x-4 gap-y-1">
+                              <span>
+                                <b>Ritiro previsto:</b> {formatFullDate(a.pickup_scheduled_date)} ({a.pickup_ready_time || "10:00"}–{a.pickup_close_time || "18:00"})
+                              </span>
+                              {a.pickup_confirmation_code && (
+                                <span>
+                                  <b>Cod. ritiro:</b> <span className="font-mono">{a.pickup_confirmation_code}</span>
+                                </span>
+                              )}
+                            </div>
+                            <div>
+                              <b>Sede ritiro (Mittente):</b> {a.sender_name || "—"}
+                              {a.sender_address ? ` — ${a.sender_address}` : ""}
+                              {a.sender_city ? `, ${a.sender_postal_code || ""} ${a.sender_city}` : ""}
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="text-xs text-slate-600 flex items-center gap-3 flex-wrap">
+                            <span>
+                              Destinatario: <b className="text-slate-900">{a.recipient_name || "—"}</b>
+                              {a.recipient_city ? ` (${a.recipient_city})` : ""}
+                              {a.recipient_email ? ` · ${a.recipient_email}` : ""}
+                            </span>
+                            {a.estimated_delivery && (
+                              <span>
+                                Consegna stimata: <b className="text-slate-800">{String(a.estimated_delivery).slice(0, 10)}</b>
+                              </span>
+                            )}
+                            {a.recent_holiday && (
+                              <span className="inline-flex items-center gap-1 bg-sky-50 text-sky-800 border border-sky-200 px-1.5 py-0.5 rounded-sm text-[11px] font-semibold">
+                                <CalendarBlank size={12} weight="fill" />
+                                Festivo dest.: {formatShortDate(a.recent_holiday.date)} {a.recent_holiday.name}
+                              </span>
+                            )}
+                          </div>
+                        )}
+
+                        {a.last_event_label && (
+                          <div className="text-xs text-slate-500">
+                            Ultimo evento: <span className="text-slate-700 font-medium">{a.last_event_label}</span>
+                            {a.last_event_ts ? ` (${a.last_event_ts})` : ""}
+                          </div>
+                        )}
+
+                        {/* Riquadro Codice Reso Collegato */}
+                        {a.return_tracking_number && (
+                          <div className="inline-flex items-center gap-2.5 flex-wrap bg-rose-50 border border-rose-200 text-rose-950 px-2.5 py-1.5 rounded-sm text-xs mt-1">
+                            <span>
+                              Codice spedizione di reso: <b className="font-mono">{a.return_tracking_number}</b>
+                            </span>
+                            {a.return_shipment_id ? (
+                              <Link
+                                to={`/shipments/${a.return_shipment_id}`}
+                                className="inline-flex items-center gap-1 font-bold text-rose-700 hover:text-rose-900 underline"
+                              >
+                                Apri spedizione reso <ArrowRight size={12} />
+                              </Link>
+                            ) : (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                disabled={monitoringReturnId === a.id}
+                                onClick={() => monitorReturn(a)}
+                                className="h-7 px-2.5 text-[11px] font-bold border-rose-300 bg-white text-rose-800 hover:bg-rose-100 rounded-sm"
+                              >
+                                <Package size={13} className="mr-1" />
+                                {monitoringReturnId === a.id ? "Attivazione…" : `Monitora Reso (${a.return_tracking_number})`}
+                              </Button>
+                            )}
+                          </div>
+                        )}
+
+                        {/* Conferme invio promemoria / svincolo */}
+                        <div className="flex items-center gap-3 flex-wrap">
+                          {a.pickup_reminder_sent_at && (
+                            <span className="text-[11px] text-teal-700 font-medium">
+                              ✓ Promemoria ritiro inviato ({formatSyncTime(a.pickup_reminder_sent_at)}
+                              {a.pickup_reminder_count > 1 ? ` · ${a.pickup_reminder_count}x` : ""})
+                            </span>
+                          )}
+                          {a.carrier_notified_at && (
+                            <span className="text-[11px] text-blue-700 font-medium">
+                              ✓ Email inviata al corriere ({a.carrier_notified_to} · {formatSyncTime(a.carrier_notified_at)})
+                            </span>
+                          )}
+                        </div>
+
+                        {a.internal_note && (
+                          <div className="text-xs bg-amber-50 border border-amber-200 text-amber-950 px-2.5 py-1.5 rounded-sm mt-1">
+                            <b>Nota interna:</b> {a.internal_note}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-2 flex-wrap shrink-0">
+                        {isResellerOrAdmin && carrierTrackUrl && (
+                          <a
+                            href={carrierTrackUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            title="Apri tracking sul sito ufficiale del corriere"
+                            className="inline-flex items-center justify-center gap-1 px-2.5 h-8 rounded-sm border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium transition-colors"
+                          >
+                            <ArrowSquareOut size={14} />
+                            Sito Corriere
+                          </a>
+                        )}
+
+                        {isPickupMissed ? (
+                          <Button
+                            size="sm"
+                            onClick={() => openRescheduleModal(a)}
+                            className="bg-orange-600 hover:bg-orange-700 text-white rounded-sm text-xs h-8 font-bold"
+                          >
+                            <Truck size={14} className="mr-1.5" weight="fill" />
+                            Riprogramma Ritiro
+                          </Button>
+                        ) : isLocker ? (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={remindingId === a.id || !a.recipient_email}
+                            onClick={() => remindPickup(a.id)}
+                            title={!a.recipient_email ? "Email destinatario non presente" : "Invia email promemoria per il ritiro al Locker / Punto Ritiro"}
+                            className="rounded-sm text-xs h-8 border-teal-300 text-teal-800 hover:bg-teal-50"
+                          >
+                            <PaperPlaneTilt size={14} className="mr-1.5" />
+                            {remindingId === a.id ? "Invio…" : "Ricorda Ritiro"}
+                          </Button>
                         ) : (
                           <Button
                             size="sm"
                             variant="outline"
-                            disabled={monitoringReturnId === a.id}
-                            onClick={() => monitorReturn(a)}
-                            className="h-7 px-2.5 text-[11px] font-bold border-rose-300 bg-white text-rose-800 hover:bg-rose-100 rounded-sm"
+                            disabled={notifyingId === a.id || !a.recipient_email}
+                            onClick={() => notifyRecipient(a.id)}
+                            title={!a.recipient_email ? "Email destinatario non presente" : "Invia email con modulo sblocco al destinatario"}
+                            className="rounded-sm text-xs h-8"
                           >
-                            <Package size={13} className="mr-1" />
-                            {monitoringReturnId === a.id ? "Attivazione…" : `Monitora Reso (${a.return_tracking_number})`}
+                            <PaperPlaneTilt size={14} className="mr-1.5" />
+                            {notifyingId === a.id ? "Invio…" : "Chiedi al Destinatario"}
                           </Button>
                         )}
+
+                        {isResellerOrAdmin && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => openCarrierInstructions(a)}
+                            className="rounded-sm text-xs h-8"
+                          >
+                            <Copy size={14} className="mr-1.5" />
+                            {isPickupMissed ? "Sollecito Corriere" : "Svincolo Corriere"}
+                          </Button>
+                        )}
+
+                        {isResellerOrAdmin && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => openNoteModal(a)}
+                            className="rounded-sm text-xs h-8"
+                          >
+                            <NotePencil size={14} className="mr-1.5" /> Nota
+                          </Button>
+                        )}
+
+                        <Button
+                          size="sm"
+                          onClick={() => resolveAlert(a.id)}
+                          className="bg-emerald-600 hover:bg-emerald-700 text-white rounded-sm text-xs h-8"
+                        >
+                          <CheckCircle size={14} className="mr-1.5" /> Risolvi
+                        </Button>
+                      </div>
+                    </div>
+
+                    {ins && (
+                      <div className="bg-blue-50 border border-blue-200 rounded-sm p-3 text-xs text-blue-950 space-y-1">
+                        <div className="font-bold text-blue-900">
+                          Istruzioni ricevute dal destinatario ({ins.submitted_at?.slice(0, 16).replace("T", " ")})
+                        </div>
+                        <div className="flex flex-wrap gap-x-4 gap-y-1">
+                          <span><b>Scelta:</b> {ins.delivery_choice}</span>
+                          {ins.corrected_address && (
+                            <span>
+                              <b>Indirizzo:</b> {ins.corrected_address}, {ins.corrected_postal_code} {ins.corrected_city}
+                            </span>
+                          )}
+                          {ins.phone && <span><b>Tel:</b> {ins.phone}</span>}
+                          {ins.intercom_name && <span><b>Citofono:</b> {ins.intercom_name}</span>}
+                          {ins.notes && <span><b>Note:</b> {ins.notes}</span>}
+                        </div>
                       </div>
                     )}
-
-                    {/* Conferme invio promemoria / svincolo */}
-                    <div className="flex items-center gap-3 flex-wrap">
-                      {a.pickup_reminder_sent_at && (
-                        <span className="text-[11px] text-teal-700 font-medium">
-                          ✓ Promemoria ritiro inviato ({formatSyncTime(a.pickup_reminder_sent_at)}
-                          {a.pickup_reminder_count > 1 ? ` · ${a.pickup_reminder_count}x` : ""})
-                        </span>
-                      )}
-                      {a.carrier_notified_at && (
-                        <span className="text-[11px] text-blue-700 font-medium">
-                          ✓ Email svincolo inviata a {a.carrier_notified_to} ({formatSyncTime(a.carrier_notified_at)})
-                        </span>
-                      )}
-                    </div>
-
-                    {a.internal_note && (
-                      <div className="text-xs bg-amber-50 border border-amber-200 text-amber-950 px-2.5 py-1.5 rounded-sm mt-1">
-                        <b>Nota interna:</b> {a.internal_note}
-                      </div>
-                    )}
                   </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+      )}
 
-                  <div className="flex items-center gap-2 flex-wrap shrink-0">
-                    {isResellerOrAdmin && carrierTrackUrl && (
-                      <a
-                        href={carrierTrackUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        title="Apri tracking sul sito ufficiale del corriere"
-                        className="inline-flex items-center justify-center gap-1 px-2.5 h-8 rounded-sm border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium transition-colors"
-                      >
-                        <ArrowSquareOut size={14} />
-                        Sito Corriere
-                      </a>
-                    )}
+      {/* ========================= TAB 2: MONITOR RITIRI ========================= */}
+      {activeTab === "pickups" && (
+        <div className="space-y-5">
+          {/* 4 KPI Ritiri cliccabili */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <KpiCard
+              active={pickupStateFilter === "missed"}
+              onClick={() => setPickupStateFilter(pickupStateFilter === "missed" ? "all" : "missed")}
+              icon={Warning}
+              label="Ritiri Mancati"
+              value={pkSummary.missed ?? 0}
+              sub={pkSummary.missed > 0 ? "Da riprogrammare subito" : "Nessun ritiro saltato"}
+              accent="bg-rose-100 text-rose-700"
+              borderActive="border-rose-500 ring-1 ring-rose-200"
+            />
+            <KpiCard
+              active={pickupStateFilter === "today"}
+              onClick={() => setPickupStateFilter(pickupStateFilter === "today" ? "all" : "today")}
+              icon={Truck}
+              label="In Programma Oggi"
+              value={pkSummary.today ?? 0}
+              sub="In attesa passaggio corriere"
+              accent="bg-blue-100 text-blue-700"
+              borderActive="border-blue-500 ring-1 ring-blue-200"
+            />
+            <KpiCard
+              active={pickupStateFilter === "completed"}
+              onClick={() => setPickupStateFilter(pickupStateFilter === "completed" ? "all" : "completed")}
+              icon={CheckCircle}
+              label="Ritirati (ultimi 14 gg)"
+              value={pkSummary.completed ?? 0}
+              sub={`${pkSummary.completed_today ?? 0} ritirati oggi`}
+              accent="bg-emerald-100 text-emerald-700"
+              borderActive="border-emerald-500 ring-1 ring-emerald-200"
+            />
+            <KpiCard
+              active={pickupStateFilter === "upcoming"}
+              onClick={() => setPickupStateFilter(pickupStateFilter === "upcoming" ? "all" : "upcoming")}
+              icon={CalendarBlank}
+              label="Programmati Futuri"
+              value={pkSummary.upcoming ?? 0}
+              sub="Nei prossimi giorni"
+              accent="bg-slate-100 text-slate-700"
+              borderActive="border-slate-500 ring-1 ring-slate-200"
+            />
+          </div>
 
-                    {isLocker ? (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={remindingId === a.id || !a.recipient_email}
-                        onClick={() => remindPickup(a.id)}
-                        title={!a.recipient_email ? "Email destinatario non presente" : "Invia email promemoria per il ritiro al Locker / Punto Ritiro"}
-                        className="rounded-sm text-xs h-8 border-teal-300 text-teal-800 hover:bg-teal-50"
-                      >
-                        <PaperPlaneTilt size={14} className="mr-1.5" />
-                        {remindingId === a.id ? "Invio…" : "Ricorda Ritiro"}
-                      </Button>
-                    ) : (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={notifyingId === a.id || !a.recipient_email}
-                        onClick={() => notifyRecipient(a.id)}
-                        title={!a.recipient_email ? "Email destinatario non presente" : "Invia email con modulo sblocco al destinatario"}
-                        className="rounded-sm text-xs h-8"
-                      >
-                        <PaperPlaneTilt size={14} className="mr-1.5" />
-                        {notifyingId === a.id ? "Invio…" : "Chiedi al Destinatario"}
-                      </Button>
-                    )}
+          {/* Barra filtri Monitor Ritiri */}
+          <div className="bg-white border border-slate-200 rounded-sm p-3.5 space-y-3">
+            <div className="flex gap-1.5 flex-wrap">
+              {[
+                ["all", `Tutti i ritiri (${pkSummary.total ?? 0})`],
+                ["missed", `Mancati (${pkSummary.missed ?? 0})`],
+                ["today", `Oggi (${pkSummary.today ?? 0})`],
+                ["upcoming", `Futuri (${pkSummary.upcoming ?? 0})`],
+                ["completed", `Ritirati (${pkSummary.completed ?? 0})`],
+              ].map(([k, lbl]) => (
+                <button
+                  key={k}
+                  type="button"
+                  onClick={() => setPickupStateFilter(k)}
+                  className={`text-xs px-3 h-8 rounded-sm font-semibold border transition-colors ${
+                    pickupStateFilter === k
+                      ? "bg-slate-900 text-white border-slate-900"
+                      : "bg-white text-slate-600 border-slate-200 hover:bg-slate-50"
+                  }`}
+                >
+                  {lbl}
+                </button>
+              ))}
+            </div>
 
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() => openCarrierInstructions(a)}
-                      className="rounded-sm text-xs h-8"
-                    >
-                      <Copy size={14} className="mr-1.5" /> Svincolo Corriere
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() => openNoteModal(a)}
-                      className="rounded-sm text-xs h-8"
-                    >
-                      <NotePencil size={14} className="mr-1.5" /> Nota
-                    </Button>
-                    <Button
-                      size="sm"
-                      onClick={() => resolveAlert(a.id)}
-                      className="bg-emerald-600 hover:bg-emerald-700 text-white rounded-sm text-xs h-8"
-                    >
-                      <CheckCircle size={14} className="mr-1.5" /> Risolvi
-                    </Button>
-                  </div>
-                </div>
+            <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 pt-2 border-t border-slate-100">
+              <select
+                value={pickupCarrierFilter}
+                onChange={(e) => setPickupCarrierFilter(e.target.value)}
+                aria-label="Filtra ritiri per corriere"
+                className="h-9 border border-slate-200 rounded-sm px-2.5 text-xs font-semibold bg-white text-slate-700 sm:w-48"
+              >
+                <option value="all">Corriere: Tutti</option>
+                <option value="brt">BRT / DPD</option>
+                <option value="gls">GLS</option>
+                <option value="poste">Poste Italiane</option>
+                <option value="dhl">DHL Express</option>
+                <option value="ups">UPS</option>
+                <option value="tnt">FedEx</option>
+              </select>
 
-                {ins && (
-                  <div className="bg-blue-50 border border-blue-200 rounded-sm p-3 text-xs text-blue-950 space-y-1">
-                    <div className="font-bold text-blue-900">
-                      Istruzioni ricevute dal destinatario ({ins.submitted_at?.slice(0, 16).replace("T", " ")})
-                    </div>
-                    <div className="flex flex-wrap gap-x-4 gap-y-1">
-                      <span><b>Scelta:</b> {ins.delivery_choice}</span>
-                      {ins.corrected_address && (
-                        <span>
-                          <b>Indirizzo:</b> {ins.corrected_address}, {ins.corrected_postal_code} {ins.corrected_city}
-                        </span>
-                      )}
-                      {ins.phone && <span><b>Tel:</b> {ins.phone}</span>}
-                      {ins.intercom_name && <span><b>Citofono:</b> {ins.intercom_name}</span>}
-                      {ins.notes && <span><b>Note:</b> {ins.notes}</span>}
-                    </div>
-                  </div>
+              <div className="flex-1 sm:max-w-sm sm:ml-auto flex items-center gap-2">
+                <Input
+                  value={pickupSearchQ}
+                  onChange={(e) => setPickupSearchQ(e.target.value)}
+                  placeholder="Cerca tracking, codice ritiro, mittente, città…"
+                  className="h-9 rounded-sm text-xs"
+                />
+                {hasPickupFilters && (
+                  <button
+                    type="button"
+                    onClick={resetPickupFilters}
+                    className="inline-flex items-center gap-1 text-xs font-semibold text-orange-600 hover:text-orange-700 whitespace-nowrap px-2"
+                  >
+                    <X size={13} /> Reset
+                  </button>
                 )}
               </div>
-            );
-          })
-        )}
-      </div>
+            </div>
+          </div>
+
+          {/* Elenco Ritiri */}
+          <div className="space-y-3">
+            {loading ? (
+              <div className="bg-white border border-slate-200 rounded-sm p-10 text-center text-sm text-slate-500">
+                Caricamento stato ritiri…
+              </div>
+            ) : filteredPickups.length === 0 ? (
+              <div className="bg-white border border-slate-200 rounded-sm p-12 text-center space-y-2">
+                <Truck size={36} weight="duotone" className="mx-auto text-slate-400" />
+                <div className="font-bold text-slate-900">Nessun ritiro prenotato in questa vista</div>
+                <p className="text-xs text-slate-500 max-w-md mx-auto">
+                  Qui compaiono tutte le spedizioni con ritiro a domicilio prenotato (mancati, in programma oggi, futuri e ritirati negli ultimi 14 giorni).
+                </p>
+              </div>
+            ) : (
+              filteredPickups.map((p) => {
+                const pb = PICKUP_STATE_BADGES[p.pickup_state] || PICKUP_STATE_BADGES.upcoming;
+                const isMissed = p.pickup_state === "missed";
+                const isCompleted = p.pickup_state === "completed";
+                const borderLeft = isMissed
+                  ? "border-l-rose-600"
+                  : p.pickup_state === "today"
+                  ? "border-l-blue-600"
+                  : isCompleted
+                  ? "border-l-emerald-600"
+                  : "border-l-slate-400";
+                const trackUrl = getCarrierTrackingUrl(p.carrier_id, p.tracking_number, p.carrier_shipment_id);
+
+                return (
+                  <div
+                    key={p.shipment_id}
+                    className={`bg-white border border-slate-200 border-l-4 ${borderLeft} rounded-sm p-4`}
+                  >
+                    <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+                      <div className="space-y-1.5 min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <Link
+                            to={`/shipments/${p.shipment_id}`}
+                            className="font-mono text-sm font-black text-orange-600 hover:underline"
+                          >
+                            {p.tracking_number}
+                          </Link>
+                          <span className="text-xs font-bold bg-slate-100 text-slate-800 px-2 py-0.5 rounded-sm">
+                            {p.carrier_name}
+                          </span>
+                          <span className={`text-[11px] font-bold px-2 py-0.5 rounded-sm border ${pb.cls}`}>
+                            {pb.label}
+                          </span>
+                          {p.reschedule_count > 0 && (
+                            <span className="text-[10px] font-bold uppercase bg-amber-50 text-amber-800 border border-amber-200 px-1.5 py-0.5 rounded-sm">
+                              Riprogrammato {p.reschedule_count}x
+                            </span>
+                          )}
+                          {p.client_name && (
+                            <span className="inline-flex items-center gap-1 text-[11px] font-semibold bg-slate-50 text-slate-700 border border-slate-200 px-2 py-0.5 rounded-sm">
+                              <Buildings size={12} className="text-orange-600" /> {p.client_name}
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="text-xs text-slate-700 flex flex-wrap items-center gap-x-4 gap-y-1">
+                          <span>
+                            <b>Data ritiro:</b> {formatFullDate(p.scheduled_date)} ({p.ready_time}–{p.close_time})
+                          </span>
+                          {p.confirmation_code && (
+                            <span>
+                              <b>Cod. conferma:</b> <span className="font-mono font-semibold">{p.confirmation_code}</span>
+                            </span>
+                          )}
+                          {isCompleted && p.picked_up_at && (
+                            <span className="text-emerald-700 font-semibold">
+                              ✓ Preso in carico: {String(p.picked_up_at).replace("T", " ").slice(0, 16)}
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="text-xs text-slate-600 flex flex-wrap items-center gap-x-4 gap-y-1">
+                          <span>
+                            <b>Mittente (Ritiro):</b> {p.sender_name || "—"} — {p.sender_address}, {p.sender_postal_code} {p.sender_city}
+                            {p.sender_phone ? ` · Tel. ${p.sender_phone}` : ""}
+                          </span>
+                          <span>
+                            <b>Destinatario:</b> {p.recipient_name || "—"} ({p.recipient_city || "—"})
+                          </span>
+                        </div>
+
+                        {p.remarks && (
+                          <div className="text-xs text-slate-500">
+                            <b>Note ritiro:</b> {p.remarks}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-2 flex-wrap shrink-0">
+                        {isResellerOrAdmin && trackUrl && (
+                          <a
+                            href={trackUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center justify-center gap-1 px-2.5 h-8 rounded-sm border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium"
+                          >
+                            <ArrowSquareOut size={14} /> Sito Corriere
+                          </a>
+                        )}
+                        {p.shipment_status === "created" && (
+                          <Button
+                            size="sm"
+                            variant={isMissed ? "default" : "outline"}
+                            onClick={() => openRescheduleModal(p)}
+                            className={
+                              isMissed
+                                ? "bg-orange-600 hover:bg-orange-700 text-white rounded-sm text-xs h-8 font-bold"
+                                : "rounded-sm text-xs h-8"
+                            }
+                          >
+                            <Truck size={14} className="mr-1.5" weight="fill" />
+                            {isMissed ? "Riprogramma Ritiro" : "Modifica Data Ritiro"}
+                          </Button>
+                        )}
+                        <Link
+                          to={`/shipments/${p.shipment_id}`}
+                          className="inline-flex items-center justify-center gap-1 px-2.5 h-8 rounded-sm border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold"
+                        >
+                          Dettaglio <ArrowRight size={13} />
+                        </Link>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Dialog Riprogramma Ritiro */}
+      <Dialog open={!!rescheduleTarget} onOpenChange={(o) => !o && setRescheduleTarget(null)}>
+        <DialogContent className="rounded-sm max-w-md">
+          <DialogHeader>
+            <DialogTitle style={{ fontFamily: "Chivo" }}>
+              Riprogramma Ritiro · {rescheduleTarget?.tracking_number}
+            </DialogTitle>
+          </DialogHeader>
+          <form onSubmit={submitReschedulePickup} className="space-y-4 text-sm">
+            <div className="bg-slate-50 border border-slate-200 rounded-sm p-3 text-xs text-slate-700 space-y-1">
+              <div>
+                <b>Corriere:</b> {rescheduleTarget?.carrier_name}
+                {rescheduleTarget?.previous_date && (
+                  <span className="text-slate-500"> · Prec.: {formatFullDate(rescheduleTarget.previous_date)}</span>
+                )}
+              </div>
+              <div>
+                <b>Sede ritiro:</b> {rescheduleTarget?.sender_name || "—"}
+                {rescheduleTarget?.sender_address ? ` — ${rescheduleTarget.sender_address}` : ""}
+                {rescheduleTarget?.sender_city ? `, ${rescheduleTarget.sender_postal_code || ""} ${rescheduleTarget.sender_city}` : ""}
+              </div>
+            </div>
+
+            <div>
+              <Label className="label-caps">Nuova Data Ritiro*</Label>
+              <Input
+                type="date"
+                required
+                value={rescheduleForm.pickup_date}
+                onChange={(e) => setRescheduleForm({ ...rescheduleForm, pickup_date: e.target.value })}
+                className="mt-1 rounded-sm h-10"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <Label className="label-caps">Merce pronta dalle</Label>
+                <Input
+                  type="time"
+                  value={rescheduleForm.ready_time}
+                  onChange={(e) => setRescheduleForm({ ...rescheduleForm, ready_time: e.target.value })}
+                  className="mt-1 rounded-sm h-10"
+                />
+              </div>
+              <div>
+                <Label className="label-caps">Chiusura sede alle</Label>
+                <Input
+                  type="time"
+                  value={rescheduleForm.close_time}
+                  onChange={(e) => setRescheduleForm({ ...rescheduleForm, close_time: e.target.value })}
+                  className="mt-1 rounded-sm h-10"
+                />
+              </div>
+            </div>
+
+            <div>
+              <Label className="label-caps">Note per l&apos;autista (opzionale)</Label>
+              <Input
+                maxLength={70}
+                value={rescheduleForm.remarks}
+                onChange={(e) => setRescheduleForm({ ...rescheduleForm, remarks: e.target.value })}
+                placeholder="Es. Ritiro urgente — citofonare magazzino"
+                className="mt-1 rounded-sm h-10 text-xs"
+              />
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <Button type="button" variant="outline" onClick={() => setRescheduleTarget(null)} className="rounded-sm">
+                Annulla
+              </Button>
+              <Button type="submit" disabled={rescheduleSaving} className="bg-orange-600 hover:bg-orange-700 rounded-sm font-bold">
+                <Truck size={15} className="mr-1.5" weight="fill" />
+                {rescheduleSaving ? "Prenotazione…" : "Conferma Nuovo Ritiro"}
+              </Button>
+            </div>
+          </form>
+        </DialogContent>
+      </Dialog>
 
       {/* Dialog Regole Notifiche, Soglie Stallo & Email Assistenza Corrieri */}
       <Dialog open={prefsOpen} onOpenChange={setPrefsOpen}>
@@ -1006,20 +1597,20 @@ export default function ControlTower() {
             <div className="space-y-3 border-t border-slate-200 pt-3">
               <div className="flex items-center justify-between gap-2 flex-wrap">
                 <div className="flex items-center">
-                  <span className="label-caps text-orange-700">Soglie di Stallo / Ritardo (ore lavorative)</span>
+                  <span className="label-caps text-orange-700">Soglie di Stallo &amp; Controllo Ritiri</span>
                   <InfoTooltip
                     widthClass="w-80"
-                    title="Come funzionano le soglie di stallo?"
+                    title="Come funzionano le soglie della Control Tower?"
                     text={
                       <div className="space-y-1.5">
                         <p>
-                          <b>Cosa sono:</b> indicano dopo quante <b>ore lavorative</b> senza un nuovo avanzamento di tracking la Control Tower deve segnalare una spedizione come <b>In Ritardo / Ferma</b>.
+                          <b>Ritiri prenotati:</b> usano la <b>Tolleranza ritiro prenotato</b> dopo l&apos;orario di chiusura concordato (es. 18:00 + 3h). Se il corriere non ritira, scatta subito <b>Ritiro Mancato</b>.
                         </p>
                         <p>
-                          <b>Come vengono contate:</b> il cronometro esclude automaticamente weekend, festività nazionali (Italia/estero) e Santi Patroni locali. Un giorno lavorativo pieno vale <b>24 ore lavorative</b>.
+                          <b>Stallo transito (ore lavorative):</b> indica dopo quante <b>ore lavorative</b> senza avanzamenti segnalare una spedizione come ferma. Il cronometro esclude weekend, festività nazionali e Santi Patroni locali (1 giorno lavorativo = 24h lav.).
                         </p>
                         <p>
-                          <b>Come impostarle:</b> scegli uno degli intervalli consigliati in base ai tempi medi dei tuoi corrieri. Soglie più basse avvisano prima ma aumentano le segnalazioni; soglie più alte riducono il rumore.
+                          <b>Come scegliere:</b> usa gli intervalli consigliati per evitare falsi allarmi mantenendo interventi tempestivi.
                         </p>
                       </div>
                     }
@@ -1036,7 +1627,7 @@ export default function ControlTower() {
                 </button>
               </div>
               <p className="text-xs text-slate-500">
-                Al salvataggio la Control Tower rivaluta subito le spedizioni attive applicando le nuove soglie (weekend e festivi esclusi).
+                Al salvataggio la Control Tower rivaluta subito spedizioni e ritiri attivi applicando le nuove soglie.
               </p>
 
               <div className="space-y-2.5 bg-slate-50 border border-slate-200 rounded-sm p-3.5">
@@ -1069,7 +1660,7 @@ export default function ControlTower() {
                         className="h-9 border border-slate-300 rounded-sm px-2.5 text-xs bg-white sm:w-72"
                       >
                         {!hasCurrentInOptions && (
-                          <option value={currentVal}>{currentVal} ore lav. (valore attuale)</option>
+                          <option value={currentVal}>{currentVal} ore (valore attuale)</option>
                         )}
                         {field.options.map((opt) => (
                           <option key={opt.value} value={opt.value}>
@@ -1085,30 +1676,34 @@ export default function ControlTower() {
 
             <div className="space-y-2.5 border-t border-slate-200 pt-3">
               <div className="label-caps text-slate-600">Chi avvisare per ogni evento</div>
-              {RULE_EVENTS.map((ev) => (
-                <div key={ev.key} className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                  <span className="text-xs font-semibold text-slate-800">{ev.label}</span>
-                  <select
-                    value={prefs.rules[ev.key] || "reseller_only"}
-                    onChange={(e) =>
-                      setPrefs({ ...prefs, rules: { ...prefs.rules, [ev.key]: e.target.value } })
-                    }
-                    className="h-9 border border-slate-300 rounded-sm px-2.5 text-xs bg-white sm:w-56"
-                  >
-                    {RULE_OPTIONS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              ))}
+              {RULE_EVENTS.map((ev) => {
+                const opts = ev.agencyOnly ? AGENCY_ONLY_RULE_OPTIONS : RULE_OPTIONS;
+                const val = prefs.rules[ev.key] || "reseller_only";
+                return (
+                  <div key={ev.key} className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-slate-800">{ev.label}</span>
+                    <select
+                      value={ev.agencyOnly && !["reseller_only", "none"].includes(val) ? "reseller_only" : val}
+                      onChange={(e) =>
+                        setPrefs({ ...prefs, rules: { ...prefs.rules, [ev.key]: e.target.value } })
+                      }
+                      className="h-9 border border-slate-300 rounded-sm px-2.5 text-xs bg-white sm:w-56"
+                    >
+                      {opts.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                );
+              })}
             </div>
 
             <div className="space-y-2.5 border-t border-slate-200 pt-3">
-              <div className="label-caps text-slate-600">Email Filiali / Assistenza Corrieri (per invio svincolo 1-clic)</div>
+              <div className="label-caps text-slate-600">Email Filiali / Assistenza Corrieri (per svincolo e sollecito 1-clic)</div>
               <p className="text-xs text-slate-500">
-                Indirizzi precompilati automaticamente quando clicchi <b>Svincolo Corriere</b> su un&apos;anomalia.
+                Indirizzi precompilati automaticamente quando clicchi <b>Svincolo Corriere</b> o <b>Sollecito Corriere</b> su un&apos;anomalia.
               </p>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
                 {CARRIER_SUPPORT_FIELDS.map((cf) => (
@@ -1146,12 +1741,13 @@ export default function ControlTower() {
         </DialogContent>
       </Dialog>
 
-      {/* Dialog Testo & Invio Email Svincolo Corriere */}
+      {/* Dialog Testo & Invio Email Svincolo / Sollecito Corriere */}
       <Dialog open={!!carrierModalAlert} onOpenChange={(o) => !o && setCarrierModalAlert(null)}>
         <DialogContent className="rounded-sm max-w-lg">
           <DialogHeader>
             <DialogTitle style={{ fontFamily: "Chivo" }}>
-              Svincolo Corriere · {carrierModalAlert?.tracking_number}
+              {carrierModalAlert?.status === "pickup_missed" ? "Sollecito Ritiro Corriere" : "Svincolo Corriere"} ·{" "}
+              {carrierModalAlert?.tracking_number}
             </DialogTitle>
           </DialogHeader>
           <div className="space-y-3 text-sm">
@@ -1206,7 +1802,7 @@ export default function ControlTower() {
                   className="bg-orange-600 hover:bg-orange-700 text-white rounded-sm text-xs"
                 >
                   <PaperPlaneTilt size={15} className="mr-1.5" />
-                  {carrierSending ? "Invio…" : "Invia Svincolo via Email"}
+                  {carrierSending ? "Invio…" : "Invia Email al Corriere"}
                 </Button>
               </div>
             </div>
@@ -1263,7 +1859,7 @@ function KpiCard({ icon: Icon, label, value, accent, active, borderActive, onCli
       <div className="text-2xl font-black tracking-tighter text-slate-900" style={{ fontFamily: "Chivo" }}>
         {value}
       </div>
-      {sub && <div className="text-[10px] font-semibold text-orange-600 mt-1">{sub}</div>}
+      {sub && <div className="text-[10px] font-semibold text-slate-500 mt-1">{sub}</div>}
     </button>
   );
 }
