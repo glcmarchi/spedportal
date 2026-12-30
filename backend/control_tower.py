@@ -5,7 +5,7 @@ from pydantic import BaseModel, EmailStr, Field
 from typing import Optional, Dict, Any, List, Tuple
 from datetime import datetime, date, timezone, timedelta
 from html import escape
-import os, io, re, uuid, secrets, base64, logging, inspect, asyncio, unicodedata
+import os, io, re, uuid, random, secrets, base64, logging, inspect, asyncio, unicodedata
 import bcrypt
 import jwt as pyjwt
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -41,13 +41,14 @@ ALERT_STATUSES = EXCEPTION_STATUSES | {"ready_for_pickup"}
 TERMINAL_STATUSES = {"delivered", "cancelled", "failed", "dispatch_failed", "awaiting_payment"}
 ACTIVE_TRANSIT_STATUSES = {"created", "in_transit", "out_for_delivery"}
 
-# Soglie predefinite di stallo in ore lavorative (personalizzabili per singolo Reseller)
+# Soglie predefinite di stallo in ore lavorative + tolleranza ritiro prenotato (personalizzabili per Reseller)
 DEFAULT_STALL_THRESHOLDS: Dict[str, int] = {
     "IT": 24,
     "EU": 48,
     "WORLD": 72,
     "created": 36,
     "out_for_delivery": 24,
+    "pickup_grace_hours": 3,
 }
 
 EVENT_EXCEPTION_KEYWORDS = (
@@ -99,6 +100,7 @@ EUROPE_COUNTRIES = {
 
 DEFAULT_NOTIFICATION_RULES = {
     "exception": "both",           # reseller_only | recipient_only | both | none
+    "pickup_missed": "reseller_only",
     "in_customs": "reseller_only",
     "ready_for_pickup": "reseller_only",
     "delay": "reseller_only",
@@ -117,6 +119,7 @@ DEFAULT_CARRIER_SUPPORT_EMAILS = {
 
 STATUS_LABELS_IT = {
     "created": "Etichetta creata / In attesa di ritiro",
+    "pickup_missed": "Ritiro mancato / Non effettuato",
     "in_transit": "In transito",
     "out_for_delivery": "In consegna oggi",
     "ready_for_pickup": "Pronta al Locker / Punto Ritiro",
@@ -231,7 +234,10 @@ def _normalize_stall_thresholds(raw: Any) -> Dict[str, int]:
             v = int(round(float(src.get(k, default_val))))
         except Exception:
             v = default_val
-        out[k] = max(6, min(240, v))
+        if k == "pickup_grace_hours":
+            out[k] = max(1, min(48, v))
+        else:
+            out[k] = max(6, min(240, v))
     return out
 
 
@@ -548,6 +554,80 @@ def _compute_macro_area(ship: Optional[dict]) -> str:
     return "WORLD"
 
 
+def _evaluate_pickup_state(
+    ship: Dict[str, Any],
+    now_utc: datetime,
+    stall_thresholds: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    """
+    Valuta lo stato operativo del ritiro prenotato su una spedizione:
+      - 'completed': spedizione presa in carico dal corriere (in_transit, delivered, ecc.)
+      - 'missed':    spedizione ancora in 'created' oltre data + orario chiusura + tolleranza
+      - 'today':     ritiro in programma oggi (o appena chiuso dentro la fascia di tolleranza)
+      - 'upcoming':  ritiro programmato per una data futura
+      - None:        nessun ritiro attivo prenotato oppure spedizione annullata/importata
+    """
+    if ship.get("source_channel") == "imported":
+        return None
+    pk = ship.get("pickup")
+    if not isinstance(pk, dict) or pk.get("status") != "scheduled":
+        return None
+
+    st = (ship.get("status") or "created").lower()
+    if st in ("cancelled", "failed", "dispatch_failed", "awaiting_payment"):
+        return None
+
+    if st != "created":
+        return "completed"
+
+    sched_date_str = (pk.get("scheduled_date") or "").strip()[:10]
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", sched_date_str):
+        return None
+
+    close_str = (pk.get("close_time") or "18:00").strip()
+    m_t = re.match(r"^(\d{1,2}):(\d{2})$", close_str)
+    close_h = min(23, int(m_t.group(1))) if m_t else 18
+    close_m = min(59, int(m_t.group(2))) if m_t else 0
+
+    try:
+        sched_d = date.fromisoformat(sched_date_str)
+    except Exception:
+        return None
+
+    th = _normalize_stall_thresholds(stall_thresholds)
+    grace_hours = float(th.get("pickup_grace_hours", 3))
+
+    close_local = datetime(sched_d.year, sched_d.month, sched_d.day, close_h, close_m, tzinfo=ROME_TZ)
+    deadline_utc = (close_local + timedelta(hours=grace_hours)).astimezone(timezone.utc)
+
+    if now_utc > deadline_utc:
+        return "missed"
+
+    today_rome = now_utc.astimezone(ROME_TZ).date()
+    if sched_d > today_rome:
+        return "upcoming"
+    return "today"
+
+
+def _extract_picked_up_ts(ship: Dict[str, Any]) -> Optional[str]:
+    events = ship.get("tracking_events") or []
+    skip_codes = {"created", "pickup_scheduled", "pickup_rescheduled", "pickup_cancelled", "pickup_warning", "imported"}
+    skip_phrases = ("dati trasmessi", "dati spediz. trasmessi", "etichetta", "creata dal mittente", "ritiro prenotato", "ritiro riprogrammato")
+    candidates: List[str] = []
+    for ev in events:
+        if (ev.get("code") or "").lower() in skip_codes:
+            continue
+        lbl = (ev.get("label") or "").lower()
+        if any(p in lbl for p in skip_phrases):
+            continue
+        if ev.get("ts"):
+            candidates.append(str(ev["ts"]))
+    if not candidates:
+        return None
+    candidates.sort()
+    return candidates[0]
+
+
 def _extract_return_tracking_from_events(events: List[Dict[str, Any]], original_tn: str = "") -> Optional[str]:
     orig_clean = re.sub(r"\s+", "", (original_tn or "").strip().upper())
     for ev in (events or []):
@@ -594,7 +674,6 @@ def _infer_event_anomaly_status(status: str, events: List[Dict[str, Any]]) -> Op
     if not latest_lbl:
         return None
 
-    # Evita falsi positivi su frasi di chiusura/risoluzione
     if "nessun errore" in latest_lbl:
         return None
 
@@ -622,9 +701,14 @@ def _is_shipment_stalled(
     recipient: Optional[dict] = None,
     services: Optional[dict] = None,
     zone: Optional[str] = None,
+    pickup: Optional[dict] = None,
     stall_thresholds: Optional[Dict[str, Any]] = None,
 ) -> bool:
     if status not in ACTIVE_TRANSIT_STATUSES:
+        return False
+
+    # Se la spedizione è ancora in attesa di un ritiro prenotato, è monitorata dalla finestra ritiro (pickup_missed)
+    if status == "created" and isinstance(pickup, dict) and pickup.get("status") == "scheduled":
         return False
 
     now = datetime.now(timezone.utc)
@@ -660,7 +744,6 @@ def _is_shipment_stalled(
             if overdue_bh >= 24.0:
                 return True
 
-    # Raccoglie gli eventi reali ordinati dal più recente al più vecchio
     parsed_events: List[Tuple[datetime, str]] = []
     for ev in (events or []):
         if ev.get("code") == "imported":
@@ -672,8 +755,6 @@ def _is_shipment_stalled(
 
     ref_dt: Optional[datetime] = None
     if parsed_events:
-        # Se lo stesso evento identico si ripete più volte di fila, usa il timestamp della PRIMA occorrenza
-        # della serie ripetuta (evita che un ping/errore ripetuto azzeri ogni giorno il contatore di stallo)
         latest_ts, latest_lbl = parsed_events[0]
         ref_dt = latest_ts
         if latest_lbl:
@@ -941,9 +1022,9 @@ def _tpl_reseller_exception_alert(
 ) -> str:
     extra_block = (
         f"<div style='background:#eff6ff;border:1px solid #bfdbfe;padding:12px;margin:12px 0;font-size:13px'>"
-        f"<b>Nuove istruzioni ricevute dal destinatario:</b><br/>{escape(instructions_text)}</div>"
+        f"<b>Dettagli:</b><br/>{escape(instructions_text)}</div>"
         if instructions_text
-        else "<p>Accedi alla <b>Control Tower</b> per gestire l&apos;anomalia o inviare istruzioni al corriere.</p>"
+        else "<p>Accedi alla <b>Control Tower</b> per gestire la segnalazione, riprogrammare il ritiro o contattare il corriere.</p>"
     )
     return f"""
     <div style="font-family:Inter,Arial,sans-serif;max-width:560px;margin:0 auto;border:1px solid #e2e8f0;border-radius:4px;overflow:hidden">
@@ -979,6 +1060,13 @@ class SendCarrierInstructionsInput(BaseModel):
     subject: Optional[str] = ""
     text: str
     cc_reseller: bool = True
+
+
+class ReschedulePickupInput(BaseModel):
+    pickup_date: str
+    ready_time: str = "10:00"
+    close_time: str = "18:00"
+    remarks: Optional[str] = ""
 
 
 class RecipientInstructionsInput(BaseModel):
@@ -1030,13 +1118,14 @@ async def _reconcile_alerts_with_shipments(user: dict, ships: List[Dict[str, Any
 
     ship_by_id = {s["id"]: s for s in ships}
     prefs_cache: Dict[Optional[str], Dict[str, Any]] = {}
+    now_utc = datetime.now(timezone.utc)
 
     async def _get_thresholds(rid: Optional[str]) -> Dict[str, int]:
         if rid not in prefs_cache:
             prefs_cache[rid] = await _get_reseller_ct_prefs(rid)
         return prefs_cache[rid]["stall_thresholds"]
 
-    # 1) Promozione semantica di sicurezza: se l'ultimo evento indica chiaramente un'anomalia ma lo stato è rimasto in_transit
+    # 1) Promozione semantica di sicurezza
     for s in ships:
         cur_st = (s.get("status") or "").lower()
         inferred = _infer_event_anomaly_status(cur_st, s.get("tracking_events") or [])
@@ -1052,58 +1141,68 @@ async def _reconcile_alerts_with_shipments(user: dict, ships: List[Dict[str, Any
             {"$set": {"ticket_status": "resolved", "resolved_reason": "terminal_auto", "updated_at": _now_iso()}},
         )
 
-    # 3) Rivaluta gli alert di ritardo aperti con calendario festività e soglie personalizzate del Reseller
-    open_delay_alerts = await db.ct_alerts.find(
-        _tenant_query(user, {"status": "delay", "ticket_status": {"$in": ["open", "in_progress"]}}),
-        {"_id": 0, "id": 1, "shipment_id": 1},
+    # 3) Rivaluta gli alert di ritardo ('delay') e ritiro mancato ('pickup_missed') aperti
+    open_timed_alerts = await db.ct_alerts.find(
+        _tenant_query(user, {"status": {"$in": ["delay", "pickup_missed"]}, "ticket_status": {"$in": ["open", "in_progress"]}}),
+        {"_id": 0, "id": 1, "shipment_id": 1, "status": 1},
     ).to_list(1000)
 
-    delay_ids_to_clear: List[str] = []
-    for da in open_delay_alerts:
-        sh = ship_by_id.get(da.get("shipment_id"))
+    timed_ids_to_clear: List[str] = []
+    for ta in open_timed_alerts:
+        sh = ship_by_id.get(ta.get("shipment_id"))
         if not sh:
             continue
         th = await _get_thresholds(sh.get("reseller_id"))
-        still_stalled = _is_shipment_stalled(
-            (sh.get("status") or "").lower(),
-            sh.get("tracking_events") or [],
-            sh.get("created_at"),
-            sh.get("estimated_delivery"),
-            sender=sh.get("sender"),
-            recipient=sh.get("recipient"),
-            services=sh.get("services"),
-            zone=sh.get("zone"),
-            stall_thresholds=th,
-        )
-        if not still_stalled:
-            delay_ids_to_clear.append(da["id"])
+        if ta.get("status") == "pickup_missed":
+            p_state = _evaluate_pickup_state(sh, now_utc, th)
+            if p_state != "missed":
+                timed_ids_to_clear.append(ta["id"])
+        else:
+            still_stalled = _is_shipment_stalled(
+                (sh.get("status") or "").lower(),
+                sh.get("tracking_events") or [],
+                sh.get("created_at"),
+                sh.get("estimated_delivery"),
+                sender=sh.get("sender"),
+                recipient=sh.get("recipient"),
+                services=sh.get("services"),
+                zone=sh.get("zone"),
+                pickup=sh.get("pickup"),
+                stall_thresholds=th,
+            )
+            if not still_stalled:
+                timed_ids_to_clear.append(ta["id"])
 
-    if delay_ids_to_clear:
+    if timed_ids_to_clear:
         await db.ct_alerts.update_many(
-            {"id": {"$in": delay_ids_to_clear}},
-            {"$set": {"ticket_status": "resolved", "resolved_reason": "business_hours_recalc", "updated_at": _now_iso()}},
+            {"id": {"$in": timed_ids_to_clear}},
+            {"$set": {"ticket_status": "resolved", "resolved_reason": "reconciled_auto", "updated_at": _now_iso()}},
         )
 
-    # 4) Raccoglie tutte le spedizioni che meritano un alert: ALERT_STATUSES oppure stallo oltre soglia lavorativa
+    # 4) Raccoglie tutte le spedizioni che meritano un alert: ALERT_STATUSES, pickup_missed oppure delay
     flagged: List[Tuple[Dict[str, Any], str]] = []
     for s in ships:
         st = (s.get("status") or "").lower()
         if st in ALERT_STATUSES:
             flagged.append((s, st))
-        else:
-            th = await _get_thresholds(s.get("reseller_id"))
-            if _is_shipment_stalled(
-                st,
-                s.get("tracking_events") or [],
-                s.get("created_at"),
-                s.get("estimated_delivery"),
-                sender=s.get("sender"),
-                recipient=s.get("recipient"),
-                services=s.get("services"),
-                zone=s.get("zone"),
-                stall_thresholds=th,
-            ):
-                flagged.append((s, "delay"))
+            continue
+        th = await _get_thresholds(s.get("reseller_id"))
+        if _evaluate_pickup_state(s, now_utc, th) == "missed":
+            flagged.append((s, "pickup_missed"))
+            continue
+        if _is_shipment_stalled(
+            st,
+            s.get("tracking_events") or [],
+            s.get("created_at"),
+            s.get("estimated_delivery"),
+            sender=s.get("sender"),
+            recipient=s.get("recipient"),
+            services=s.get("services"),
+            zone=s.get("zone"),
+            pickup=s.get("pickup"),
+            stall_thresholds=th,
+        ):
+            flagged.append((s, "delay"))
 
     if not flagged:
         return
@@ -1111,7 +1210,7 @@ async def _reconcile_alerts_with_shipments(user: dict, ships: List[Dict[str, Any
     flagged_ids = [s["id"] for s, _ in flagged]
     existing_all = await db.ct_alerts.find(
         {"shipment_id": {"$in": flagged_ids}},
-        {"_id": 0, "id": 1, "shipment_id": 1, "status": 1, "ticket_status": 1, "return_tracking_number": 1},
+        {"_id": 0, "id": 1, "shipment_id": 1, "status": 1, "ticket_status": 1, "return_tracking_number": 1, "pickup_scheduled_date": 1},
     ).to_list(2000)
 
     by_sid: Dict[str, List[Dict[str, Any]]] = {}
@@ -1121,6 +1220,7 @@ async def _reconcile_alerts_with_shipments(user: dict, ships: List[Dict[str, Any
     to_insert: List[Dict[str, Any]] = []
     for s, alert_st in flagged:
         sid = s["id"]
+        pk_date = ((s.get("pickup") or {}).get("scheduled_date") or "").strip() if alert_st == "pickup_missed" else None
         ret_trk = s.get("return_tracking_number") or _extract_return_tracking_from_events(
             s.get("tracking_events") or [], s.get("tracking_number", "")
         )
@@ -1135,6 +1235,8 @@ async def _reconcile_alerts_with_shipments(user: dict, ships: List[Dict[str, Any
             if open_alert.get("status") != alert_st:
                 patch["status"] = alert_st
                 patch["status_label"] = STATUS_LABELS_IT.get(alert_st, alert_st)
+            if pk_date and open_alert.get("pickup_scheduled_date") != pk_date:
+                patch["pickup_scheduled_date"] = pk_date
             if ret_trk and open_alert.get("return_tracking_number") != ret_trk:
                 patch["return_tracking_number"] = ret_trk
             if patch:
@@ -1142,10 +1244,18 @@ async def _reconcile_alerts_with_shipments(user: dict, ships: List[Dict[str, Any
                 await db.ct_alerts.update_one({"id": open_alert["id"]}, {"$set": patch})
             continue
 
-        already_resolved_same = any(
-            a.get("ticket_status") == "resolved" and a.get("status") == alert_st
-            for a in alist
-        )
+        if alert_st == "pickup_missed":
+            already_resolved_same = any(
+                a.get("ticket_status") == "resolved"
+                and a.get("status") == "pickup_missed"
+                and a.get("pickup_scheduled_date") == pk_date
+                for a in alist
+            )
+        else:
+            already_resolved_same = any(
+                a.get("ticket_status") == "resolved" and a.get("status") == alert_st
+                for a in alist
+            )
         if already_resolved_same:
             continue
 
@@ -1167,6 +1277,7 @@ async def _reconcile_alerts_with_shipments(user: dict, ships: List[Dict[str, Any
             "ticket_status": "open",
             "internal_note": "",
             "public_track_token": token,
+            "pickup_scheduled_date": pk_date,
             "return_tracking_number": ret_trk or None,
             "return_shipment_id": s.get("return_shipment_id") or None,
             "created_at": now_ts,
@@ -1206,6 +1317,9 @@ async def update_ct_preferences(inp: ControlTowerPrefsInput, user: dict = Depend
         k: (v if v in allowed_vals else "reseller_only")
         for k, v in {**DEFAULT_NOTIFICATION_RULES, **(inp.rules or {})}.items()
     }
+    # Il ritiro mancato riguarda il mittente/agenzia, non va mai notificato al destinatario
+    if clean_rules.get("pickup_missed") not in ("reseller_only", "none"):
+        clean_rules["pickup_missed"] = "reseller_only"
     clean_emails = {
         cid: (str((inp.carrier_support_emails or {}).get(cid) or "").strip().lower())
         for cid in DEFAULT_CARRIER_SUPPORT_EMAILS
@@ -1236,9 +1350,10 @@ async def ct_summary(user: dict = Depends(_get_user)):
         q_ship,
         {
             "_id": 0, "id": 1, "reseller_id": 1, "user_id": 1,
+            "user_company_name": 1, "created_by_role": 1, "source_channel": 1,
             "tracking_number": 1, "carrier_id": 1, "carrier_name": 1,
             "carrier_shipment_id": 1, "return_tracking_number": 1, "return_shipment_id": 1,
-            "sender": 1, "recipient": 1, "services": 1, "zone": 1,
+            "sender": 1, "recipient": 1, "services": 1, "zone": 1, "pickup": 1,
             "status": 1, "public_track_token": 1, "created_at": 1,
             "tracking_last_sync": 1, "estimated_delivery": 1, "tracking_events": 1,
         },
@@ -1268,6 +1383,7 @@ async def ct_summary(user: dict = Depends(_get_user)):
 
     now_utc = datetime.now(timezone.utc)
     today_rome = now_utc.astimezone(ROME_TZ).date()
+    today_iso = today_rome.isoformat()
 
     role = user.get("role", "user")
     visible_alerts: List[Dict[str, Any]] = []
@@ -1280,9 +1396,22 @@ async def ct_summary(user: dict = Depends(_get_user)):
             a["carrier_shipment_id"] = sm.get("carrier_shipment_id")
             a["macro_area"] = _compute_macro_area(sm)
             rec = sm.get("recipient") or {}
+            snd = sm.get("sender") or {}
             a["recipient_country"] = (rec.get("country") or "IT").strip().upper()
             a["recipient_city"] = rec.get("city") or ""
+            a["sender_name"] = snd.get("company_name") or ""
+            a["sender_address"] = snd.get("address") or ""
+            a["sender_city"] = snd.get("city") or ""
+            a["sender_postal_code"] = snd.get("postal_code") or ""
             a["recent_holiday"] = _find_recent_holiday_for_ship(sm, today_rome)
+
+            pk = sm.get("pickup") or {}
+            if isinstance(pk, dict) and pk.get("scheduled_date"):
+                a["pickup_scheduled_date"] = pk.get("scheduled_date")
+                a["pickup_ready_time"] = pk.get("ready_time", "10:00")
+                a["pickup_close_time"] = pk.get("close_time", "18:00")
+                a["pickup_confirmation_code"] = pk.get("confirmation_code", "")
+                a["pickup_remarks"] = pk.get("remarks", "")
 
             evs = sm.get("tracking_events") or []
             if evs:
@@ -1315,7 +1444,12 @@ async def ct_summary(user: dict = Depends(_get_user)):
     open_states = ("open", "in_progress")
     open_exceptions = sum(
         1 for a in visible_alerts
-        if a.get("ticket_status") in open_states and a.get("status") not in ("in_customs", "delay", "ready_for_pickup")
+        if a.get("ticket_status") in open_states
+        and a.get("status") not in ("in_customs", "delay", "ready_for_pickup", "pickup_missed")
+    )
+    pickup_missed_count = sum(
+        1 for a in visible_alerts
+        if a.get("ticket_status") in open_states and a.get("status") == "pickup_missed"
     )
     in_customs_count = sum(
         1 for a in visible_alerts
@@ -1332,6 +1466,67 @@ async def ct_summary(user: dict = Depends(_get_user)):
     waiting_count = sum(1 for a in visible_alerts if a.get("ticket_status") == "waiting_recipient")
     received_count = sum(1 for a in visible_alerts if a.get("ticket_status") == "instructions_received")
 
+    # Costruzione Monitor Ritiri (stato ritiri mancati, oggi, effettuati, futuri)
+    prefs_cache_p: Dict[Optional[str], Dict[str, Any]] = {}
+    pickups_list: List[Dict[str, Any]] = []
+    cutoff_completed = (today_rome - timedelta(days=14)).isoformat()
+
+    for s in ships:
+        rid_s = s.get("reseller_id")
+        if rid_s not in prefs_cache_p:
+            prefs_cache_p[rid_s] = await _get_reseller_ct_prefs(rid_s)
+        p_state = _evaluate_pickup_state(s, now_utc, prefs_cache_p[rid_s]["stall_thresholds"])
+        if not p_state:
+            continue
+        pk = s.get("pickup") or {}
+        sched_d = (pk.get("scheduled_date") or "").strip()[:10]
+        if p_state == "completed" and sched_d and sched_d < cutoff_completed:
+            continue
+        snd = s.get("sender") or {}
+        rec = s.get("recipient") or {}
+        picked_ts = _extract_picked_up_ts(s) if p_state == "completed" else None
+        pickups_list.append({
+            "shipment_id": s["id"],
+            "tracking_number": (s.get("tracking_number") or "").strip(),
+            "carrier_id": s.get("carrier_id", ""),
+            "carrier_name": s.get("carrier_name", s.get("carrier_id", "")),
+            "carrier_shipment_id": s.get("carrier_shipment_id"),
+            "shipment_status": (s.get("status") or "created").lower(),
+            "pickup_state": p_state,  # missed | today | upcoming | completed
+            "scheduled_date": sched_d,
+            "ready_time": pk.get("ready_time", "10:00"),
+            "close_time": pk.get("close_time", "18:00"),
+            "confirmation_code": pk.get("confirmation_code", ""),
+            "remarks": pk.get("remarks", ""),
+            "reschedule_count": int(pk.get("reschedule_count") or 0),
+            "previous_scheduled_date": pk.get("previous_scheduled_date") or "",
+            "sender_name": snd.get("company_name") or "",
+            "sender_address": snd.get("address") or "",
+            "sender_postal_code": snd.get("postal_code") or "",
+            "sender_city": snd.get("city") or "",
+            "sender_phone": snd.get("phone") or "",
+            "recipient_name": rec.get("company_name") or "",
+            "recipient_city": rec.get("city") or "",
+            "client_name": (s.get("user_company_name") or "") if (role != "user" and s.get("created_by_role") == "user") else "",
+            "picked_up_at": picked_ts,
+        })
+
+    order_rank = {"missed": 0, "today": 1, "upcoming": 2, "completed": 3}
+    pickups_list.sort(key=lambda x: (order_rank.get(x["pickup_state"], 9), x["scheduled_date"] or ""))
+
+    pickups_summary = {
+        "missed": sum(1 for p in pickups_list if p["pickup_state"] == "missed"),
+        "today": sum(1 for p in pickups_list if p["pickup_state"] == "today"),
+        "upcoming": sum(1 for p in pickups_list if p["pickup_state"] == "upcoming"),
+        "completed": sum(1 for p in pickups_list if p["pickup_state"] == "completed"),
+        "completed_today": sum(
+            1 for p in pickups_list
+            if p["pickup_state"] == "completed"
+            and ((p.get("picked_up_at") or "").startswith(today_iso) or p.get("scheduled_date") == today_iso)
+        ),
+        "total": len(pickups_list),
+    }
+
     holiday_notices = _build_holiday_notices_for_shipments(ships)
 
     return {
@@ -1339,15 +1534,128 @@ async def ct_summary(user: dict = Depends(_get_user)):
         "holiday_notices": holiday_notices,
         "kpis": {
             "open_exceptions": open_exceptions,
+            "pickup_missed": pickup_missed_count,
             "in_customs": in_customs_count,
             "ready_for_pickup": ready_pickup_count,
             "delayed": delayed_count,
             "waiting_recipient": waiting_count,
             "instructions_received": received_count,
-            "badge_count": open_exceptions + in_customs_count + ready_pickup_count + delayed_count + received_count,
+            "badge_count": open_exceptions + pickup_missed_count + in_customs_count + ready_pickup_count + delayed_count + received_count,
         },
         "alerts": visible_alerts,
+        "pickups_summary": pickups_summary,
+        "pickups": pickups_list,
     }
+
+
+@control_tower_router.post("/shipments/{sid}/reschedule-pickup")
+async def reschedule_shipment_pickup(sid: str, inp: ReschedulePickupInput, user: dict = Depends(_get_user)):
+    await _require_control_tower_user(user)
+    s = await db.shipments.find_one(
+        _tenant_query(user, {"id": sid}),
+        {"_id": 0, "label_pdf_base64": 0, "customs_docs_files": 0},
+    )
+    if not s:
+        raise HTTPException(404, "Spedizione non trovata")
+    if s.get("source_channel") == "imported":
+        raise HTTPException(400, "Impossibile riprogrammare un ritiro per una spedizione importata da sistema esterno")
+    if (s.get("status") or "").lower() != "created":
+        raise HTTPException(400, "La spedizione risulta già ritirata o chiusa: non è possibile riprogrammare il ritiro")
+
+    pk_date = (inp.pickup_date or "").strip()[:10]
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", pk_date):
+        raise HTTPException(400, "Data di ritiro non valida (formato atteso YYYY-MM-DD)")
+
+    ready_time = (inp.ready_time or "10:00").strip()
+    close_time = (inp.close_time or "18:00").strip()
+    remarks = (inp.remarks or "").strip()
+
+    old_pk = s.get("pickup") if isinstance(s.get("pickup"), dict) else {}
+    cid = (s.get("carrier_id") or "").lower()
+    provider = get_provider(cid)
+    demo_mode = os.environ.get("DEMO_MODE", "false").strip().lower() in ("1", "true", "yes")
+    cvals = await _resolve_tracking_carrier_values(s.get("reseller_id"), cid)
+
+    # 1) Prova ad annullare il vecchio ritiro se attivo (non bloccante se già scaduto lato corriere)
+    if (
+        not demo_mode
+        and provider
+        and s.get("is_live")
+        and provider.is_configured()
+        and old_pk.get("status") == "scheduled"
+        and old_pk.get("confirmation_code")
+    ):
+        try:
+            cp_kwargs: Dict[str, Any] = {
+                "account_number": s.get("carrier_code_used", ""),
+                "confirmation_code": old_pk.get("confirmation_code", ""),
+                "scheduled_date": old_pk.get("scheduled_date", ""),
+                "location": old_pk.get("location", ""),
+            }
+            if cid in ("dhl", "brt", "poste"):
+                cp_kwargs["carrier_values"] = cvals
+            await provider.cancel_pickup(**cp_kwargs)
+        except Exception as e:
+            logger.info("Cancel previous expired pickup skipped (%s): %s", s.get("tracking_number"), e)
+
+    # 2) Prenota il nuovo ritiro presso il corriere
+    total_weight = sum(float(p.get("weight", 1)) for p in (s.get("parcels") or []))
+    pkg_count = len(s.get("parcels") or []) or 1
+
+    if not demo_mode and provider and s.get("is_live") and provider.is_configured():
+        try:
+            pk_kwargs: Dict[str, Any] = {
+                "account_number": s.get("carrier_code_used", ""),
+                "sender": s.get("sender") or {},
+                "recipient_country": (s.get("recipient") or {}).get("country", "IT"),
+                "tracking_number": s.get("tracking_number", ""),
+                "package_count": pkg_count,
+                "total_weight": total_weight,
+                "pickup_date": pk_date,
+                "ready_time": ready_time,
+                "close_time": close_time,
+                "remarks": remarks,
+            }
+            if cid in ("dhl", "brt", "poste"):
+                pk_kwargs["carrier_values"] = cvals
+            pk_res = await provider.schedule_pickup(**pk_kwargs)
+            conf_code = pk_res["confirmation_code"]
+            pk_loc = pk_res.get("location", "")
+        except Exception as e:
+            raise HTTPException(502, str(e))
+    else:
+        conf_code = f"PK{random.randint(100000, 999999)}"
+        pk_loc = ""
+
+    now_ts = _now_iso()
+    new_pickup_doc = {
+        "status": "scheduled",
+        "confirmation_code": conf_code,
+        "location": pk_loc,
+        "scheduled_date": pk_date,
+        "ready_time": ready_time,
+        "close_time": close_time,
+        "remarks": remarks,
+        "previous_scheduled_date": old_pk.get("scheduled_date") or "",
+        "reschedule_count": int(old_pk.get("reschedule_count") or 0) + 1,
+        "created_at": now_ts,
+    }
+
+    ev = {
+        "ts": now_ts,
+        "code": "pickup_rescheduled",
+        "label": f"Ritiro riprogrammato per il {pk_date} ({ready_time}-{close_time}) · Cod. {conf_code}",
+        "location": (s.get("sender") or {}).get("city", ""),
+    }
+    await db.shipments.update_one(
+        {"id": sid},
+        {"$set": {"pickup": new_pickup_doc}, "$push": {"tracking_events": ev}},
+    )
+    await db.ct_alerts.update_many(
+        {"shipment_id": sid, "status": "pickup_missed", "ticket_status": {"$ne": "resolved"}},
+        {"$set": {"ticket_status": "resolved", "resolved_reason": "pickup_rescheduled", "updated_at": now_ts}},
+    )
+    return {"ok": True, "pickup": new_pickup_doc}
 
 
 @control_tower_router.get("/alerts")
@@ -1607,6 +1915,7 @@ async def get_carrier_instructions_text(aid: str, user: dict = Depends(_get_user
     ship = await db.shipments.find_one({"id": alert["shipment_id"]}, {"_id": 0, "label_pdf_base64": 0, "customs_docs_files": 0})
     rec = (ship or {}).get("recipient") or {}
     snd = (ship or {}).get("sender") or {}
+    pk = (ship or {}).get("pickup") or {}
     ins = alert.get("recipient_instructions") or {}
 
     tn = alert.get("tracking_number", "")
@@ -1614,6 +1923,33 @@ async def get_carrier_instructions_text(aid: str, user: dict = Depends(_get_user
     cid = (alert.get("carrier_id") or "").lower()
     prefs = await _get_reseller_ct_prefs(alert.get("reseller_id"))
     support_email = (prefs.get("carrier_support_emails") or {}).get(cid, "")
+
+    if alert.get("status") == "pickup_missed":
+        subject = f"Sollecito ritiro mancato — Tracking {tn} ({cname})"
+        lines = [
+            f"OGGETTO: {subject}",
+            "",
+            "Buongiorno,",
+            f"con riferimento alla spedizione {tn} ({cname}), segnaliamo che il ritiro prenotato non risulta effettuato:",
+            f"- Codice ritiro: {pk.get('confirmation_code') or 'N/D'}",
+            f"- Data e fascia prenotata: {pk.get('scheduled_date') or 'N/D'} ({pk.get('ready_time', '10:00')} - {pk.get('close_time', '18:00')})",
+            f"- Indirizzo di ritiro (Mittente): {snd.get('company_name', '')} — {snd.get('address', '')}, {snd.get('postal_code', '')} {snd.get('city', '')}",
+        ]
+        if snd.get("phone"):
+            lines.append(f"- Telefono mittente: {snd['phone']}")
+        if pk.get("remarks"):
+            lines.append(f"- Note ritiro: {pk['remarks']}")
+        lines.extend([
+            "",
+            "Vi preghiamo di confermare il recupero urgente del ritiro al primo passaggio utile.",
+            "",
+            f"Cordiali saluti,\n{prefs.get('custom_sender_name') or 'Servizio Spedizioni'}",
+        ])
+        return {
+            "text": "\n".join(lines),
+            "subject": subject,
+            "carrier_support_email": support_email,
+        }
 
     subject = f"Istruzioni svincolo / aggiornamento consegna — Tracking {tn} ({cname})"
     lines = [
@@ -1682,7 +2018,7 @@ async def send_carrier_instructions_email(aid: str, inp: SendCarrierInstructions
                 copy_html = (
                     f'<div style="font-family:Inter,Arial,sans-serif;max-width:600px;margin:0 auto;color:#1e293b;font-size:13px">'
                     f'<div style="background:#f1f5f9;border:1px solid #cbd5e1;padding:10px 12px;margin-bottom:14px">'
-                    f'<b>Copia email svincolo inviata al corriere</b> ({escape(to_norm)})</div>'
+                    f'<b>Copia email inviata al corriere</b> ({escape(to_norm)})</div>'
                     f'<div style="white-space:pre-line">{escape(body_text)}</div></div>'
                 )
                 await send_email(to=res_email, subject=f"[Copia] {subj}", html=copy_html)
@@ -1708,12 +2044,15 @@ async def _create_alert_and_notify(
     prefs_cache: Dict[str, Dict[str, Any]],
     return_tracking_number: Optional[str] = None,
 ) -> int:
+    pk_date = ((ship.get("pickup") or {}).get("scheduled_date") or "").strip() if alert_status == "pickup_missed" else None
     existing = await db.ct_alerts.find_one({"shipment_id": ship["id"], "ticket_status": {"$ne": "resolved"}})
     if existing:
         patch: Dict[str, Any] = {}
         if existing.get("status") != alert_status:
             patch["status"] = alert_status
             patch["status_label"] = STATUS_LABELS_IT.get(alert_status, alert_status)
+        if pk_date and existing.get("pickup_scheduled_date") != pk_date:
+            patch["pickup_scheduled_date"] = pk_date
         if return_tracking_number and existing.get("return_tracking_number") != return_tracking_number:
             patch["return_tracking_number"] = return_tracking_number
         if patch:
@@ -1726,6 +2065,8 @@ async def _create_alert_and_notify(
     cid = ship.get("carrier_id", "")
     cname = ship.get("carrier_name", cid)
     rec = ship.get("recipient") or {}
+    snd = ship.get("sender") or {}
+    pk = ship.get("pickup") or {}
 
     alert_doc = {
         "id": _new_id(),
@@ -1742,6 +2083,7 @@ async def _create_alert_and_notify(
         "ticket_status": "open",
         "internal_note": "",
         "public_track_token": token,
+        "pickup_scheduled_date": pk_date,
         "return_tracking_number": return_tracking_number or ship.get("return_tracking_number") or None,
         "return_shipment_id": ship.get("return_shipment_id") or None,
         "created_at": _now_iso(),
@@ -1754,7 +2096,9 @@ async def _create_alert_and_notify(
         prefs_cache[rid] = await _get_reseller_ct_prefs(rid)
     prefs = prefs_cache[rid]
 
-    if alert_status == "in_customs":
+    if alert_status == "pickup_missed":
+        rule_key = "pickup_missed"
+    elif alert_status == "in_customs":
         rule_key = "in_customs"
     elif alert_status == "ready_for_pickup":
         rule_key = "ready_for_pickup"
@@ -1768,16 +2112,23 @@ async def _create_alert_and_notify(
         try:
             res_to = await get_reseller_notification_email(rid)
             if res_to:
+                extra_txt = ""
+                if alert_status == "pickup_missed":
+                    extra_txt = (
+                        f"Ritiro previsto: {pk.get('scheduled_date', '')} ({pk.get('ready_time', '10:00')}-{pk.get('close_time', '18:00')}) · "
+                        f"Mittente: {snd.get('company_name', '')} ({snd.get('city', '')}) · Cod. {pk.get('confirmation_code', 'N/D')}"
+                    )
                 await send_email(
                     to=res_to,
                     subject=f"⚠️ Control Tower · {alert_doc['status_label']} · {tn} ({cname})",
                     html=_tpl_reseller_exception_alert(
-                        tn, cname, alert_doc["status_label"], alert_doc["recipient_name"]
+                        tn, cname, alert_doc["status_label"], alert_doc["recipient_name"],
+                        instructions_text=extra_txt,
                     ),
                 )
         except Exception:
             pass
-    if rule in ("recipient_only", "both") and alert_doc["recipient_email"]:
+    if alert_status != "pickup_missed" and rule in ("recipient_only", "both") and alert_doc["recipient_email"]:
         try:
             track_url = f"{FRONTEND_URL.rstrip('/')}/track/{token}"
             if alert_status == "ready_for_pickup":
@@ -1821,6 +2172,7 @@ async def sync_active_shipments(user: dict = Depends(_get_user)):
     reseller_cache: Dict[str, Dict[str, Any]] = {}
     prefs_cache: Dict[str, Dict[str, Any]] = {}
     sem = asyncio.Semaphore(10)
+    now_utc = datetime.now(timezone.utc)
 
     async def _sync_one(s: dict) -> Dict[str, int]:
         cid = s.get("carrier_id", "")
@@ -1872,6 +2224,7 @@ async def sync_active_shipments(user: dict = Depends(_get_user)):
         if ret_trk:
             updates["return_tracking_number"] = ret_trk
         await db.shipments.update_one({"id": s["id"]}, {"$set": updates})
+        s["status"] = new_status
 
         if new_status == "delivered":
             await db.ct_alerts.update_many(
@@ -1885,6 +2238,13 @@ async def sync_active_shipments(user: dict = Depends(_get_user)):
             prefs_cache[rid] = await _get_reseller_ct_prefs(rid)
         stall_th = prefs_cache[rid].get("stall_thresholds")
 
+        # Se la spedizione è partita, chiude eventuale alert pickup_missed precedente
+        if new_status != "created":
+            await db.ct_alerts.update_many(
+                {"shipment_id": s["id"], "status": "pickup_missed", "ticket_status": {"$ne": "resolved"}},
+                {"$set": {"ticket_status": "resolved", "resolved_reason": "pickup_completed", "updated_at": _now_iso()}},
+            )
+
         created_alert = 0
         if new_status in ALERT_STATUSES:
             created_alert = await _create_alert_and_notify(
@@ -1893,12 +2253,19 @@ async def sync_active_shipments(user: dict = Depends(_get_user)):
                 prefs_cache=prefs_cache,
                 return_tracking_number=ret_trk,
             )
+        elif _evaluate_pickup_state(s, now_utc, stall_th) == "missed":
+            created_alert = await _create_alert_and_notify(
+                ship=s,
+                alert_status="pickup_missed",
+                prefs_cache=prefs_cache,
+            )
         elif _is_shipment_stalled(
             new_status, new_events, s.get("created_at"), new_est,
             sender=s.get("sender"),
             recipient=s.get("recipient"),
             services=s.get("services"),
             zone=s.get("zone"),
+            pickup=s.get("pickup"),
             stall_thresholds=stall_th,
         ):
             created_alert = await _create_alert_and_notify(
@@ -1959,7 +2326,6 @@ async def download_shipment_pod(sid: str, force: bool = False, user: dict = Depe
         else f"Attestazione-POD-{short_name}-{tn}.pdf"
     )
 
-    # 1) Cache su MongoDB (evita di richiamare il corriere a ogni download successivo)
     if not force:
         cached = await db.shipment_pods.find_one({"shipment_id": sid}, {"_id": 0})
         if cached and cached.get("pdf_base64"):
@@ -2044,7 +2410,6 @@ async def download_shipment_pod(sid: str, force: bool = False, user: dict = Depe
                     f"POD ufficiale {short_name} non disponibile per questa spedizione.",
                 )
     else:
-        # Corrieri italiani senza PDF POD firmato via API standard (BRT, GLS, Poste) -> Attestazione POD A4
         pdf_b64 = generate_pod_pdf_base64(
             s,
             brand_name=brand_name,
@@ -2245,7 +2610,7 @@ async def public_register_occasional_subclient(token: str, inp: OccasionalRegist
         "allowed_carriers": enabled_carriers,
         "client_modules": {"ecommerce_sync": False, "customs_tools": False, "track_alert": False},
         "credit_balance": 0.0,
-        "created_at": now_iso() if False else _now_iso(),
+        "created_at": _now_iso(),
     }
     await db.users.insert_one(new_user)
     return {
