@@ -7,7 +7,7 @@ import base64
 import logging
 import asyncio
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
+from datetime import datetime, date, timezone, timedelta
 from typing import Dict, Any, List, Optional, Tuple
 import httpx
 import openpyxl
@@ -83,6 +83,42 @@ DEFAULT_REMOTE_AREA_CAPS = [
     "87055", "87056", "87058", "87060", "87070", "88040", "88050", "88060", "89010", "89020", "89030", "89040", "89050",
     "83010", "83040", "83050", "84020", "84030", "84040", "84050", "84060", "84070", "71010", "71020", "71030",
 ]
+
+_IT_FIXED_HOLIDAYS = {
+    (1, 1), (1, 6), (4, 25), (5, 1), (6, 2), (8, 15), (11, 1), (12, 8), (12, 25), (12, 26),
+}
+
+_GLS_ISLAND_HINTS = (
+    "cagliari", "sassari", "olbia", "nuoro", "oristano", "alghero", "sardegna",
+    "palermo", "catania", "messina", "siracusa", "trapani", "ragusa", "agrigento", "enna", "caltanissetta", "sicilia",
+    "reggio calabria", "catanzaro", "cosenza", "crotone", "vibo valentia",
+)
+
+_GLS_EXCEPTION_KEYWORDS = (
+    "giacenza",
+    "mancata consegna",
+    "non consegnat",
+    "tentativo di consegna non riuscito",
+    "assente",
+    "rifiutat",
+    "indirizzo",
+    "anomalia",
+    "blocc",
+    "non è stato possibile",
+    "non e' stato possibile",
+    "errore",
+    "trasferimento dei dati",
+    "disguido",
+    "danneggi",
+    "smarrit",
+    "sospes",
+    "impossibile consegnare",
+    "destinatario chiuso",
+    "chiuso per ferie",
+    "irreperibile",
+    "avviso lasciato",
+    "ferma in sede",
+)
 
 
 def default_gls_limits() -> Dict[str, Any]:
@@ -604,17 +640,25 @@ def _extract_soap_inner_xml(soap_text: str, result_tag_suffix: str) -> Optional[
 
 
 def _normalize_gls_date(data_str: str) -> str:
-    d = (data_str or "").strip().replace("-", "/").replace(".", "/")
-    m4 = re.match(r"^(\d{1,2})/(\d{1,2})/(\d{4})$", d)
-    m2 = re.match(r"^(\d{1,2})/(\d{1,2})/(\d{2})$", d)
-    m_iso = re.match(r"^(\d{4})/(\d{1,2})/(\d{1,2})$", d)
-    if m4:
-        return f"{m4.group(3)}-{int(m4.group(2)):02d}-{int(m4.group(1)):02d}"
-    if m2:
-        return f"20{m2.group(3)}-{int(m2.group(2)):02d}-{int(m2.group(1)):02d}"
+    raw = (data_str or "").strip()
+    if not raw:
+        return ""
+    m_iso = re.search(r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})", raw)
     if m_iso:
-        return f"{m_iso.group(1)}-{int(m_iso.group(2)):02d}-{int(m_iso.group(3)):02d}"
-    return (data_str or "").strip()[:10]
+        y, mo, da = int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3))
+        if 2000 <= y <= 2100 and 1 <= mo <= 12 and 1 <= da <= 31:
+            return f"{y:04d}-{mo:02d}-{da:02d}"
+    m4 = re.search(r"(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})", raw)
+    if m4:
+        da, mo, y = int(m4.group(1)), int(m4.group(2)), int(m4.group(3))
+        if 2000 <= y <= 2100 and 1 <= mo <= 12 and 1 <= da <= 31:
+            return f"{y:04d}-{mo:02d}-{da:02d}"
+    m2 = re.search(r"(\d{1,2})[-/.](\d{1,2})[-/.](\d{2})(?!\d)", raw)
+    if m2:
+        da, mo, y = int(m2.group(1)), int(m2.group(2)), 2000 + int(m2.group(3))
+        if 1 <= mo <= 12 and 1 <= da <= 31:
+            return f"{y:04d}-{mo:02d}-{da:02d}"
+    return ""
 
 
 def _normalize_gls_time(ora_str: str) -> str:
@@ -626,9 +670,83 @@ def _normalize_gls_time(ora_str: str) -> str:
 
 
 def _normalize_gls_ts(data_str: str, ora_str: str) -> str:
-    d_iso = _normalize_gls_date(data_str)
+    d_iso = _normalize_gls_date(data_str) or (data_str or "").strip()[:10]
     t_iso = _normalize_gls_time(ora_str)
     return f"{d_iso} {t_iso}".strip()
+
+
+def _is_it_business_day(d: date) -> bool:
+    return d.weekday() < 5 and (d.month, d.day) not in _IT_FIXED_HOLIDAYS
+
+
+def _next_or_same_it_business_day(d: date) -> date:
+    cur = d
+    while not _is_it_business_day(cur):
+        cur += timedelta(days=1)
+    return cur
+
+
+def _add_it_business_days(d: date, days: int) -> date:
+    cur = d
+    added = 0
+    while added < days:
+        cur += timedelta(days=1)
+        if _is_it_business_day(cur):
+            added += 1
+    return cur
+
+
+def _extract_gls_eta_from_events_text(events: List[Dict[str, Any]]) -> Optional[str]:
+    for ev in (events or []):
+        lbl = ev.get("label") or ""
+        if re.search(r"consegna\s+(?:prevista|stimata|programmata)", lbl, flags=re.IGNORECASE):
+            norm = _normalize_gls_date(lbl)
+            if norm:
+                return norm
+    return None
+
+
+def _estimate_gls_fallback_delivery(events: List[Dict[str, Any]], status: str) -> Optional[str]:
+    """Calcola una stima lavorativa se GLS non espone la data prevista e il collo è già in carico al vettore."""
+    if not events or status in ("created", "delivered", "cancelled"):
+        return None
+
+    created_markers = ("creata dal mittente", "dati trasmessi", "attendiamo che ci venga affidata")
+    transit_events: List[Dict[str, Any]] = []
+    for ev in events:
+        low = (ev.get("label") or "").lower()
+        if any(m in low for m in created_markers):
+            continue
+        if _normalize_gls_date(ev.get("ts") or ""):
+            transit_events.append(ev)
+
+    if not transit_events:
+        return None
+
+    # Se è già arrivata nella sede locale di destino o è in consegna, la data attesa è il giorno lavorativo di quell'evento
+    for ev in transit_events:
+        low = (ev.get("label") or "").lower()
+        if any(k in low for k in ("in consegna", "arrivata nella sede gls locale", "sede gls locale")):
+            d_iso = _normalize_gls_date(ev.get("ts") or "")
+            if d_iso:
+                try:
+                    d_obj = date.fromisoformat(d_iso)
+                    return _next_or_same_it_business_day(d_obj).isoformat()
+                except Exception:
+                    pass
+
+    earliest = sorted(transit_events, key=lambda x: x.get("ts") or "")[0]
+    d_iso = _normalize_gls_date(earliest.get("ts") or "")
+    if not d_iso:
+        return None
+    try:
+        base_d = date.fromisoformat(d_iso)
+    except Exception:
+        return None
+
+    locs_joined = " ".join((ev.get("location") or "").lower() for ev in transit_events)
+    days_to_add = 2 if any(h in locs_joined for h in _GLS_ISLAND_HINTS) else 1
+    return _add_it_business_days(base_d, days_to_add).isoformat()
 
 
 def _extract_gls_return_tracking(events: List[Dict[str, Any]], original_tn: str = "") -> Optional[str]:
@@ -638,7 +756,6 @@ def _extract_gls_return_tracking(events: List[Dict[str, Any]], original_tn: str 
         low = lbl.lower()
         if not any(k in low for k in ("reso", "restituit", "rientro")):
             continue
-        # Es. "Traccia il reso con codice: NN260501682" oppure "· M5 260531890"
         m1 = re.search(r"(?:codice|reso)\s*[:#]?\s*([A-Z][A-Z0-9])\s*(\d{7,11})", lbl, flags=re.IGNORECASE)
         if m1:
             cand = f"{m1.group(1).upper()}{m1.group(2)}"
@@ -675,11 +792,8 @@ def _classify_gls_status(events: List[Dict[str, Any]]) -> str:
     if any(k in latest for k in pickup_point_hints) and not any(c in latest for c in collected_hints):
         return "ready_for_pickup"
 
-    # 3) Anomalie / Giacenze / Rifiuti
-    if any(k in latest for k in (
-        "giacenza", "mancata consegna", "non consegnat",
-        "assente", "rifiutat", "indirizzo", "anomalia", "blocc", "non è stato possibile",
-    )):
+    # 3) Anomalie / Errori / Giacenze / Rifiuti
+    if any(k in latest for k in _GLS_EXCEPTION_KEYWORDS):
         return "exception"
     if any(k in latest for k in ("dogana", "customs")):
         return "in_customs"
@@ -712,12 +826,12 @@ def _parse_gls_public_html(page_html: str) -> Tuple[List[Dict[str, Any]], Option
     signed_by: Optional[str] = None
 
     m_est = re.search(
-        r"(?:consegna\s+(?:prevista|stimata)[^0-9]{0,25})(\d{2}/\d{2}/\d{2,4})",
+        r"(?:consegna\s+(?:prevista|stimata)|data\s+prevista|arriver[àa]\s+il)[^0-9]{0,30}(\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}|\d{4}-\d{2}-\d{2})",
         page_html,
         flags=re.IGNORECASE,
     )
     if m_est:
-        est_deliv = _normalize_gls_date(m_est.group(1))
+        est_deliv = _normalize_gls_date(m_est.group(1)) or None
 
     m_sig = re.search(
         r"(?:firmato\s+da|ritirato\s+da)\s*:?\s*</?(?:strong|b|span|td)[^>]*>\s*([^<\n]{2,50})",
@@ -1377,21 +1491,46 @@ class GLSProvider(CarrierProvider):
 
                 est_deliv: Optional[str] = None
                 signed_by: Optional[str] = None
+
+                # 1) arrivalTime (campo standard GLS Group REST per data stimata consegna)
+                arr_time = tu.get("arrivalTime")
+                if isinstance(arr_time, dict):
+                    val = str(arr_time.get("value") or arr_time.get("date") or "").strip()
+                    est_deliv = _normalize_gls_date(val) or None
+                elif isinstance(arr_time, str):
+                    est_deliv = _normalize_gls_date(arr_time) or None
+
+                # 2) Campi diretti di root
+                if not est_deliv:
+                    for key_eta in ("estimatedDeliveryDate", "expectedDeliveryDate", "deliveryDate", "plannedDeliveryDate"):
+                        if tu.get(key_eta):
+                            est_deliv = _normalize_gls_date(str(tu[key_eta])) or None
+                            if est_deliv:
+                                break
+
+                # 3) Array infos (controlla sia type che name)
                 for info in (tu.get("infos") or []):
                     itype = (info.get("type") or "").upper()
+                    iname = (info.get("name") or "").upper()
                     ival = (info.get("value") or "").strip()
                     if not ival:
                         continue
-                    if "DELIVERY" in itype and "DATE" in itype and not est_deliv:
-                        est_deliv = _normalize_gls_date(ival)
-                    elif "SIGN" in itype and not signed_by:
+                    if not est_deliv and (
+                        ("DELIVERY" in itype and "DATE" in itype)
+                        or any(k in itype for k in ("ARRIVAL", "EXPECTED", "ESTIMATED", "ETA"))
+                        or any(k in iname for k in ("PREVIST", "STIMAT", "DELIVERY", "ARRIV"))
+                    ):
+                        est_deliv = _normalize_gls_date(ival) or None
+                    elif ("SIGN" in itype or "FIRM" in iname) and not signed_by:
                         signed_by = ival
-                if not est_deliv and tu.get("deliveryDate"):
-                    est_deliv = _normalize_gls_date(str(tu["deliveryDate"]))
+
                 if not signed_by and (tu.get("signature") or {}).get("name"):
                     signed_by = str(tu["signature"]["name"]).strip()
 
                 status = _classify_gls_status(events)
+                if not est_deliv:
+                    est_deliv = _extract_gls_eta_from_events_text(events) or _estimate_gls_fallback_delivery(events, status)
+
                 actual_deliv = events[0]["ts"] if status == "delivered" else None
                 return_trk = _extract_gls_return_tracking(events, raw_tn)
                 return {
@@ -1431,6 +1570,8 @@ class GLSProvider(CarrierProvider):
                 return None
             events.sort(key=lambda x: x.get("ts") or "", reverse=True)
             status = _classify_gls_status(events)
+            if not est_deliv:
+                est_deliv = _extract_gls_eta_from_events_text(events) or _estimate_gls_fallback_delivery(events, status)
             actual_deliv = events[0]["ts"] if status == "delivered" else None
             return_trk = _extract_gls_return_tracking(events, raw_tn)
             return {
@@ -1515,8 +1656,16 @@ class GLSProvider(CarrierProvider):
                     for node in root.iter():
                         tname = node.tag.split("}")[-1].lower()
                         txt = (node.text or "").strip()
-                        if tname in ("dataprevistaconsegna", "dataconsegnaprevista", "datateoricaconsegna") and txt and not est_deliv:
-                            est_deliv = _normalize_gls_date(txt)
+                        if tname in (
+                            "dataprevistaconsegna",
+                            "dataconsegnaprevista",
+                            "datateoricaconsegna",
+                            "datastimaconsegna",
+                            "consegnaprevista",
+                            "expecteddeliverydate",
+                            "estimateddeliverydate",
+                        ) and txt and not est_deliv:
+                            est_deliv = _normalize_gls_date(txt) or None
                         elif tname in ("firmatario", "firma") and txt and not signed_by:
                             signed_by = txt
 
@@ -1542,6 +1691,8 @@ class GLSProvider(CarrierProvider):
                     if events:
                         events.sort(key=lambda x: x.get("ts") or "", reverse=True)
                         status = _classify_gls_status(events)
+                        if not est_deliv:
+                            est_deliv = _extract_gls_eta_from_events_text(events) or _estimate_gls_fallback_delivery(events, status)
                         actual_deliv = events[0]["ts"] if status == "delivered" else None
                         return_trk = _extract_gls_return_tracking(events, raw_tn)
                         return {
